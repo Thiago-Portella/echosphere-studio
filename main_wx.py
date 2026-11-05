@@ -1,0 +1,131 @@
+"""Ponto de Entrada Principal do Echosphere Studio (100% Python / wxPython Nativo e Executável Único).
+
+Inicia:
+1. Servidor FastAPI (`backend.main.app`) em uma thread daemon em `127.0.0.1:8765`
+   (permitindo injeção ao vivo de histórias pela skill `echosphere-story-coauthor` e diagnósticos HTTP)
+2. Aplicação nativa `wx.App` com `EchosphereMainFrame` conectada diretamente em memória ao backend
+   e falando com o NVDA via controles nativos Win32 + `nvdaControllerClient64.dll`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import multiprocessing
+import os
+import socket
+import sys
+import threading
+from typing import Optional
+
+
+class _NullStream(io.TextIOBase):
+    """Stream seguro quando compilado com PyInstaller `--noconsole` (`sys.stdout`/`sys.stderr` None)."""
+
+    def write(self, s: str) -> int:
+        return len(s) if s else 0
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()
+if sys.stderr is None:
+    sys.stderr = _NullStream()
+
+import uvicorn
+import wx
+
+import backend.main as bm
+from backend.version import APP_NAME, APP_VERSION, get_version_info
+from ui_wx.controller import StudioController
+from ui_wx.main_frame import EchosphereMainFrame
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.25)
+        return s.connect_ex((host, port)) == 0
+
+
+def start_embedded_api_server(host: str = "127.0.0.1", port: int = 8765) -> Optional[threading.Thread]:
+    """Inicia o servidor FastAPI em background caso a porta 8765 esteja livre."""
+    if _is_port_in_use(host, port):
+        return None
+
+    def _run() -> None:
+        config = uvicorn.Config(
+            bm.app,
+            host=host,
+            port=port,
+            loop="asyncio",
+            http="h11",
+            lifespan="on",
+            log_level="warning",
+            access_log=False,
+            log_config=None,
+        )
+        server = uvicorn.Server(config)
+        server.run()
+
+    t = threading.Thread(target=_run, name="EchosphereEmbeddedAPI", daemon=True)
+    t.start()
+    return t
+
+
+class EchosphereWxApp(wx.App):
+    """Aplicação wxPython do Echosphere Studio."""
+
+    def __init__(self, debug_mode: bool = False) -> None:
+        self.debug_mode = debug_mode
+        self.controller: Optional[StudioController] = None
+        self.main_frame: Optional[EchosphereMainFrame] = None
+        super().__init__(redirect=False)
+
+    def OnInit(self) -> bool:
+        self.SetAppName("EchosphereStudio")
+        self.controller = StudioController()
+        self.main_frame = EchosphereMainFrame(
+            parent=None,
+            controller=self.controller,
+            debug_mode=self.debug_mode,
+        )
+        self.SetTopWindow(self.main_frame)
+        self.main_frame.Show(True)
+        self.main_frame.Raise()
+        return True
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION} — Interface Nativa wxPython")
+    parser.add_argument("--version", "-v", action="store_true", help="Exibe a versão do Echosphere Studio e encerra")
+    parser.add_argument("--debug", action="store_true", help="Ativa a Caixa-Preta (Agent Flight Recorder) em modo debug")
+    parser.add_argument("--no-api", action="store_true", help="Não inicia o servidor HTTP FastAPI em background")
+    parser.add_argument("--port", type=int, default=8765, help="Porta local para a API embutida (padrão: 8765)")
+    args = parser.parse_args(argv)
+
+    if args.version:
+        vinfo = get_version_info()
+        msg = f"{vinfo['app_name']} v{vinfo['version']} ({vinfo['runtime_mode']}) - Build {vinfo['build_date']}"
+        try:
+            sys.stdout.write(msg + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return 0
+
+    if not args.no_api:
+        start_embedded_api_server(host="127.0.0.1", port=args.port)
+
+    app = EchosphereWxApp(debug_mode=args.debug)
+    app.MainLoop()
+    return 0
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    sys.exit(main())
