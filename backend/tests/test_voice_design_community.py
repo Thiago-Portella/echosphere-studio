@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.main import app, state
+from backend.main import BASE_DIR, app, state
 from backend.models.project import DialogueLine, ProjectModel, VoiceTrack
 from backend.services.agent_telemetry import (
     AgentTelemetryService,
@@ -17,8 +17,8 @@ from backend.services.agent_telemetry import (
 )
 
 client = TestClient(app)
-PROJECTS_DIR = Path("t:/codigos/echosphere-studio/projects")
-PREVIEWS_DIR = Path("t:/codigos/echosphere-studio/assets/elevenlabs_previews")
+PROJECTS_DIR = BASE_DIR / "projects"
+PREVIEWS_DIR = BASE_DIR / "assets" / "elevenlabs_previews"
 ALLOWED_PROJECTS = {
     "conto-do-vento.echo.json",
     "epopeia-das-sombras-final.echo.json",

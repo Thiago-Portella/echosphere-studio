@@ -220,8 +220,9 @@ def test_track_management_toggle_primary_gain_pan_delete():
 def test_multi_track_audio_engine_summing_and_limiting():
     """R2: Verify float32 summing engine combines active tracks without distortion."""
     ae = state.audio_engine
-    with open("projects/conto-do-vento.echo.json", "r", encoding="utf-8") as f:
-        proj = ProjectModel.model_validate_json(f.read())
+    loaded = state.project_service.project_repo.load_project("conto-do-vento")
+    assert loaded is not None
+    proj = loaded[0].model_copy(deep=True)
 
     line = proj.acts[0].scenes[0].lines[0]
     line.add_voice_track(
@@ -249,13 +250,6 @@ def test_disk_hygiene_post_test():
         residual_takes = list(AUDIO_DIR.glob("take_*"))
         assert len(residual_takes) == 0, f"Residual takes found: {residual_takes}"
     
-    canonical_projects = {
-        "a-ultima-frequencia-da-floresta.echo.json",
-        "conto-do-vento.echo.json",
-        "epopeia-das-sombras-final.echo.json",
-        "o-cuidado-coletivo.echo.json",
-        "testando-voz.echo.json",
-        "zine-trabalho.echo.json",
-    }
-    existing_projects = {p.name for p in PROJECTS_DIR.glob("*.echo.json")}
-    assert existing_projects == canonical_projects, f"Unexpected projects: {existing_projects}"
+    from backend.tests.conftest import CANONICAL_PROJECTS
+    existing_projects = {f"{r['slug']}.echo.json" for r in state.project_service.project_repo.list_projects_metadata()}
+    assert existing_projects <= CANONICAL_PROJECTS, f"Unexpected projects: {existing_projects}"

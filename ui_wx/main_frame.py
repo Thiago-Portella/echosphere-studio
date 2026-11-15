@@ -1,3 +1,4 @@
+# Role: controller
 """Janela Principal Nativa (wx.Frame) do Echosphere Studio.
 
 Integra:
@@ -17,6 +18,7 @@ import wx
 
 from backend.version import APP_VERSION, get_version_info
 from ui_wx.controller import PANEL_HELP, PANEL_LABELS, PANEL_ORDER, StudioController
+from ui_wx.focus_guard import is_window_alive, safe_focus, schedule_safe_focus
 from ui_wx.dialogs.command_palette_dialog import CommandPaletteDialog
 from ui_wx.dialogs.cycle_dropdown_dialog import CycleDropdownDialog, CycleDropdownItem
 from ui_wx.dialogs.project_dialogs import ImportAudioDialog, NewProjectDialog, OpenProjectDialog
@@ -24,7 +26,6 @@ from ui_wx.dialogs.voice_profile_dialog import VoiceProfileBuilderDialog
 from ui_wx.panels.mixer_panel import SceneMixerPanel
 from ui_wx.panels.script_panel import ScriptTimelinePanel
 from ui_wx.panels.settings_panel import SettingsPanel
-from ui_wx.panels.sfx_panel import SfxLibrarianPanel
 from ui_wx.panels.vst_rack_panel import VstRackPanel
 
 
@@ -93,8 +94,11 @@ class EchosphereMainFrame(wx.Frame):
         self.controller = controller or StudioController()
         self.controller.on_state_change = self._on_controller_state_change
         self.debug_mode = debug_mode
-        if debug_mode and not self.controller.project.settings.agent_diagnostic_enabled:
-            self.controller.toggle_telemetry(enabled=True)
+        if debug_mode or self.controller.project.settings.agent_diagnostic_enabled:
+            try:
+                self.controller.state.telemetry.set_enabled(True, reason="Modo Debug ativo")
+            except Exception:
+                self.controller.toggle_telemetry(enabled=True)
 
         self._changing_notebook_programmatically = False
         self._last_project_fingerprint: str = self._compute_project_fingerprint()
@@ -114,10 +118,11 @@ class EchosphereMainFrame(wx.Frame):
         self.Centre(wx.BOTH)
         self._update_title_and_statusbar()
 
+        schedule_safe_focus(self)
         wx.CallLater(50, self._initial_focus)
 
     def _initial_focus(self) -> None:
-        if not self:
+        if not is_window_alive(self):
             return
         self.script_panel.focus_main_control()
         proj = self.controller.project
@@ -143,12 +148,14 @@ class EchosphereMainFrame(wx.Frame):
         # 1. Menu Arquivo
         menu_file = wx.Menu()
         id_new = menu_file.Append(wx.ID_NEW, "&Novo Projeto em Branco...\tCtrl+N")
-        id_open = menu_file.Append(wx.ID_OPEN, "&Abrir Projeto (.echo.json)...\tCtrl+O")
+        id_open = menu_file.Append(wx.ID_OPEN, "&Abrir Projeto (SQLite)...\tCtrl+O")
         id_save = menu_file.Append(wx.ID_SAVE, "&Salvar Projeto\tCtrl+S")
+        id_export_audio = menu_file.Append(wx.ID_ANY, "&Exportar e Masterizar Áudio Final...\tCtrl+E")
+        id_export_json = menu_file.Append(wx.ID_ANY, "&Exportar Backup de Projeto (.echo.json)...")
+        id_import_json = menu_file.Append(wx.ID_ANY, "I&mportar Backup de Projeto (.echo.json)...")
         menu_file.AppendSeparator()
-        id_paste = menu_file.Append(wx.ID_ANY, "Colar &Roteiro Bruto (Múltiplas Cenas)...\tN")
-        id_import_wav = menu_file.Append(wx.ID_ANY, "&Importar Áudio Externo (.wav/.mp3)...\tI")
-        id_sfx_folder = menu_file.Append(wx.ID_ANY, "Escolher &Pasta da Biblioteca de Áudio (SFX/Mídias)...")
+        id_paste = menu_file.Append(wx.ID_ANY, "Colar &Roteiro Bruto (Múltiplas Cenas)... (N)")
+        id_import_wav = menu_file.Append(wx.ID_ANY, "&Importar Áudio Externo (.wav/.mp3)... (I)")
         menu_file.AppendSeparator()
         id_exit = menu_file.Append(wx.ID_EXIT, "Sai&r\tAlt+F4")
 
@@ -157,33 +164,33 @@ class EchosphereMainFrame(wx.Frame):
         id_undo = menu_edit.Append(wx.ID_UNDO, "&Desfazer\tCtrl+Z")
         id_redo = menu_edit.Append(wx.ID_REDO, "&Refazer\tCtrl+Y")
         menu_edit.AppendSeparator()
-        id_palette = menu_edit.Append(wx.ID_ANY, "&Paleta de Comandos em Linguagem Natural...\t/")
+        id_palette = menu_edit.Append(wx.ID_ANY, "&Paleta de Comandos em Linguagem Natural... (/)")
 
         # 3. Menu Roteiro
         menu_script = wx.Menu()
-        id_edit_line = menu_script.Append(wx.ID_ANY, "Editar &Texto da Fala Atual...\tF")
-        id_edit_spk = menu_script.Append(wx.ID_ANY, "Trocar &Personagem da Fala Atual...\tShift+F")
-        id_ins_after = menu_script.Append(wx.ID_ANY, "&Inserir Falas Abaixo...\tInsert")
-        id_ins_before = menu_script.Append(wx.ID_ANY, "Inserir Falas A&cima...\tShift+Insert")
+        id_edit_line = menu_script.Append(wx.ID_ANY, "Editar &Texto da Fala Atual... (F)")
+        id_edit_spk = menu_script.Append(wx.ID_ANY, "Trocar &Personagem da Fala Atual... (Shift+F)")
+        id_ins_after = menu_script.Append(wx.ID_ANY, "&Inserir Falas Abaixo... (Insert)")
+        id_ins_before = menu_script.Append(wx.ID_ANY, "Inserir Falas A&cima... (Shift+Insert)")
         menu_script.AppendSeparator()
-        id_gen_tts = menu_script.Append(wx.ID_ANY, "&Gerar Voz ElevenLabs (Fila em 2º Plano)\tG")
-        id_new_take = menu_script.Append(wx.ID_ANY, "Gerar &Novo Take Inédito\tShift+G")
-        id_queue = menu_script.Append(wx.ID_ANY, "Consultar &Fila de Geração\tU")
+        id_gen_tts = menu_script.Append(wx.ID_ANY, "&Gerar Voz ElevenLabs (Fila em 2º Plano) (G)")
+        id_new_take = menu_script.Append(wx.ID_ANY, "Gerar &Novo Take Inédito (Shift+G)")
+        id_queue = menu_script.Append(wx.ID_ANY, "Consultar &Fila de Geração (U)")
         menu_script.AppendSeparator()
         id_scene_mgr = menu_script.Append(wx.ID_ANY, "Gerenciador Estrutural de &Cenas...\tAlt+C")
-        id_scene_events = menu_script.Append(wx.ID_ANY, "Gerenciador de &Efeitos Sonoros da Cena...\tCtrl+Tab")
+        id_scene_events = menu_script.Append(wx.ID_ANY, "Gerenciador de &Efeitos Sonoros da Cena... (Ctrl+Tab)")
 
         # 4. Menu Vozes e Elenco
         menu_voices = wx.Menu()
-        id_my_voices = menu_voices.Append(wx.ID_ANY, "Catálogo: &Minhas Vozes ElevenLabs...\tV")
-        id_comm_voices = menu_voices.Append(wx.ID_ANY, "Catálogo: &Biblioteca da Comunidade...\tB")
-        id_voice_profile = menu_voices.Append(wx.ID_ANY, "&Construtor Guiado de Perfil Vocal...\tCtrl+P")
-        id_voice_tracks = menu_voices.Append(wx.ID_ANY, "&Gerenciador de Faixas de Voz da Fala (Coro/Camadas)...\tShift+L")
+        id_my_voices = menu_voices.Append(wx.ID_ANY, "Catálogo: &Minhas Vozes ElevenLabs... (V)")
+        id_comm_voices = menu_voices.Append(wx.ID_ANY, "Catálogo: &Biblioteca da Comunidade... (B)")
+        id_voice_profile = menu_voices.Append(wx.ID_ANY, "&Construtor Guiado de Perfil Vocal... (Ctrl+P)")
+        id_voice_tracks = menu_voices.Append(wx.ID_ANY, "&Gerenciador de Faixas de Voz da Fala (Coro/Camadas)... (Shift+L)")
 
         # 5. Menu Painéis
         menu_panels = wx.Menu()
         id_p1 = menu_panels.Append(wx.ID_ANY, "&1. Roteiro Vivo & Direção de Diálogo\tAlt+1")
-        id_p2 = menu_panels.Append(wx.ID_ANY, "&2. Bibliotecário de Efeitos Sonoros (SFX)\tAlt+2")
+        id_p2 = menu_panels.Append(wx.ID_ANY, "&2. Gerenciador Unificado de Efeitos Sonoros (SFX)...\tAlt+2")
         id_p3 = menu_panels.Append(wx.ID_ANY, "&3. Mixer Inteligente de 4 Camadas\tAlt+3")
         id_p4 = menu_panels.Append(wx.ID_ANY, "&4. Host Acessível de Plugins VST3 (60 Plugins)\tAlt+4")
         id_p5 = menu_panels.Append(wx.ID_ANY, "&5. Configurações & Diagnóstico\tAlt+5")
@@ -193,7 +200,7 @@ class EchosphereMainFrame(wx.Frame):
         # 6. Menu Diagnóstico e Ajuda
         menu_help = wx.Menu()
         id_help_ctx = menu_help.Append(wx.ID_HELP, "Ouvir &Atalhos do Painel Atual\tF1")
-        id_mix_health = menu_help.Append(wx.ID_ANY, "Ouvir Resumo de &Saúde da Mixagem\tM")
+        id_mix_health = menu_help.Append(wx.ID_ANY, "Ouvir Resumo de &Saúde da Mixagem (M)")
         id_flag_bug = menu_help.Append(wx.ID_ANY, "Marcar &Bug na Caixa-Preta (Flight Recorder)\tF12")
         menu_help.AppendSeparator()
         id_about_ver = menu_help.Append(wx.ID_ABOUT, f"&Sobre / Versão do Echosphere Studio (v{APP_VERSION})")
@@ -210,9 +217,11 @@ class EchosphereMainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda e: self.open_new_project_dialog(), id_new)
         self.Bind(wx.EVT_MENU, lambda e: self.open_project_dialog(), id_open)
         self.Bind(wx.EVT_MENU, lambda e: self.controller.save_project(), id_save)
+        self.Bind(wx.EVT_MENU, lambda e: self.open_export_dialog(), id_export_audio)
+        self.Bind(wx.EVT_MENU, lambda e: self.export_project_backup_dialog(), id_export_json)
+        self.Bind(wx.EVT_MENU, lambda e: self.import_project_backup_dialog(), id_import_json)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_paste_script_dialog(), id_paste)
         self.Bind(wx.EVT_MENU, lambda e: self.open_import_audio_dialog(), id_import_wav)
-        self.Bind(wx.EVT_MENU, lambda e: self.open_sfx_library_folder_dialog(), id_sfx_folder)
         self.Bind(wx.EVT_MENU, lambda e: self.Close(), id_exit)
 
         self.Bind(wx.EVT_MENU, lambda e: self.controller.undo(), id_undo)
@@ -235,7 +244,7 @@ class EchosphereMainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_voice_tracks_dialog(), id_voice_tracks)
 
         self.Bind(wx.EVT_MENU, lambda e: self.switch_to_panel("SCRIPT"), id_p1)
-        self.Bind(wx.EVT_MENU, lambda e: self.switch_to_panel("SFX_LIBRARIAN"), id_p2)
+        self.Bind(wx.EVT_MENU, lambda e: self._open_unified_sfx_manager(), id_p2)
         self.Bind(wx.EVT_MENU, lambda e: self.switch_to_panel("MIXER"), id_p3)
         self.Bind(wx.EVT_MENU, lambda e: self.switch_to_panel("VST_RACK"), id_p4)
         self.Bind(wx.EVT_MENU, lambda e: self.switch_to_panel("SETTINGS"), id_p5)
@@ -253,28 +262,21 @@ class EchosphereMainFrame(wx.Frame):
         self.notebook.SetName("Painéis do Echosphere Studio")
 
         self.script_panel = ScriptTimelinePanel(self.notebook, controller=self.controller)
-        self.sfx_panel = SfxLibrarianPanel(
-            self.notebook,
-            controller=self.controller,
-            on_return_to_script=lambda: self.switch_to_panel("SCRIPT"),
-        )
         self.mixer_panel = SceneMixerPanel(self.notebook, controller=self.controller)
         self.vst_panel = VstRackPanel(self.notebook, controller=self.controller)
         self.settings_panel = SettingsPanel(self.notebook, controller=self.controller)
 
         self.panels_by_id: Dict[str, wx.Panel] = {
             "SCRIPT": self.script_panel,
-            "SFX_LIBRARIAN": self.sfx_panel,
             "MIXER": self.mixer_panel,
             "VST_RACK": self.vst_panel,
             "SETTINGS": self.settings_panel,
         }
 
         self.notebook.AddPage(self.script_panel, "1. Roteiro Vivo (Alt+1)")
-        self.notebook.AddPage(self.sfx_panel, "2. Efeitos Sonoros SFX (Alt+2)")
-        self.notebook.AddPage(self.mixer_panel, "3. Mixer 4 Camadas (Alt+3)")
-        self.notebook.AddPage(self.vst_panel, "4. Rack Plugins VST3 (Alt+4)")
-        self.notebook.AddPage(self.settings_panel, "5. Configurações (Alt+5)")
+        self.notebook.AddPage(self.mixer_panel, "2. Mixer 4 Camadas (Alt+3)")
+        self.notebook.AddPage(self.vst_panel, "3. Rack Plugins VST3 (Alt+4)")
+        self.notebook.AddPage(self.settings_panel, "4. Configurações (Alt+5)")
 
         self.notebook.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_notebook_page_changed)
 
@@ -327,7 +329,6 @@ class EchosphereMainFrame(wx.Frame):
 
         self._last_project_fingerprint = self._compute_project_fingerprint()
         self.script_panel.sync_from_project()
-        self.sfx_panel.sync_from_project()
         self.mixer_panel.sync_from_project()
         self.vst_panel.sync_from_project()
         self._update_title_and_statusbar()
@@ -341,6 +342,7 @@ class EchosphereMainFrame(wx.Frame):
             self.script_panel.waveform.Refresh()
             self._update_title_and_statusbar()
         elif was_playing:
+            self.controller._sync_speaker_context()
             self.script_panel.waveform.Refresh()
             self._update_title_and_statusbar()
 
@@ -386,8 +388,6 @@ class EchosphereMainFrame(wx.Frame):
 
         if panel_id == "SCRIPT":
             self.script_panel.focus_main_control()
-        elif panel_id == "SFX_LIBRARIAN":
-            self.sfx_panel.focus_main_control(select_all=True)
         elif panel_id == "MIXER":
             self.mixer_panel.focus_main_control()
         elif panel_id == "VST_RACK":
@@ -458,19 +458,59 @@ class EchosphereMainFrame(wx.Frame):
         dlg.Destroy()
         self._on_controller_state_change()
 
+    def open_export_dialog(self) -> None:
+        from ui_wx.dialogs.export_dialog import ExportProjectDialog
+
+        dlg = ExportProjectDialog(
+            parent=self,
+            controller=self.controller,
+            origin_element_id=self.controller.active_element_id,
+            origin_control=wx.Window.FindFocus(),
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+        self._on_controller_state_change()
+
+    def export_project_backup_dialog(self) -> None:
+        from pathlib import Path
+        with wx.FileDialog(
+            self,
+            "Exportar Backup de Projeto (.echo.json)",
+            wildcard="Projeto Echosphere (*.echo.json)|*.echo.json",
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                out = self.controller.state.project_service.export_project_to_json_file(
+                    self.controller.project, Path(dlg.GetPath())
+                )
+                self.controller.announce(f"Backup exportado em: {out.name}.")
+
+    def import_project_backup_dialog(self) -> None:
+        with wx.FileDialog(
+            self,
+            "Importar Backup de Projeto (.echo.json)",
+            wildcard="Projeto Echosphere (*.echo.json)|*.echo.json",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.controller.open_project(dlg.GetPath())
+                self._on_controller_state_change()
+
     def open_import_audio_dialog(self) -> None:
         ln = self.script_panel.current_line
-        if not ln:
+        sc = self.script_panel.current_scene
+        if not ln or not sc:
             return
         dlg = ImportAudioDialog(
             parent=self,
             controller=self.controller,
             line=ln,
+            scene_id=sc.id,
             origin_control=wx.Window.FindFocus(),
-            on_done=lambda: self._on_controller_state_change(),
         )
         dlg.ShowModal()
         dlg.Destroy()
+        self._on_controller_state_change()
 
     def open_voice_profile_builder(self) -> None:
         ln = self.script_panel.current_line
@@ -485,24 +525,9 @@ class EchosphereMainFrame(wx.Frame):
         dlg.Destroy()
         self._on_controller_state_change()
 
-    def open_sfx_library_folder_dialog(self) -> None:
-        from ui_wx.dialogs.project_dialogs import SfxLibraryFolderDialog
-
-        def _after_change(_res: Dict[str, Any]) -> None:
-            self.sfx_panel.sync_from_project()
-            self.sfx_panel.run_search(self.sfx_panel.search_input.GetValue(), announce_count=False)
-            self.settings_panel.sync_from_project()
-            self._on_controller_state_change()
-
-        dlg = SfxLibraryFolderDialog(
-            parent=self,
-            controller=self.controller,
-            origin_control=wx.Window.FindFocus(),
-            origin_panel=self.controller.active_panel,
-            on_done=_after_change,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
+    def _open_unified_sfx_manager(self) -> None:
+        self.switch_to_panel("SCRIPT", announce=False)
+        self.script_panel._open_markers_dropdown()
 
     def announce_context_help(self) -> None:
         panel = self.controller.active_panel
@@ -573,11 +598,20 @@ class EchosphereMainFrame(wx.Frame):
                 self.controller.toggle_telemetry()
             return
 
-        # Alt+1..5 -> Navegação direta entre os 5 painéis
+        # Alt+1..5 -> Navegação direta entre os painéis (Alt+2 abre o Gerenciador Unificado de Efeitos da Cena)
         if alt and not ctrl and not shift and ord("1") <= code <= ord("5"):
-            idx = code - ord("1")
-            if 0 <= idx < len(PANEL_ORDER):
-                self.switch_to_panel(PANEL_ORDER[idx], announce=True)
+            panel_hotkey_map = {
+                ord("1"): "SCRIPT",
+                ord("3"): "MIXER",
+                ord("4"): "VST_RACK",
+                ord("5"): "SETTINGS",
+            }
+            if code == ord("2"):
+                self._open_unified_sfx_manager()
+                return
+            target_pid = panel_hotkey_map.get(code)
+            if target_pid:
+                self.switch_to_panel(target_pid, announce=True)
             return
 
         # F6 / Shift+F6 / Ctrl+F6 -> Ciclagem e Dropdown de Painéis
@@ -612,16 +646,17 @@ class EchosphereMainFrame(wx.Frame):
                 self.open_project_dialog()
                 return
 
+            if code == ord("E") and ctrl and not alt and not shift:
+                self.open_export_dialog()
+                return
+
             if code == ord("P") and ctrl and not alt and not shift:
-                if self.controller.active_panel == "SFX_LIBRARIAN":
-                    self.sfx_panel.open_library_folder_dialog(origin_control=focused)
-                else:
-                    self.open_voice_profile_builder()
+                self.open_voice_profile_builder()
                 return
 
             uni = event.GetUnicodeKey()
             if (code in (ord("/"), wx.WXK_DIVIDE) and not ctrl and not alt and not shift) or (
-                uni == ord("/") and not shift
+                uni == ord("/") and not shift and not ctrl and not alt
             ):
                 self.open_command_palette()
                 return
@@ -644,9 +679,21 @@ class EchosphereMainFrame(wx.Frame):
                     if handled:
                         return
 
+            if self.controller.active_panel == "SETTINGS":
+                if self.settings_panel.list_ctrl and focused != self.settings_panel.list_ctrl:
+                    self.settings_panel.list_ctrl.SetFocus()
+                handled = self.settings_panel.handle_key_event(
+                    key_code=code,
+                    ctrl=ctrl,
+                    alt=alt,
+                    shift=shift,
+                )
+                if handled:
+                    return
+
             # Transporte global (`Space` / `Ctrl+Space`) nos painéis de áudio (MIXER / VST_RACK),
-            # excluindo SFX_LIBRARIAN (Regra 1) e SETTINGS (onde Espaço cicla opções, Regra 9)
-            if code == wx.WXK_SPACE and self.controller.active_panel not in ("SFX_LIBRARIAN", "SCRIPT", "SETTINGS"):
+            # excluindo SCRIPT e SETTINGS (onde Espaço cicla opções, Regra 9)
+            if code == wx.WXK_SPACE and self.controller.active_panel not in ("SCRIPT", "SETTINGS"):
                 if self.controller.is_currently_playing():
                     self.controller.pause_playback()
                 else:
@@ -659,6 +706,10 @@ class EchosphereMainFrame(wx.Frame):
         try:
             if self.timer.IsRunning():
                 self.timer.Stop()
+        except Exception:
+            pass
+        try:
+            self.controller.state.close()
         except Exception:
             pass
         event.Skip()

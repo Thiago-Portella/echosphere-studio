@@ -1,3 +1,4 @@
+# Role: controller
 """Diálogo da Paleta de Comandos Natural (`/`) em wxPython.
 
 Permite digitar comandos naturais (ex.: `/volume +3db`, `/ambiente taverna`, `/cortar silencio`,
@@ -11,6 +12,7 @@ from typing import Callable, Dict, List, Optional
 import wx
 
 from ui_wx.controller import StudioController
+from ui_wx.focus_guard import safe_focus, schedule_safe_focus
 from ui_wx.voice_profile import normalize_nfkd
 
 COMMAND_SUGGESTIONS: List[Dict[str, str]] = [
@@ -36,6 +38,10 @@ COMMAND_SUGGESTIONS: List[Dict[str, str]] = [
     {"cmd": "/resumo mix", "desc": "Lê o Resumo de Saúde da Mixagem (LUFS, Pico e Mascaramento Vocal)"},
     {"cmd": r"/biblioteca G:\Meu Drive\coisas do thiago\midias", "desc": "Define a pasta principal da Biblioteca de Áudio (SFX/Mídias)"},
     {"cmd": "/indexar sfx", "desc": "Reindexa todos os arquivos de áudio da pasta configurada"},
+    {"cmd": "/exportar", "desc": "Abre o diálogo de Exportação e Masterização de Áudio (Ctrl+E)"},
+    {"cmd": "/parar musica", "desc": "Define ponto de saída (fade-out) para a música ativa no cursor da cena"},
+    {"cmd": "/parar ambiente", "desc": "Define ponto de saída (fade-out) para a ambiência ativa no cursor da cena"},
+    {"cmd": "/gerar sfx explosao laser", "desc": "Gera efeito sonoro procedural ou com IA (ElevenLabs SFX)"},
 ]
 
 
@@ -72,11 +78,7 @@ class CommandPaletteDialog(wx.Dialog):
             "Paleta de Comandos Natural aberta. Digite um comando como volume +3db, cortar silencio, "
             "ambiente taverna, criar voz ou use Setas Cima e Baixo nas sugestões, Enter executa e Escape fecha."
         )
-        wx.CallLater(30, self._focus_input)
-
-    def _focus_input(self) -> None:
-        if self and self.cmd_input:
-            self.cmd_input.SetFocus()
+        schedule_safe_focus(self.cmd_input)
 
     def _build_ui(self) -> None:
         sizer = wx.BoxSizer(wx.VERTICAL)
@@ -169,6 +171,10 @@ class CommandPaletteDialog(wx.Dialog):
             self._cancel()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            focused = wx.Window.FindFocus()
+            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_exec", None):
+                event.Skip()
+                return
             self._execute()
             return
         event.Skip()
@@ -191,12 +197,8 @@ class CommandPaletteDialog(wx.Dialog):
         event.Skip()
 
     def _restore_origin_focus(self) -> None:
+        safe_focus(self.origin_control)
         self.controller.record_focus_change(self.origin_element_id)
-        if self.origin_control is not None:
-            try:
-                wx.CallLater(30, self.origin_control.SetFocus)
-            except Exception:
-                pass
 
     def _execute(self) -> None:
         raw_val = self.cmd_input.GetValue().strip()
@@ -216,9 +218,11 @@ class CommandPaletteDialog(wx.Dialog):
                 if prompt_part.lower().startswith(prefix):
                     prompt_part = prompt_part[len(prefix) :].strip()
                     break
-            self._restore_origin_focus()
             if self.IsModal():
                 self.EndModal(wx.ID_OK)
+            else:
+                self.Close()
+            self._restore_origin_focus()
             if self.on_open_voice_hub:
                 self.on_open_voice_hub("DESIGN", prompt_part)
             return
@@ -233,9 +237,11 @@ class CommandPaletteDialog(wx.Dialog):
                 if q_part.lower().startswith(prefix):
                     q_part = q_part[len(prefix) :].strip()
                     break
-            self._restore_origin_focus()
             if self.IsModal():
                 self.EndModal(wx.ID_OK)
+            else:
+                self.Close()
+            self._restore_origin_focus()
             if self.on_open_voice_hub:
                 self.on_open_voice_hub("COMMUNITY", q_part)
             return
@@ -248,24 +254,78 @@ class CommandPaletteDialog(wx.Dialog):
                     break
             tab = "COMMUNITY" if "comunidade" in q_part.lower() else "MY_VOICES"
             clean_q = q_part.replace("comunidade", "").replace("Comunidade", "").strip()
-            self._restore_origin_focus()
             if self.IsModal():
                 self.EndModal(wx.ID_OK)
+            else:
+                self.Close()
+            self._restore_origin_focus()
             if self.on_open_voice_hub:
                 self.on_open_voice_hub(tab, clean_q)
             return
 
-        self.controller.execute_natural_command(raw_val)
-        self._restore_origin_focus()
+        if norm_cmd.startswith("exportar"):
+            if self.IsModal():
+                self.EndModal(wx.ID_OK)
+            else:
+                self.Close()
+            self._restore_origin_focus()
+            parent = self.GetParent()
+            if not hasattr(parent, "open_export_dialog"):
+                parent = self.GetTopLevelParent()
+            if hasattr(parent, "open_export_dialog"):
+                wx.CallAfter(parent.open_export_dialog)
+            return
+
+        if norm_cmd.startswith("parar musica") or norm_cmd.startswith("parar ambiente") or norm_cmd.startswith("ponto de saida"):
+            if self.IsModal():
+                self.EndModal(wx.ID_OK)
+            else:
+                self.Close()
+            self._restore_origin_focus()
+            parent = self.GetParent()
+            if not hasattr(parent, "script_panel"):
+                parent = self.GetTopLevelParent()
+            if hasattr(parent, "script_panel"):
+                wx.CallAfter(parent.script_panel.set_exit_anchor_point_at_cursor)
+            return
+
+        if norm_cmd.startswith("gerar sfx") or norm_cmd.startswith("gerar efeito"):
+            prompt_part = raw_val.lstrip("/")
+            for prefix in ("gerar sfx", "gerar efeito"):
+                if prompt_part.lower().startswith(prefix):
+                    prompt_part = prompt_part[len(prefix) :].strip()
+                    break
+            if self.IsModal():
+                self.EndModal(wx.ID_OK)
+            else:
+                self.Close()
+            self._restore_origin_focus()
+            parent = self.GetParent()
+            def _open_gen_dialog() -> None:
+                from ui_wx.dialogs.generate_sfx_dialog import GenerateSfxDialog
+                dlg = GenerateSfxDialog(
+                    parent=parent,
+                    controller=self.controller,
+                    initial_prompt=prompt_part,
+                    origin_element_id=self.origin_element_id,
+                    origin_control=self.origin_control,
+                )
+                dlg.ShowModal()
+                dlg.Destroy()
+            wx.CallAfter(_open_gen_dialog)
+            return
+
         if self.IsModal():
             self.EndModal(wx.ID_OK)
         else:
             self.Close()
+        self._restore_origin_focus()
+        self.controller.execute_natural_command(raw_val)
 
     def _cancel(self) -> None:
-        self.controller.announce("Paleta de comandos fechada.")
-        self._restore_origin_focus()
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
         else:
             self.Close()
+        self._restore_origin_focus()
+        self.controller.announce("Paleta de comandos fechada.")

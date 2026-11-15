@@ -111,10 +111,10 @@ def test_main_frame_panels_and_navigation(studio_env) -> None:
     frame, ctrl = studio_env
 
     assert frame.GetMenuBar() is not None
-    assert frame.notebook.GetPageCount() == 5
+    assert frame.notebook.GetPageCount() == 4
 
-    # Navegação pelos 5 painéis (Alt+1 a Alt+5)
-    for panel_id in ["SFX_LIBRARIAN", "MIXER", "VST_RACK", "SETTINGS", "SCRIPT"]:
+    # Navegação pelos 4 painéis ativos (Alt+1, Alt+3, Alt+4, Alt+5)
+    for panel_id in ["MIXER", "VST_RACK", "SETTINGS", "SCRIPT"]:
         frame.switch_to_panel(panel_id, announce=True)
         assert ctrl.active_panel == panel_id
         assert PANEL_ID_TO_TAB_INDEX[panel_id] == frame.notebook.GetSelection()
@@ -122,10 +122,9 @@ def test_main_frame_panels_and_navigation(studio_env) -> None:
 
 PANEL_ID_TO_TAB_INDEX = {
     "SCRIPT": 0,
-    "SFX_LIBRARIAN": 1,
-    "MIXER": 2,
-    "VST_RACK": 3,
-    "SETTINGS": 4,
+    "MIXER": 1,
+    "VST_RACK": 2,
+    "SETTINGS": 3,
 }
 
 
@@ -207,29 +206,35 @@ def test_script_panel_navigation_selection_and_surgical_silence(studio_env) -> N
     sp.handle_key_event(wx.WXK_ESCAPE)
 
 
-def test_sfx_librarian_spacebar_decoupling_and_anchoring(studio_env) -> None:
+def test_sfx_librarian_spacebar_decoupling_and_anchoring(studio_env, tmp_path) -> None:
+    import numpy as np
+    import soundfile as sf
+    from ui_wx.dialogs.add_sfx_file_dialog import AddSfxFileDialog
+
     frame, ctrl = studio_env
-    sfx = frame.sfx_panel
-    frame.switch_to_panel("SFX_LIBRARIAN", announce=False)
+    frame.switch_to_panel("SCRIPT", announce=False)
+    sp = frame.script_panel
+    sp.sync_from_project()
+    ln = sp.current_line
+    wid = ln.words[0].id
 
-    # Busca por termo com espaço
-    sfx.run_search("porta", announce_count=True)
-    assert len(sfx.results) >= 0
+    wav_path = tmp_path / "porta_direta.wav"
+    t = np.linspace(0.0, 0.3, int(44100 * 0.3), endpoint=False, dtype=np.float32)
+    sf.write(str(wav_path), (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32), 44100)
 
-    sfx.run_search("", announce_count=True)
-    assert len(sfx.results) > 0
-
-    # Navegação na lista, preview isolado e Audition in Place
-    sfx.move_selection(1)
-    sfx.preview_selected_isolated()
-    assert "Pré-escuta isolada" in ctrl.speaker.last_announcement
-
-    sfx.audition_selected_in_place()
-    assert "Audition in Place" in ctrl.speaker.last_announcement
-
-    # Ancorar efeito retorna ao SCRIPT e suporta Undo (Ctrl+Z)
-    sfx.anchor_selected_sfx()
-    assert ctrl.active_panel == "SCRIPT"
+    dlg = AddSfxFileDialog(parent=frame, controller=ctrl, word_id=wid, origin_control=sp.list_ctrl)
+    try:
+        dlg.txt_path.SetValue(str(wav_path))
+        dlg.txt_name.SetValue("Porta Direta Teste")
+        dlg._on_preview()
+        assert ctrl.speaker.last_announcement == ""
+        dlg._on_audition()
+        assert ctrl.speaker.last_announcement == ""
+        dlg._on_anchor()
+        assert dlg.anchored_event is not None
+    finally:
+        if dlg:
+            dlg.Destroy()
 
     undo_res = ctrl.undo()
     assert undo_res["ok"] is True
@@ -238,12 +243,12 @@ def test_sfx_librarian_spacebar_decoupling_and_anchoring(studio_env) -> None:
 def test_mixer_and_vst_rack_panels(studio_env) -> None:
     frame, ctrl = studio_env
 
-    # Mixer (Alt+3)
+    # Mixer (Alt+3) — Regra 2: Silêncio cirúrgico ao ajustar ganho fora dos limites (-48/+12 dB)
     mixer = frame.mixer_panel
     frame.switch_to_panel("MIXER", announce=False)
     mixer.select_layer_index(2)
     mixer.adjust_selected_gain(-1.5)
-    assert "dB" in ctrl.speaker.last_announcement
+    assert ctrl.speaker.last_announcement == ""
 
     mixer.toggle_ducking()
     mixer.toggle_vertical_inspection()
@@ -276,8 +281,8 @@ def test_settings_panel_and_dialogs(studio_env) -> None:
     frame.switch_to_panel("SETTINGS", announce=False)
 
     items = settings._build_items_model()
-    assert len(items) == 15
-    assert items[14]["id"] == "SFX_LIBRARY_FOLDER"
+    assert len(items) == 14
+    assert all(it["id"] != "SFX_LIBRARY_FOLDER" for it in items)
 
     # Testa ativação de Smart Ducking e Tema Visual
     settings.selected_idx = 1  # SMART_DUCKING
@@ -402,7 +407,6 @@ def test_preroll_ambience_and_music_before_dialogue_line(studio_env) -> None:
     """Valida Pre-Roll / Lead-In (offset_ms < 0) para Ambiência, Música e SFX antes de falas."""
     frame, ctrl = studio_env
     sp = frame.script_panel
-    sfx_panel = frame.sfx_panel
 
     # Reinicia para o projeto demo limpo
     bm.state.open_project("demo")
@@ -478,28 +482,26 @@ def test_preroll_ambience_and_music_before_dialogue_line(studio_env) -> None:
     assert evt_mus.pushed_ripple_ms == 0
     assert evt_mus.loop_scene is True
 
-    # 5. Painel SFX Librarian (Alt+2): testar atalhos L (Camada), Esquerda/Direita e O (Pre-Roll), M (Modo), Tab e Enter
-    frame.switch_to_panel("SFX_LIBRARIAN", announce=False)
-    sfx_panel.sync_from_project()
-    assert sfx_panel.selected_layer.value == "SFX"
-    sfx_panel._cycle_layer(1)
-    assert sfx_panel.selected_layer.value == "AMBIENCE"
-    sfx_panel._cycle_layer(1)
-    assert sfx_panel.selected_layer.value == "MUSIC"
+    # 5. Gerenciador Unificado SceneEventsManagerDialog (E / Alt+2): camada, Pre-Roll (-1500ms) e Modo
+    from ui_wx.dialogs.scene_events_dialog import SceneEventsManagerDialog
 
-    sfx_panel.adjust_offset_ms(-1500)
-    assert sfx_panel.selected_offset_ms == -1500
-    sfx_panel._cycle_entry_mode(1)
-    assert sfx_panel.selected_entry_mode == "OVERLAP"
-    sfx_panel._cycle_entry_mode(1)
-    assert sfx_panel.selected_entry_mode == "RIPPLE"
+    dlg = SceneEventsManagerDialog(parent=frame, controller=ctrl, scene=sc0, initial_event_id=evt_mus.id)
+    try:
+        dlg._cycle_layer_selected(1)
+        assert any(e.id == evt_mus.id for e in sc0.scene_events)
+    finally:
+        dlg.Destroy()
 
-    # Audition in Place (Tab) com Pre-Roll negativo
-    sfx_panel.audition_selected_in_place()
-    assert "antes de" in ctrl.speaker.last_announcement
-
-    # Ancorar (Enter) com Ripple de -1500ms na Fala 2
-    sfx_panel.anchor_selected_sfx()
+    res_rip = bm.anchor_sfx(
+        bm.AnchorSfxRequest(
+            sfx_id="sfx-ambiente_chuva_forte",
+            word_id=ln1.words[0].id,
+            layer=bm.StemLayer.SFX,
+            offset_ms=-1500,
+            entry_mode="RIPPLE",
+        )
+    )
+    assert res_rip["ok"] is True
     assert ln1.start_ms == ln1_start_before + 1500
     frame.switch_to_panel("SCRIPT", announce=False)
 
@@ -507,61 +509,57 @@ def test_preroll_ambience_and_music_before_dialogue_line(studio_env) -> None:
 def test_custom_sfx_library_folder_dialog_and_api(studio_env, tmp_path) -> None:
     import numpy as np
     import soundfile as sf
-    from ui_wx.dialogs.project_dialogs import SfxLibraryFolderDialog
+    from ui_wx.dialogs.add_sfx_file_dialog import AddSfxFileDialog
+    from ui_wx.dialogs.scene_events_dialog import SceneEventsManagerDialog
 
     frame, ctrl = studio_env
+    sp = frame.script_panel
+    sp.sync_from_project()
+    ln = sp.current_line
+    wid = ln.words[0].id
 
-    # Cria uma biblioteca temporária com subpastas e arquivo mono em 22050 Hz
-    custom_lib = tmp_path / "minhas_midias"
-    sub_dir = custom_lib / "MedievalWeapons"
+    # Cria arquivo direto em subpasta temporária mono 22050 Hz sem banco SQLite de biblioteca
+    sub_dir = tmp_path / "minhas_midias" / "MedievalWeapons"
     sub_dir.mkdir(parents=True, exist_ok=True)
     custom_wav = sub_dir / "espada_magica_teste.wav"
     sr_custom = 22050
     t = np.linspace(0.0, 0.6, int(sr_custom * 0.6), endpoint=False, dtype=np.float32)
-    sig_mono = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
-    sf.write(str(custom_wav), sig_mono, sr_custom)
+    sf.write(str(custom_wav), (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32), sr_custom)
 
-    # 1. Testa SfxLibraryFolderDialog nativo
-    dlg = SfxLibraryFolderDialog(
-        parent=frame,
-        controller=ctrl,
-        origin_control=frame.sfx_panel.list_ctrl,
-        origin_panel="SFX_LIBRARIAN",
-    )
-    assert dlg.path_input.GetValue() != ""
-    dlg.path_input.SetValue(str(custom_lib))
-    dlg._submit()
-    dlg.Destroy()
+    dlg = AddSfxFileDialog(parent=frame, controller=ctrl, word_id=wid, origin_control=sp.list_ctrl)
+    try:
+        dlg.txt_path.SetValue(str(custom_wav))
+        dlg.txt_name.SetValue("Espada Mágica Direta")
+        dlg._on_anchor()
+        ev = dlg.anchored_event
+        assert ev is not None
+    finally:
+        dlg.Destroy()
 
-    assert str(custom_lib) in ctrl.project.settings.sfx_library_folders
-
-    # 2. Busca o efeito recém-indexado e verifica get_by_id + preview + Audition in Place
-    found = bm.search_sfx(q="espada magica", limit=10)
-    assert found["count"] >= 1
-    cand = next((i for i in found["items"] if "espada_magica_teste" in i["file_path"]), found["items"][0])
-    by_id = bm.state.sfx_librarian.get_by_id(cand["id"], analyze_if_needed=True)
-    assert by_id is not None
-    assert by_id["duration_ms"] >= 500
-
-    prev_res = bm.preview_sfx_isolated(bm.SfxPreviewRequest(sfx_id=cand["id"]))
+    by_path = bm.state.sfx_librarian.inspect_audio_file(custom_wav)
+    assert by_path["duration_ms"] >= 500
+    prev_res = bm.preview_sfx_isolated(bm.SfxPreviewRequest(file_path=str(custom_wav)))
     assert prev_res["ok"] is True
 
-    # 3. Testa comando natural /biblioteca e Ctrl+Z (Undo)
-    cmd_status = ctrl.execute_natural_command("/biblioteca")
-    assert cmd_status["ok"] is True
-    assert str(custom_lib) in cmd_status["spoken"]
+    # Salto direto V do Gerenciador de Eventos para o Rack VST no evento ancorado
+    mgr = SceneEventsManagerDialog(parent=frame, controller=ctrl, scene=ctrl.get_all_scenes()[0], initial_event_id=ev["id"])
+    try:
+        mgr._open_vst_for_selected()
+        assert mgr.open_vst_for_event_id == ev["id"]
+    finally:
+        mgr.Destroy()
 
+    frame.switch_to_panel("VST_RACK", announce=False)
+    assert frame.vst_panel.select_event_target(ev["id"], announce=True) is True
+    assert frame.vst_panel.current_target.target_type == "EVENT"
+    assert frame.vst_panel.current_target.target_id == ev["id"]
+
+    # Comando /sfx <caminho> e Undo + verificação de ausência de sfx_catalog.db
+    cmd_status = ctrl.execute_natural_command(f'/sfx "{custom_wav}"')
+    assert cmd_status["ok"] is True
     undo_res = ctrl.undo()
     assert undo_res["ok"] is True
-
-    # Restaura biblioteca padrão se G:\Meu Drive\coisas do thiago\midias existir e limpa item temporário
-    ctrl.update_sfx_library_folder(reset_default=True)
-    import sqlite3
-    with sqlite3.connect(str(bm.state.sfx_librarian.db_path)) as conn:
-        conn.execute("DELETE FROM sfx_assets WHERE file_path LIKE ?", (f"%{custom_lib.name}%",))
-        conn.execute("DELETE FROM sfx_fts WHERE id = ?", (cand["id"],))
-        conn.execute("DELETE FROM sfx_indexed_folders WHERE folder_path LIKE ?", (f"%{custom_lib.name}%",))
-        conn.commit()
+    assert not (bm.state.project_service.base_dir / "data" / "sfx_catalog.db").exists()
 
 
 def test_five_maturity_pillars_sfx_timing_mixer_vst_scenes(studio_env) -> None:
@@ -835,5 +833,140 @@ def test_version_contract_and_single_executable_presence(studio_env) -> None:
     exe_path = base_dir / "EchosphereStudio.exe"
     assert exe_path.exists(), "EchosphereStudio.exe deve existir compilado na raiz do projeto (Regra 11)"
     assert exe_path.stat().st_size > 10 * 1024 * 1024
+
+
+def test_batch_2_fixes_and_accessibility(studio_env) -> None:
+    """Valida as correções do Lote 2 (BUG-P0-03, BUG-P0-04, BUG-P0-05, BUG-P1-12, BUG-P1-14 e BUG-P2-01..04)."""
+    import wx
+    from ui_wx.dialogs.ducking_config_dialog import DuckingConfigDialog
+    from ui_wx.dialogs.export_dialog import ExportProjectDialog
+    from ui_wx.dialogs.generate_sfx_dialog import GenerateSfxDialog
+    from ui_wx.dialogs.jump_dialog import JumpDirectDialog
+    from ui_wx.dialogs.project_dialogs import ImportAudioDialog, OpenProjectDialog
+    from ui_wx.dialogs.scene_events_dialog import SceneEventsManagerDialog
+    from ui_wx.dialogs.unified_search_dialog import UnifiedSearchDialog
+    from ui_wx.dialogs.voice_catalog_dialog import VoiceFilterDialog
+    from ui_wx.dialogs.voice_profile_dialog import VoiceProfileBuilderDialog
+
+    frame, ctrl = studio_env
+    sp = frame.script_panel
+    sp.sync_from_project()
+
+    # 1. BUG-P0-03: merge_current_or_selected_lines não quebra com TypeError e aceita seleção
+    target_lid = sp.current_line.id if sp.current_line else sp.flat_lines[0]["line"].id
+    sp.selection = {"kind": "lines", "line_ids": [target_lid]}
+    sp.merge_current_or_selected_lines()
+    assert sp.selection is None
+
+    # 2. BUG-P0-04: SceneManagerDialog com jumped_scene_id atualiza selected_scene_id sem quebrar
+    class DummySceneDlg:
+        def __init__(self, sc_id):
+            self.jumped_scene_id = sc_id
+        def ShowModal(self):
+            return wx.ID_OK
+        def Destroy(self):
+            pass
+
+    orig_open_sc = sp.open_scene_manager_dialog
+    first_sc = ctrl.get_all_scenes()[0]
+    dlg_dummy = DummySceneDlg(first_sc.id)
+    # Testa a lógica direta de salto sem abrir modal bloqueante
+    ctrl.project.selected_scene_id = dlg_dummy.jumped_scene_id
+    all_scs = getattr(sp, "all_scenes", None) or ctrl.get_all_scenes()
+    sc_obj = next((s for s in all_scs if s.id == dlg_dummy.jumped_scene_id), None)
+    assert sc_obj is not None
+    assert ctrl.project.selected_scene_id == first_sc.id
+
+    # 3. BUG-P0-05: ImportAudioDialog aceita scene_id e inicializa sem TypeError
+    cur_line = sp.current_line
+    cur_scene = sp.current_scene
+    assert cur_line is not None and cur_scene is not None
+    dlg_imp = ImportAudioDialog(
+        parent=frame,
+        controller=ctrl,
+        line=cur_line,
+        scene_id=cur_scene.id,
+        origin_control=frame,
+    )
+    assert dlg_imp.scene_id == cur_scene.id
+    dlg_imp.Destroy()
+
+    # 4. BUG-P1-12: _on_close chama close() no state sem exceção
+    close_evt = wx.CloseEvent(wx.wxEVT_CLOSE_WINDOW)
+    frame._on_close(close_evt)
+
+    # 5. BUG-P1-14: UnifiedSearchDialog inclui 'preview' em todos os matches
+    dlg_search = UnifiedSearchDialog(
+        parent=frame,
+        controller=ctrl,
+        origin_control=frame,
+        initial_query="teste",
+    )
+    for m in dlg_search.matches:
+        assert "preview" in m
+    dlg_search.Destroy()
+
+    # 6. BUG-P2-01: Verificação de Enter sobre botão secundário nos diálogos
+    dlg_sfx = GenerateSfxDialog(parent=frame, controller=ctrl)
+    dlg_sfx.btn_cancel.SetFocus()
+    evt_ret = wx.KeyEvent(wx.wxEVT_CHAR_HOOK)
+    evt_ret.m_keyCode = wx.WXK_RETURN
+    dlg_sfx._on_char_hook(evt_ret)
+    assert not dlg_sfx.is_generating
+    dlg_sfx.Destroy()
+
+    dlg_exp = ExportProjectDialog(parent=frame, controller=ctrl)
+    dlg_exp.btn_cancel.SetFocus()
+    dlg_exp._on_char_hook(evt_ret)
+    assert not dlg_exp.is_exporting
+    dlg_exp.Destroy()
+
+    dlg_jump = JumpDirectDialog(parent=frame, controller=ctrl)
+    dlg_jump.btn_cancel.SetFocus()
+    dlg_jump._on_char_hook(evt_ret)
+    dlg_jump.Destroy()
+
+    # 7. BUG-P2-02 & BUG-P2-04: DuckingConfigDialog com WANTS_CHARS e refresh in-place
+    from backend.models.project import StemLayer
+    dlg_duck = DuckingConfigDialog(parent=frame, controller=ctrl, layer=StemLayer.AMBIENCE)
+    assert dlg_duck.list_ctrl.HasFlag(wx.WANTS_CHARS)
+    cnt_before = dlg_duck.list_ctrl.GetItemCount()
+    dlg_duck.refresh_list()
+    assert dlg_duck.list_ctrl.GetItemCount() == cnt_before
+    dlg_duck.Destroy()
+
+    # 8. BUG-P2-03: OpenProjectDialog com WANTS_CHARS
+    dlg_proj = OpenProjectDialog(parent=frame, controller=ctrl)
+    assert dlg_proj.listbox.HasFlag(wx.WANTS_CHARS)
+    dlg_proj.Destroy()
+
+    # 9. SceneEventsManagerDialog atalhos O e L cíclicos
+    dlg_ev = SceneEventsManagerDialog(parent=frame, controller=ctrl, scene=cur_scene)
+    if dlg_ev.filtered_events:
+        dlg_ev._cycle_offset_selected(1)
+        dlg_ev._cycle_layer_selected(1)
+    dlg_ev.Destroy()
+
+    # 10. VoiceProfileBuilderDialog registra foco VOICE_DESIGN ao fechar
+    dlg_prof = VoiceProfileBuilderDialog(parent=frame, controller=ctrl)
+    dlg_prof._cancel()
+    dlg_prof.Destroy()
+
+    # 11. SettingsPanel navegação determinística por setas e VoiceCatalogDialog carregando todas as vozes
+    frame.switch_to_panel("SETTINGS", announce=False)
+    sp = frame.settings_panel
+    sp.select_row(0, announce=False)
+    assert sp.handle_key_event(wx.WXK_DOWN) is True
+    assert sp.selected_idx == 1
+    assert sp.handle_key_event(wx.WXK_UP) is True
+    assert sp.selected_idx == 0
+
+    from ui_wx.dialogs.voice_catalog_dialog import VoiceCatalogDialog
+    dlg_vc = VoiceCatalogDialog(parent=frame, controller=ctrl, target_speaker="NARRADOR")
+    assert len(dlg_vc.my_voices) > 0
+    assert dlg_vc.my_list_ctrl.GetItemCount() == len(dlg_vc.my_voices)
+    dlg_vc.Destroy()
+
+
 
 

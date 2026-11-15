@@ -513,10 +513,8 @@ class TestChallengerM41CommandParserAdversarial:
         call_s = mock_engine.batch_cleanup.call_args_list[-1]
         assert call_s.kwargs["max_pause_ms"] == 300.0
 
-        # When entering in milliseconds: 300ms -> evaluates to 400.0 ms due to line 177 bug!
+        # When entering in milliseconds: 300ms -> evaluates to 300.0 ms after BUG-P1-07 fix!
         parser.execute("/cortar silencio 300ms", mock_project)
         call_ms = mock_engine.batch_cleanup.call_args_list[-1]
-        # Empirically verify that it evaluates to 400.0 ms (bug observed):
         actual_val = call_ms.kwargs["max_pause_ms"]
-        # Document the bug: user requested 300ms, but engine received 400.0
-        assert actual_val == 400.0, f"Expected buggy behavior of 400.0, got {actual_val}"
+        assert actual_val == 300.0, f"Expected fixed behavior of 300.0, got {actual_val}"

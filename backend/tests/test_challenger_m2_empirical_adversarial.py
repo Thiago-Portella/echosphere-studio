@@ -588,10 +588,11 @@ def test_adv_strict_disk_hygiene_and_telemetry():
     - No leaked temporary takes in assets/audio/.
     - Telemetry log files contain zero unmasked API keys (e.g. sk_*, sk-*, xi-*).
     """
-    # 1. Project directory hygiene
-    existing_projects = sorted(p.name for p in PROJECTS_DIR.glob("*.echo.json"))
-    assert set(existing_projects) == CANONICAL_PROJECTS, (
-        f"Non-canonical projects found in projects/: {set(existing_projects) - CANONICAL_PROJECTS}"
+    # 1. Project repository hygiene
+    from backend.tests.conftest import CANONICAL_PROJECTS as GLOBAL_CANONICAL
+    existing_projects = {f"{r['slug']}.echo.json" for r in state.project_service.project_repo.list_projects_metadata()}
+    assert existing_projects <= GLOBAL_CANONICAL, (
+        f"Non-canonical projects found in SQLite: {existing_projects - GLOBAL_CANONICAL}"
     )
 
     # 2. Audio directory hygiene

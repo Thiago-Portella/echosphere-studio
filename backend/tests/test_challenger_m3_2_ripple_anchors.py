@@ -465,7 +465,7 @@ def test_cascading_timeline_ripple_exact_millisecond_parity():
     assert l4.words[1].end_ms == 23500 + 10000    # 33500
 
 
-def test_corrupted_and_extreme_file_import_stress():
+def test_corrupted_and_extreme_file_import_stress(tmp_path: Path):
     """
     Empirical Challenge 3: Corrupted & Extreme File Import Stress.
     Submits invalid, corrupted, empty, non-existent, and non-audio files to import endpoints:
@@ -496,85 +496,91 @@ def test_corrupted_and_extreme_file_import_stress():
     stress_files: List[Tuple[str, Path]] = []
 
     # 1. Zero-byte file
-    p_zero = AUDIO_DIR / "test_stress_zero_byte.wav"
+    p_zero = tmp_path / "test_stress_zero_byte.wav"
     p_zero.write_bytes(b"")
     stress_files.append(("zero_byte", p_zero))
 
     # 2. Valid WAV header with 0 audio frames
-    p_zero_samples = AUDIO_DIR / "test_stress_zero_samples.wav"
+    p_zero_samples = tmp_path / "test_stress_zero_samples.wav"
     sf.write(str(p_zero_samples), np.zeros((0, 2), dtype=np.float32), 44100, subtype="PCM_16")
     stress_files.append(("zero_samples", p_zero_samples))
 
     # 3. Plain text file with .wav extension
-    p_text = AUDIO_DIR / "test_stress_text_fake.wav"
+    p_text = tmp_path / "test_stress_text_fake.wav"
     p_text.write_text("ESTE ARQUIVO NAO E UM AUDIO VALIDO. APENAS TEXTO.")
     stress_files.append(("text_fake", p_text))
 
     # 4. Truncated binary header
-    p_trunc = AUDIO_DIR / "test_stress_truncated.wav"
+    p_trunc = tmp_path / "test_stress_truncated.wav"
     p_trunc.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00")
     stress_files.append(("truncated_binary", p_trunc))
 
     # 5. Non-audio file extension (.json)
-    p_json = AUDIO_DIR / "test_stress_data.json"
+    p_json = tmp_path / "test_stress_data.json"
     p_json.write_text('{"error": "not_an_audio_file", "valid": false}')
     stress_files.append(("json_file", p_json))
 
     # 6. Non-existent path
-    p_ghost = AUDIO_DIR / "ghost_file_definitely_does_not_exist_404.wav"
+    p_ghost = tmp_path / "ghost_file_definitely_does_not_exist_404.wav"
     stress_files.append(("ghost_file", p_ghost))
 
-    # Test all file paths against /api/script/import-audio
-    for label, path_obj in stress_files:
+    try:
+        # Test all file paths against /api/script/import-audio
+        for label, path_obj in stress_files:
+            undo_before = len(state.undo_stack)
+            redo_before = len(state.redo_stack)
+
+            res = client.post(
+                "/api/script/import-audio",
+                json={"line_id": "line-1", "file_path": str(path_obj)},
+            )
+
+            assert res.status_code == 200, f"Stress import for {label} crashed with {res.status_code}!"
+            data = res.json()
+
+            # For zero_samples, it may succeed with minimal clamped duration (200ms) or fail;
+            # for all corrupted/non-audio/ghost/zero-byte files, it MUST return ok=False.
+            if label in ("zero_byte", "text_fake", "truncated_binary", "json_file", "ghost_file"):
+                assert data["ok"] is False, f"Expected rejection for corrupted file {label}, but got ok=True!"
+                # Assert zero undo pollution: undo stack length must be identical
+                assert len(state.undo_stack) == undo_before, f"Undo stack polluted by failed import of {label}!"
+                assert len(state.redo_stack) == redo_before, f"Redo stack altered by failed import of {label}!"
+
+        # Test empty string and whitespace paths
+        for invalid_path in ("", "   ", "\t\n"):
+            undo_before = len(state.undo_stack)
+            res = client.post(
+                "/api/script/import-audio",
+                json={"line_id": "line-1", "file_path": invalid_path},
+            )
+            assert res.status_code == 200
+            assert res.json()["ok"] is False
+            assert len(state.undo_stack) == undo_before, "Empty path polluted undo stack!"
+
+        # Test directory path
         undo_before = len(state.undo_stack)
-        redo_before = len(state.redo_stack)
-
-        res = client.post(
+        res_dir = client.post(
             "/api/script/import-audio",
-            json={"line_id": "line-1", "file_path": str(path_obj)},
+            json={"line_id": "line-1", "file_path": str(AUDIO_DIR)},
         )
+        assert res_dir.status_code == 200
+        assert res_dir.json()["ok"] is False
+        assert len(state.undo_stack) == undo_before, "Directory path polluted undo stack!"
 
-        assert res.status_code == 200, f"Stress import for {label} crashed with {res.status_code}!"
-        data = res.json()
-
-        # For zero_samples, it may succeed with minimal clamped duration (200ms) or fail;
-        # for all corrupted/non-audio/ghost/zero-byte files, it MUST return ok=False.
-        if label in ("zero_byte", "text_fake", "truncated_binary", "json_file", "ghost_file"):
-            assert data["ok"] is False, f"Expected rejection for corrupted file {label}, but got ok=True!"
-            # Assert zero undo pollution: undo stack length must be identical
-            assert len(state.undo_stack) == undo_before, f"Undo stack polluted by failed import of {label}!"
-            assert len(state.redo_stack) == redo_before, f"Redo stack altered by failed import of {label}!"
-
-    # Test empty string and whitespace paths
-    for invalid_path in ("", "   ", "\t\n"):
+        # Test legacy alias endpoint /api/script/import with corrupted file
         undo_before = len(state.undo_stack)
-        res = client.post(
-            "/api/script/import-audio",
-            json={"line_id": "line-1", "file_path": invalid_path},
+        res_alias = client.post(
+            "/api/script/import",
+            json={"line_id": "line-1", "file_path": str(p_trunc)},
         )
-        assert res.status_code == 200
-        assert res.json()["ok"] is False
-        assert len(state.undo_stack) == undo_before, "Empty path polluted undo stack!"
-
-    # Test directory path
-    undo_before = len(state.undo_stack)
-    res_dir = client.post(
-        "/api/script/import-audio",
-        json={"line_id": "line-1", "file_path": str(AUDIO_DIR)},
-    )
-    assert res_dir.status_code == 200
-    assert res_dir.json()["ok"] is False
-    assert len(state.undo_stack) == undo_before, "Directory path polluted undo stack!"
-
-    # Test legacy alias endpoint /api/script/import with corrupted file
-    undo_before = len(state.undo_stack)
-    res_alias = client.post(
-        "/api/script/import",
-        json={"line_id": "line-1", "file_path": str(p_trunc)},
-    )
-    assert res_alias.status_code == 200
-    assert res_alias.json()["ok"] is False
-    assert len(state.undo_stack) == undo_before, "Alias endpoint /api/script/import polluted undo stack!"
+        assert res_alias.status_code == 200
+        assert res_alias.json()["ok"] is False
+        assert len(state.undo_stack) == undo_before, "Alias endpoint /api/script/import polluted undo stack!"
+    finally:
+        for _, path_obj in stress_files:
+            path_obj.unlink(missing_ok=True)
+        for leftover in AUDIO_DIR.glob("test_stress_*"):
+            leftover.unlink(missing_ok=True)
 
 
 def test_cache_immutability_during_mic_overdub_and_audio_import():

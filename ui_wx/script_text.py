@@ -1,3 +1,4 @@
+# Role: policy
 """Utilitários de texto do roteiro, tags de áudio ElevenLabs v3 e formatação de tempo."""
 
 from __future__ import annotations
@@ -62,17 +63,22 @@ def get_line_speakers(line: Any) -> List[str]:
     """Retorna a lista de personagens de uma fala (suporta falas coletivas/coro)."""
     if not line:
         return ["NARRADOR"]
+    pattern = r"[,+&]|\s+[eE]\s+"
     speakers = getattr(line, "speakers", None)
     if speakers is None and isinstance(line, dict):
         speakers = line.get("speakers")
     if isinstance(speakers, list) and speakers:
-        valid = [str(s).strip() for s in speakers if isinstance(s, str) and str(s).strip()]
-        if valid:
-            return valid
+        expanded: List[str] = []
+        for s in speakers:
+            if isinstance(s, str) and s.strip():
+                parts = [p.strip() for p in re.split(pattern, s) if p.strip()]
+                expanded.extend(parts if parts else [s.strip()])
+        if expanded:
+            return expanded
     raw_spk = getattr(line, "speaker", None)
     if raw_spk is None and isinstance(line, dict):
         raw_spk = line.get("speaker")
     if not raw_spk:
         return ["NARRADOR"]
-    parts = [s.strip() for s in re.split(r"[,+&]", str(raw_spk)) if s.strip()]
+    parts = [s.strip() for s in re.split(pattern, str(raw_spk)) if s.strip()]
     return parts if parts else [str(raw_spk).strip()]

@@ -1,88 +1,143 @@
-# Project: Echosphere Studio — Voice Design (Criação por Prompt) & Community Shared Voices Library
+# Project: Echosphere Studio v1.1.0 Evolution
 
 ## Architecture
-- **Unified ElevenLabs Voice Architecture**:
-  - Distinguishes clearly between private account voices (`GET /v1/voices`) and global public shared voices (`GET /v1/shared-voices`).
-  - Provides Voice Design via natural language text prompts (`POST /v1/text-to-voice/create-previews` and `POST /v1/text-to-voice`), generating 3 audio previews and saving selected voices into the user's account and project cast.
-  - Provides Community Voice Library exploration (`GET /v1/shared-voices`) with textual and faceted search (language, accent, gender, category, age) and zero-cost addition to account (`POST /v1/voices/add/{public_user_id}/{voice_id}`).
-- **Zero-Cost Caching & RAM Playback Engine**:
-  - Sample audition for both community voices and voice design takes is 100% free of TTS synthesis credits (Rule 5 AGENTS.md), saved in `assets/elevenlabs_previews/` and auditioned via the persistent `AudioEngine` PortAudio stream (`< 5ms` latency, Rule 3 AGENTS.md).
-- **Offline & Simulation Fallback**:
-  - Full local fallback synthesis for tests and offline usage: generates authentic 3-take formantic previews and curated community catalog without consuming API credits or requiring network access during `pytest` or `vitest`.
-- **Accessible NVDA Focus Mode UI (Unified Voice Hub)**:
-  - Evolves `VoiceCatalogModal.tsx` into a 3-tab accessible WAI-ARIA 1.2 modal:
-    - Tab 1: `Minhas Vozes Salvas (Conta)` (preserves 100% of existing functionality).
-    - Tab 2: `Biblioteca da Comunidade (Shared Library)` (live search, preview with `Space`/`Tab`, `Enter` to add & assign, `Ctrl+Enter` as layer).
-    - Tab 3: `Criar Voz por Prompt (Voice Design)` (prompt description, auto-injection of current scene line as sample text, 3 takes audition, name input & save).
-  - Navigation: `F4` / `Shift+F4` circular tab cycling (`+1` / `-1`), `Ctrl+F4` searchable `CycleDropdownModal`, `Ctrl+1..3` direct jump.
-  - Strict accessibility: `role="application"`, zero browse mode, 30ms focus delay, aria-live optimistic announcements, focus restoration.
-- **Natural Command Palette (`/`) & Telemetry**:
-  - Commands with Unicode NFKD normalization: `/criar voz <prompt>`, `/comunidade <termo>`, `/buscar vozes <termo>`, `/adicionar voz comunidade <id/nome>`.
-  - Structured events in `AgentTelemetryService` / `flightRecorder` with case-insensitive API key masking (`sk_`, `xi-`).
+Echosphere Studio is a 100% Python native desktop audio drama DAW and direction environment built with wxPython Win32 controls, NVDA screen reader integration via `assets/bin/nvdaControllerClient64.dll` (<5ms latency, surgical silence, zero virtual buffer), in-process state management (`StudioController`), float32 DSP audio engine with 60 local VST/Nyquist plugins, and background FastAPI server (`127.0.0.1:8765`).
+
+### Data Flow & Processing Pipeline
+1. **Script & Scenes**: `ProjectModel` -> `Act` -> `Scene` -> `DialogueLine` -> `VoiceTrack` / `WordToken`.
+2. **4-Level Hierarchical DSP**:
+   - Level 1: `DialogueLine.fx_chain` / `VoiceTrack.fx_chain` (take/fala).
+   - Level 2: `VoiceCastMember.fx_chain` (personagem).
+   - Level 3: `StemBusConfig.fx_chain` (4 barramentos: `VOICES`, `SFX`, `AMBIENCE`, `MUSIC`).
+   - Level 4: `ProjectModel.master_fx_chain` (mixagem master).
+3. **Dramatic Audio Timeline & Events**:
+   - `AnchoredEvent`: `offset_ms`, `sync_point_ms`, `fade_in_ms`, `fade_out_ms`, `end_anchor_word_id`, `end_line_id`.
+   - Event timeline window resolved with start anchor and end anchor, applying cosine fade-in/out envelopes and scene crossfades (`scene.crossfade_ms`).
+4. **Export & Mastering Engine**:
+   - Multi-scope rendering (Whole story, current scene, all scenes separate, active selection).
+   - Multi-delivery stems (Master stereo, 4 stems, character isolated tracks).
+   - Multi-format encoding via `soundfile` (WAV 24-bit/Float32, FLAC, MP3).
+   - Exact ITU-R BS.1770-4 K-weighting LUFS normalization & 4x oversampled True-Peak limiter (-16 Podcast, -14 Streaming, -23 Broadcast, Bypass).
+   - Synchronized subtitles (.srt, .vtt) & script (.txt) generation.
+5. **Fast Unified Search & Direct Navigation**:
+   - Search across Text, Characters, Instruction Tags `[...]`, Comments `//`.
+   - Result jumping, cyclic navigation (`F3` next, `Shift+F3` prev), character batch selection, direct jump (`Ctrl+G`).
+6. **AI SFX Generation (ElevenLabs Sound Effects)**:
+   - PT->EN acoustic studio translation/adaptation.
+   - Immutable SHA-256 caching in `assets/elevenlabs_sfx_cache/<hash>.wav`.
+   - Offline procedural audio fallback for testing and quota protection.
+   - Auto-save to `assets/sfx_library/Gerados_ElevenLabs/` with on-demand in-memory DSP inspection (Spec 0007, no SQLite catalog).
+
+## Code Layout
+- `backend/models/project.py`: Pydantic data models (`AnchoredEvent`, `ProjectModel`, `StemBusConfig`, `DialogueLine`, `VoiceCastMember`).
+- `backend/engine/dsp_analyzer.py`: ITU-R BS.1770-4 LUFS measurement & True-Peak limiter.
+- `backend/engine/export_service.py` & `backend/engine/audio_engine.py`: Audio export, stem splitting, 4-level DSP hierarchy, timeline resolution with end anchor.
+- `backend/services/elevenlabs_service.py`: ElevenLabs Sound Effects API, prompt translation, SHA-256 caching.
+- `backend/services/sfx_librarian.py`: Direct in-memory DSP audio inspector (`inspect_audio_file`, `resolve_sfx_reference`) and built-in stem resolver (no SQLite catalog).
+- `backend/main.py`: FastAPI endpoints for export, VST multi-target, SFX generation, telemetry logging.
+- `ui_wx/main_frame.py` & `ui_wx/controller.py`: Main window, menus, `EVT_CHAR_HOOK` shortcuts, controller bridges.
+- `ui_wx/panels/script_panel.py`: Script timeline, `Alt+E` exit point, `Ctrl+F`, `F3`/`Shift+F3`, `Ctrl+G`, VST rack shortcuts.
+- `ui_wx/panels/vst_rack_panel.py`: 4-level target selector (`L`/`Shift+L`/`Ctrl+L`), DSP parameter management.
+- `ui_wx/dialogs/add_sfx_file_dialog.py`: `AddSfxFileDialog` (`A`/`Insert` inside `SceneEventsManagerDialog`) for direct file/stem anchoring and contextual audition.
+- `ui_wx/dialogs/export_dialog.py`: `ExportProjectDialog` (`Ctrl+E`, `/exportar`).
+- `ui_wx/dialogs/unified_search_dialog.py`: Unified search dialog (`Ctrl+F`).
+- `ui_wx/dialogs/jump_dialog.py`: Direct jump dialog (`Ctrl+G`).
+- `ui_wx/dialogs/generate_sfx_dialog.py`: AI SFX generation dialog.
+- `ui_wx/dialogs/scene_events_dialog.py`: Anchored events manager with `I` (fade-in), `F` (fade-out), `T` (exit point).
+- `ui_wx/dialogs/command_palette_dialog.py`: Command palette (`/`) with `/exportar`, `/parar musica`, `/parar ambiente`, `/gerar sfx`.
+- `backend/tests/`: Automated pytest test suite covering all 5 features, accessibility, disk hygiene, and telemetry.
+- `build_exe.py` & `EchosphereStudio.spec`: PyInstaller build script and configuration for SemVer minor bump to v1.1.0.
 
 ## Feature Inventory
 | # | Feature | Description | Milestone | Source |
 |---|---------|-------------|-----------|--------|
-| 1 | Voice Design Previews Generation | Backend method & endpoint `POST /api/elevenlabs/voice-design/generate` calling `/v1/text-to-voice/create-previews`, decoding 3 base64 preview takes to WAV | M1 | Survey |
-| 2 | Voice Design Preview Playback | Zero-cost auditioning of generated takes from `assets/elevenlabs_previews/design_{id}.wav` via persistent stream | M1 | Survey |
-| 3 | Voice Design Save & Cast | Backend method & endpoint `POST /api/elevenlabs/voice-design/save` calling `/v1/text-to-voice`, updating account catalog, casting to character, undo snapshot | M1 | Survey |
-| 4 | Shared Voices Search | Backend method & endpoint `GET /api/elevenlabs/community/voices` calling `/v1/shared-voices` with search, language, accent, gender, category filters | M1 | Survey |
-| 5 | Shared Voices Preview Playback | Zero-cost auditioning of community `preview_url` cached in `assets/elevenlabs_previews/cdn_preview_{id}.wav` | M1 | Survey |
-| 6 | Shared Voices Add to Account & Cast | Backend method & endpoint `POST /api/elevenlabs/community/add` calling `/v1/voices/add/{public_user_id}/{voice_id}`, updating account catalog & casting | M1 | Survey |
-| 7 | Offline & Mock Simulation | Native fallback generating 3 formantic preview takes and curated community voices when API key is empty or in CI tests | M1 | Survey |
-| 8 | Natural Command Palette Integration | `/criar voz <prompt>`, `/comunidade <termo>`, `/buscar vozes <termo>` with Unicode NFKD normalization in `command_parser.py` | M1 | Survey |
-| 9 | Structured Telemetry & Key Masking | Logging `VOICE_DESIGN_*` and `COMMUNITY_VOICE_*` events with regex masking for `sk_` and `xi-` in `AgentTelemetryService` | M1 | Survey |
-| 10 | TypeScript Types Definition | `ElevenLabsCommunityVoiceItem`, `VoiceDesignPreviewTake`, `VoiceDesignParams` in `src/types/project.ts` | M2 | Survey |
-| 11 | Unified Voice Hub (3 Tabs WAI-ARIA) | Evolution of `VoiceCatalogModal.tsx` into 3 accessible tabs with role="tablist", role="tab", role="tabpanel" | M2 | Survey |
-| 12 | Tab 1: Account Voices Preservation | 100% preservation of existing personal voice list, `F2` gender, `F3` category, Enter/Ctrl+Enter, Space/Tab | M2 | Survey |
-| 13 | Tab 2: Community Shared Voices UI | Search input, faceted filters, preview audition with Space/Tab, Enter to add & assign, Ctrl+Enter as layer | M2 | Survey |
-| 14 | Tab 3: Voice Design via Prompt UI | Form with prompt, sample text from current scene line, generation trigger, 3 takes selector, audition, name input & save | M2 | Survey |
-| 15 | Universal Tab Navigation & Focus Guard | `F4`/`Shift+F4`, `Ctrl+F4` (`CycleDropdownModal`), `Ctrl+1..3`, 30ms focus delay, optimistic announcements, zero focus loss to `document.body` | M2 | Survey |
-| 16 | Command Palette Suggestions & Telemetry | Adding suggestions to `CommandPaletteModal.tsx` and dispatching client flight recorder events | M2 | Survey |
-| 17 | Backend Pytest Adversarial Suite | `backend/tests/test_voice_design_community.py` testing endpoints, mock/offline behavior, zero credits, disk hygiene | M3 | Survey |
-| 18 | Frontend Vitest Component Suite | `src/tests/voice_design_community.test.tsx` testing tab navigation, accessibility, combobox, take selection | M3 | Survey |
-| 19 | Full E2E & Build Integrity | Clean `npm run build`, full pytest suite passing with zero regressions, disk hygiene verified | M3 | Survey |
+| 1 | ExportProjectDialog UI (Ctrl+E, /exportar) | Diálogo nativo wxPython para exportar áudio com escopos, stems, formatos e LUFS | M2 | Survey |
+| 2 | Multi-Scope Export Engine | Exportação por História, Cena Atual, Cenas Separadas e Seleção | M1 | Survey |
+| 3 | Multi-Delivery Stems & Character Tracks | Exportação de Master Estéreo, 4 Stems (VOICES, SFX, AMBIENCE, MUSIC) e faixas isoladas por personagem | M1 | Survey |
+| 4 | Multi-Format Encoding (WAV 24/Float, FLAC, MP3) | Codificação nativa de estúdio sem dependências externas via soundfile | M1 | Survey |
+| 5 | ITU-R BS.1770-4 LUFS Normalization & True-Peak Limiter | Cálculo determinístico de sonoridade (-16, -14, -23 LUFS, Bypass) e limiter True Peak | M1 | Survey |
+| 6 | Subtitles & Script Export (.srt, .vtt, .txt) | Geração sincronizada de legendas e arquivo de roteiro na pasta exports/<projeto>/ | M1 | Survey |
+| 7 | End Anchor Point (Alt+E, /parar musica, /parar ambiente) | Ponto de saída temporal para música e ambiência ancorado na palavra/fala | M1, M2 | Survey |
+| 8 | SceneEventsManagerDialog Shortcuts (I, F, T) | Teclas I (Fade-In ms), F (Fade-Out ms) e T (Ponto de Saída) com feedback NVDA | M2 | Survey |
+| 9 | Crossfade & Fade Envelopes in Playback/Export | Aplicação de fade-in/out cosseno e crossfade entre cenas no áudio | M1 | Survey |
+| 10 | 4-Level DSP Processing Pipeline | Processamento float32 hierárquico: Fala -> Personagem -> Bus -> Master | M1 | Survey |
+| 11 | VstRackPanel Target Selector (L/Shift+L/Ctrl+L) | Seletor expandido para 4 níveis (Busses, Personagens, Falas, Efeitos) | M2 | Survey |
+| 12 | Script Timeline VST Navigation Shortcuts | Atalhos Ctrl+Alt+V (Personagem) e Ctrl+Alt+F (Fala) para abrir Rack no alvo | M2 | Survey |
+| 13 | Unified Search Dialog (Ctrl+F) | Busca por Texto, Personagem, Tags [...], Comentários // | M2 | Survey |
+| 14 | Search Navigation & Cycling (Enter, F3, Shift+F3) | Salto direto no Enter e navegação cíclica contínua no Roteiro Vivo | M2 | Survey |
+| 15 | Batch Character Selection | Seleção em lote de todas as falas de um personagem para operações conjuntas | M2 | Survey |
+| 16 | Direct Jump Dialog (Ctrl+G) | Salto direto por número ordinal de fala ou tempo em segundos | M2 | Survey |
+| 17 | ElevenLabs Sound Effects API Integration | Síntese de SFX via POST /v1/sound-effects com adaptação PT->EN e cache SHA-256 | M1 | Survey |
+| 18 | Unified SFX Manager & AI SFX Dialog (E/Alt+2 -> A/Insert, G, V, /gerar sfx) | Adição direta de arquivos, geração por IA sem indexação SQLite e salto para VST_RACK do evento | M2 / Spec 0007 | Survey |
+| 19 | Comprehensive Automated Test Suite | Testes unitários e de integração no pytest para as 5 frentes e higiene de disco | M3 | Survey |
+| 20 | Telemetry & Secret Masking | Eventos estruturados na Caixa-Preta para todas as novas ações sem vazamento de chaves | M1, M2 | Survey |
+| 21 | SemVer Minor Bump & Compilation v1.1.0 | Compilação com build_exe.py --bump minor gerando EchosphereStudio.exe v1.1.0 | M4 | Survey |
 
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M1 | Backend Voice Design, Shared Voices & Command Integration | `elevenlabs_service.py`, `main.py`, `command_parser.py`, `agent_telemetry.py`, offline simulation | none | DONE (b0997e94-e1d5-4760-aeaf-68cb9060ef26) |
-| M2 | Frontend Unified Voice Hub & NVDA Focus Mode | `project.ts`, `VoiceCatalogModal.tsx` (3-tab Voice Hub), `CommandPaletteModal.tsx`, `FocusModeManager.tsx`, NVDA | none | DONE (0f57c1aa-f244-4f68-ba8a-adf749922288) |
-| M3 | Unified Verification, Adversarial Testing & Forensic Audit | `test_voice_design_community.py`, `voice_design_community.test.tsx`, full pytest + vitest pass, clean `npm run build`, forensic audit | M1, M2 | DONE (reviewer_m3, challenger_m3, auditor_m3) |
+| M1 | Backend Core: Export/LUFS, Dramatic Audio, 4-Level DSP & ElevenLabs SFX | Modelos Pydantic, DSP analyzer BS.1770, export service, timeline end anchor, 4-level DSP hierarchy, ElevenLabs SFX service, endpoints FastAPI | none | DONE (33/33 tests passed, Audit CLEAN) |
+| M2 | Frontend UI & NVDA Accessibility: Dialogs, Shortcuts & Panels | ExportProjectDialog, UnifiedSearchDialog, JumpDirectDialog, GenerateSfxDialog, SceneEventsManagerDialog I/F/T, ScriptTimelinePanel shortcuts, VstRackPanel 4-level selector | M1 | DONE (58/58 tests passed, Audit CLEAN) |
+| M3 | Comprehensive E2E Test Suite & Disk Hygiene | Testes automatizados cobrindo as 5 frentes, normalização LUFS, atalhos, headless wxPython, higiene de disco e telemetria | M1, M2 | DONE (40/40 tests passed, Audit CLEAN) |
+| M4 | SemVer Bump, PyInstaller Compilation & v1.1.0 Verification | build_exe.py --bump minor -> 1.1.0, compilação de EchosphereStudio.exe, verificação de versão e testes pós-build | M3 | DONE (EchosphereStudio.exe 69MB v1.1.0 compiled, Audit CLEAN) |
 
 ## Interface Contracts
-### Backend REST APIs ↔ Frontend React
-- `POST /api/elevenlabs/voice-design/generate`:
-  - Request: `{ prompt: str, preview_text?: str, gender?: str, age?: str, accent?: str, accent_strength?: float, active_panel?: str }`
-  - Response: `{ ok: bool, previews: List[{ generated_voice_id: str, duration_secs: float, media_type: str }], spoken: str }`
-- `POST /api/elevenlabs/voice-design/preview`:
-  - Request: `{ generated_voice_id: str, active_panel?: str }`
-  - Response: `{ ok: bool, spoken: str, credits_charged: 0.0 }`
-- `POST /api/elevenlabs/voice-design/save`:
-  - Request: `{ generated_voice_id: str, voice_name: str, voice_description?: str, target_speaker?: str, active_panel?: str }`
-  - Response: `{ ok: bool, voice_id: str, voice_name: str, spoken: str, project: ProjectModel }`
-- `GET /api/elevenlabs/community/voices`:
-  - Query: `search?: str, page?: int, page_size?: int, gender?: str, age?: str, accent?: str, language?: str, category?: str`
-  - Response: `{ ok: bool, items: List[ElevenLabsCommunityVoiceItem], total_count: int, has_more: bool, spoken: str }`
-- `POST /api/elevenlabs/community/preview`:
-  - Request: `{ voice_id: str, preview_url: str, voice_name?: str, active_panel?: str }`
-  - Response: `{ ok: bool, spoken: str, credits_charged: 0.0 }`
-- `POST /api/elevenlabs/community/add`:
-  - Request: `{ public_owner_id: str, voice_id: str, new_name: str, target_speaker?: str, as_layer?: bool, active_panel?: str }`
-  - Response: `{ ok: bool, voice_id: str, voice_name: str, spoken: str, project: ProjectModel }`
 
-## Code Layout
-- Backend Services:
-  - `backend/services/elevenlabs_service.py` (Core Voice Design & Shared Voices methods)
-  - `backend/main.py` (REST routes, Pydantic schemas, undo integration)
-  - `backend/services/command_parser.py` (Natural commands with NFKD normalization)
-  - `backend/services/agent_telemetry.py` & `backend/services/telemetry_service.py` (Telemetry events & masking)
-- Frontend Components:
-  - `src/types/project.ts` (Community voice and Voice Design interfaces)
-  - `src/components/VoiceCatalogModal.tsx` (Unified 3-tab Voice Hub with WAI-ARIA 1.2)
-  - `src/components/CommandPaletteModal.tsx` (Suggestions for new voice commands)
-  - `src/accessibility/FocusModeManager.tsx` (Global focus, 30ms guard, shortcut routing)
-  - `src/accessibility/AgentFlightRecorder.ts` (Client-side flight recorder events)
-- Tests:
-  - `backend/tests/test_voice_design_community.py` (Pytest backend unit & adversarial tests)
-  - `src/tests/voice_design_community.test.tsx` (Vitest frontend UI & accessibility tests)
+### Backend ↔ Frontend: Export Engine
+- `POST /api/export` (ou `controller.export_project(payload)`):
+  - Request:
+    ```json
+    {
+      "scope": "ENTIRE_STORY | CURRENT_SCENE | ALL_SCENES_SEPARATE | ACTIVE_SELECTION",
+      "delivery": "MASTER_STEREO | FOUR_STEMS | ISOLATED_CHARACTERS",
+      "format": "WAV_24 | WAV_FLOAT32 | FLAC | MP3",
+      "sample_rate": 44100,
+      "lufs_preset": "PODCAST_16 | STREAMING_14 | BROADCAST_23 | BYPASS",
+      "subtitles": ["SRT", "VTT", "TXT"],
+      "output_dir": "exports/<slug>"
+    }
+    ```
+  - Response:
+    ```json
+    {
+      "success": true,
+      "files_created": ["exports/<slug>/master.wav", "exports/<slug>/subtitles.srt"],
+      "measured_lufs": -16.02,
+      "true_peak_dbtp": -1.05
+    }
+    ```
+
+### Backend ↔ Frontend: Scene Events Dramatic Control
+- `AnchoredEvent.end_anchor_word_id: Optional[str] = None`
+- `POST /api/sfx/update-event`:
+  - Request: `SfxEventUpdateRequest(event_id=..., fade_in_ms=..., fade_out_ms=..., end_anchor_word_id=...)`
+- `POST /api/sfx/set-exit-point`:
+  - Request: `{"scene_id": "...", "event_id": "...", "word_id": "..."}`
+
+### Backend ↔ Frontend: VST Rack Multi-Target
+- Target descriptor: `{"target_type": "BUS | CHARACTER | LINE | EVENT | MASTER", "target_id": "..."}`
+- `GET /api/vst/chain?target_type=...&target_id=...` -> `List[PluginInstance]`
+- `POST /api/vst/add`, `POST /api/vst/remove`, `POST /api/vst/reorder`, `POST /api/vst/update-param` aceitam `target_type` e `target_id`.
+
+### Backend ↔ Frontend: ElevenLabs SFX Generation
+- `POST /api/sfx/generate`:
+  - Request:
+    ```json
+    {
+      "prompt": "passos pesados na madeira",
+      "duration_seconds": 3.0,
+      "loop": false,
+      "layer": "SFX"
+    }
+    ```
+  - Response:
+    ```json
+    {
+      "success": true,
+      "asset_id": "sfx-gen-...",
+      "name": "passos pesados na madeira",
+      "file_path": "G:\\Meu Drive\\coisas do thiago\\midias\\Gerados_ElevenLabs\\passos_pesados_....wav",
+      "duration_ms": 3000,
+      "cached": false
+    }
+    ```

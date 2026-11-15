@@ -1,13 +1,11 @@
+# Role: service
+"""Serviço de Armazenamento e Gerenciamento de Projetos do Echosphere Studio sobre SQLite (`data/echosphere.db`)."""
+
 from __future__ import annotations
 
-import hashlib
-import json
 import os
-import re
-import shutil
 import threading
 import time
-import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -24,6 +22,15 @@ from backend.models.project import (
     VoiceCastMember,
     WordToken,
 )
+from backend.storage import (
+    JsonToSqliteMigrator,
+    SqliteAppKvRepository,
+    SqliteConnectionManager,
+    SqliteProjectRepository,
+    SqliteSnapshotRepository,
+    compute_structural_hash,
+    slugify_project_title,
+)
 
 if TYPE_CHECKING:
     from backend.services.agent_telemetry import AgentTelemetryService
@@ -31,359 +38,12 @@ if TYPE_CHECKING:
 
 
 def slugify(text: str) -> str:
-    """Gera um slug limpo para nomes de arquivo .echo.json."""
-    normalized = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
-    cleaned = re.sub(r"[^\w\s-]", "", normalized.lower()).strip()
-    slug = re.sub(r"[-\s]+", "-", cleaned).strip("-_")
-    return slug or "projeto"
+    """Gera um slug ASCII limpo para identificadores de projeto."""
+    return slugify_project_title(text)
 
 
 class ProjectStorageService:
-    """
-    Serviço de Armazenamento e Gerenciamento de Projetos do Echosphere Studio.
-    Responsável por:
-    - Persistência de projetos em projects/<slug>.echo.json
-    - Rastreamento do projeto ativo em data/last_project.json
-    - Auto-save automático em mutações de estado
-    - Restauração no startup (com hidratação de cache ElevenLabs)
-    - Criação de novos projetos limpos (Ato I, Cena 1, Fala 1)
-    - Listagem e chaveamento de projetos (incluindo História Demo)
-    - Registro de telemetria diagnóstica (PROJECT_CREATED, PROJECT_SAVED, PROJECT_OPENED, PROJECT_LISTED)
-    """
-
-    def __init__(
-        self,
-        base_dir: Path,
-        telemetry: AgentTelemetryService,
-        demo_gen: DemoAssetGenerator,
-    ) -> None:
-        self.base_dir = base_dir
-        self.telemetry = telemetry
-        self.demo_gen = demo_gen
-        self.projects_dir = base_dir / "projects"
-        self.data_dir = base_dir / "data"
-        self.backups_dir = self.data_dir / "autosave_backups"
-        self.last_project_file = self.data_dir / "last_project.json"
-        self._lock = threading.RLock()
-
-        self.projects_dir.mkdir(parents=True, exist_ok=True)
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.backups_dir.mkdir(parents=True, exist_ok=True)
-
-        self.current_project_path: Optional[Path] = None
-        self.last_auto_save_at: Optional[float] = None
-        self.auto_save_count: int = 0
-        self._last_backup_hash_by_slug: Dict[str, str] = {}
-        self._backup_seq: int = 0
-
-    def save_last_project_pointer(self, project: ProjectModel, file_path: Optional[Path] = None) -> None:
-        with self._lock:
-            if file_path is None or project.id == "proj-echosphere-demo":
-                # Jamais sobrescreve o ponteiro do último projeto real editado pelo projeto de teste (demo)
-                # quando existem projetos reais salvos em projects/*.echo.json.
-                existing = self.load_last_project_pointer()
-                if (
-                    existing
-                    and isinstance(existing.get("project_file"), str)
-                    and existing["project_file"].strip()
-                    and existing.get("project_id") != "proj-echosphere-demo"
-                ):
-                    cand = (self.base_dir / existing["project_file"].strip()).resolve()
-                    try:
-                        cand.relative_to(self.projects_dir.resolve())
-                        if cand.exists() and cand.is_file():
-                            return
-                    except ValueError:
-                        pass
-                recent = self.find_most_recent_saved_project()
-                if recent is not None:
-                    project, file_path = recent
-
-            rel_path = None
-            if file_path:
-                try:
-                    rel_path = str(file_path.relative_to(self.base_dir)).replace("\\", "/")
-                except ValueError:
-                    rel_path = str(file_path).replace("\\", "/")
-
-            data = {
-                "project_id": project.id,
-                "project_title": project.title,
-                "project_file": rel_path,
-                "updated_at": int(time.time()),
-            }
-            tmp_file = self.last_project_file.with_name(
-                f"{self.last_project_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            )
-            try:
-                with open(tmp_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                os.replace(tmp_file, self.last_project_file)
-            except OSError:
-                pass
-            finally:
-                if tmp_file.exists():
-                    try:
-                        tmp_file.unlink()
-                    except OSError:
-                        pass
-
-    def load_last_project_pointer(self) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            if not self.last_project_file.exists():
-                return None
-            try:
-                with open(self.last_project_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if not isinstance(data, dict):
-                    return None
-                return data
-            except (OSError, json.JSONDecodeError):
-                return None
-
-    @staticmethod
-    def clear_legacy_acoustic_markers(project: ProjectModel) -> None:
-        """Remove marcadores acústicos legados/automáticos de todas as falas do projeto."""
-        for act in getattr(project, "acts", []) or []:
-            for sc in getattr(act, "scenes", []) or []:
-                for ln in getattr(sc, "lines", []) or []:
-                    if getattr(ln, "acoustic_markers", None):
-                        ln.acoustic_markers = []
-
-    def find_most_recent_saved_project(self) -> Optional[Tuple[ProjectModel, Path]]:
-        """
-        Busca o projeto .echo.json válido mais recentemente modificado em projects/.
-        Ignora arquivos corrompidos ou o ID reservado proj-echosphere-demo.
-        """
-        with self._lock:
-            if not self.projects_dir.exists():
-                return None
-            candidates: List[Tuple[float, Path]] = []
-            for p in self.projects_dir.glob("*.echo.json"):
-                if p.is_file():
-                    try:
-                        candidates.append((p.stat().st_mtime, p))
-                    except OSError:
-                        continue
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            for _, p in candidates:
-                try:
-                    raw = p.read_text(encoding="utf-8")
-                    proj = ProjectModel.model_validate_json(raw)
-                    if proj.id == "proj-echosphere-demo":
-                        continue
-                    self.clear_legacy_acoustic_markers(proj)
-                    return proj, p.resolve()
-                except Exception:
-                    continue
-            return None
-
-    def restore_last_project(self) -> Tuple[ProjectModel, Optional[Path]]:
-        """
-        Restaura o último projeto ativo a partir de data/last_project.json.
-        Se o ponteiro não existir, estiver ausente/inválido ou apontar para o projeto demo,
-        restaura automaticamente o projeto .echo.json mais recentemente editado em projects/.
-        Só restaura a História Demo se não houver nenhum projeto válido salvo em projects/.
-        """
-        pointer = self.load_last_project_pointer()
-        if (
-            pointer
-            and isinstance(pointer, dict)
-            and isinstance(pointer.get("project_file"), str)
-            and pointer["project_file"].strip()
-        ):
-            raw_path = pointer["project_file"].strip()
-            proj_file = (self.base_dir / raw_path).resolve()
-            try:
-                proj_file.relative_to(self.projects_dir.resolve())
-                if proj_file.exists() and proj_file.is_file():
-                    with open(proj_file, "r", encoding="utf-8") as f:
-                        raw = f.read()
-                    proj = ProjectModel.model_validate_json(raw)
-                    if proj.id != "proj-echosphere-demo":
-                        self.clear_legacy_acoustic_markers(proj)
-                        self.current_project_path = proj_file
-                        return proj, proj_file
-            except Exception:
-                pass
-
-        # Fallback inteligente: abre o último projeto editado em projects/*.echo.json
-        recent = self.find_most_recent_saved_project()
-        if recent is not None:
-            proj, proj_file = recent
-            self.current_project_path = proj_file
-            self.save_last_project_pointer(proj, proj_file)
-            return proj, proj_file
-
-        # Padrão apenas quando não há projetos salvos em projects/: História Demo
-        demo = self.demo_gen.ensure_demo_assets_and_project()
-        self.current_project_path = None
-        self.save_last_project_pointer(demo, None)
-        return demo, None
-
-    def create_new_project(
-        self,
-        title: str,
-        current_settings: Optional[AccessibilitySettings] = None,
-    ) -> Tuple[ProjectModel, Path, str]:
-        """
-        Cria um novo projeto limpo contendo apenas Ato I, Cena 1 e Fala 1 ('NARRADOR')
-        com a primeira palavra selecionada para edição imediata.
-        """
-        clean_title = title.strip() or "Novo Projeto"
-        slug = slugify(clean_title)
-        file_path = self.projects_dir / f"{slug}.echo.json"
-
-        # Evita colisões de arquivo com nomes idênticos
-        counter = 2
-        while file_path.exists():
-            file_path = self.projects_dir / f"{slug}-{counter}.echo.json"
-            counter += 1
-
-        proj_id = f"proj-{file_path.stem.replace('.echo', '')}"
-
-        w1 = WordToken(id="line-1-w-1", text="Início", start_ms=0, end_ms=450, confidence=1.0, deleted=False)
-        w2 = WordToken(id="line-1-w-2", text="da", start_ms=450, end_ms=700, confidence=1.0, deleted=False)
-        w3 = WordToken(id="line-1-w-3", text="história.", start_ms=700, end_ms=1300, confidence=1.0, deleted=False)
-
-        line1 = DialogueLine(
-            id="line-1",
-            speaker="NARRADOR",
-            text="Início da história.",
-            start_ms=0,
-            end_ms=1300,
-            gain_db=0.0,
-            pan=0.0,
-            spatial_preset=SpatialPreset.CENTER_CLOSE,
-            emotion_cue="NEUTRO",
-            generation_source="NEW_PROJECT",
-            words=[w1, w2, w3],
-            acoustic_markers=[],
-        )
-
-        scene1 = Scene(
-            id="scene-1",
-            title="Cena 1",
-            description="",
-            environment_preset="Quarto Neutro",
-            crossfade_ms=1200,
-            lines=[line1],
-            scene_events=[],
-        )
-
-        act1 = Act(
-            id="act-1",
-            title="Ato I",
-            scenes=[scene1],
-        )
-
-        stems = {
-            StemLayer.VOICES: StemBusConfig(
-                layer=StemLayer.VOICES,
-                name="Camada 1: Vozes e Diálogo",
-                gain_db=0.0,
-                pan=0.0,
-                ducking=DuckingProfile(enabled=False),
-                fx_chain=[],
-            ),
-            StemLayer.SFX: StemBusConfig(
-                layer=StemLayer.SFX,
-                name="Camada 2: Foley e Efeitos Sonoros (SFX)",
-                gain_db=-2.0,
-                pan=0.0,
-                ducking=DuckingProfile(enabled=False),
-                fx_chain=[],
-            ),
-            StemLayer.AMBIENCE: StemBusConfig(
-                layer=StemLayer.AMBIENCE,
-                name="Camada 3: Ambiência Contínua de Cena",
-                gain_db=-14.0,
-                pan=0.0,
-                ducking=DuckingProfile(enabled=True, threshold_db=-30.0, reduction_db=-6.0, spectral_voice_priority=True),
-                fx_chain=[],
-            ),
-            StemLayer.MUSIC: StemBusConfig(
-                layer=StemLayer.MUSIC,
-                name="Camada 4: Música e Trilha Emocional",
-                gain_db=-12.0,
-                pan=0.0,
-                ducking=DuckingProfile(enabled=True, threshold_db=-28.0, reduction_db=-11.0, attack_ms=35, release_ms=400, spectral_voice_priority=True),
-                fx_chain=[],
-            ),
-        }
-
-        voice_cast = {
-            "NARRADOR": VoiceCastMember(
-                speaker="NARRADOR",
-                voice_id="JBFqnCBsd6RMkjVDRZzb",
-                voice_name="George (Narrador Barítono Cinematográfico)",
-                description="Voz firme, quente e pausada para narração de histórias",
-                stability=0.55,
-                similarity_boost=0.80,
-                style=0.30,
-            )
-        }
-
-        settings = current_settings.model_copy() if current_settings else AccessibilitySettings()
-
-        project = ProjectModel(
-            id=proj_id,
-            title=clean_title,
-            sample_rate=44100,
-            target_lufs=-16.0,
-            cursor_ms=0,
-            is_playing=False,
-            selected_act_id="act-1",
-            selected_scene_id="scene-1",
-            selected_line_id="line-1",
-            selected_word_id="line-1-w-1",
-            acts=[act1],
-            stems=stems,
-            voice_cast=voice_cast,
-            settings=settings,
-        )
-
-        with self._lock:
-            self.current_project_path = file_path
-            tmp_path = file_path.with_name(
-                f"{file_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            )
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    f.write(project.model_dump_json(indent=2))
-                    f.flush()
-                os.replace(tmp_path, file_path)
-            finally:
-                if tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
-
-            self.save_last_project_pointer(project, file_path)
-            self._create_rotational_backup(project, file_path, reason="PROJECT_CREATED")
-
-        spoken = f"Novo projeto '{clean_title}' criado. Cena 1, Fala 1 pronta para edição."
-
-        self.telemetry.record_event(
-            {
-                "category": "PROJECT_CREATED",
-                "source": "BACKEND",
-                "active_panel": "SCRIPT",
-                "cursor_ms": 0,
-                "summary": spoken,
-                "details": {
-                    "project_id": proj_id,
-                    "title": clean_title,
-                    "filename": file_path.name,
-                    "file_path": str(file_path),
-                },
-            }
-        )
-
-        self.current_project_path = file_path
-        return project, file_path, spoken
+    """Orquestra persistência relacional de projetos, backups rotativos e exportação/importação sob demanda."""
 
     AUTOSAVE_MODES: List[Dict[str, Any]] = [
         {
@@ -430,6 +90,239 @@ class ProjectStorageService:
         },
     ]
 
+    def __init__(
+        self,
+        base_dir: Path,
+        telemetry: AgentTelemetryService,
+        demo_gen: DemoAssetGenerator,
+        conn_mgr: Optional[SqliteConnectionManager] = None,
+    ) -> None:
+        self.base_dir = base_dir
+        self.telemetry = telemetry
+        self.demo_gen = demo_gen
+        self.projects_dir = base_dir / "projects"
+        self.data_dir = base_dir / "data"
+        self.backups_dir = self.data_dir / "autosave_backups"
+        self.last_project_file = self.data_dir / "last_project.json"
+        self._lock = threading.RLock()
+
+        self.projects_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+
+        env_db = os.environ.get("ECHOSPHERE_WORKER_DB_PATH", "").strip()
+        default_root_data = Path(__file__).resolve().parent.parent.parent / "data"
+        db_target = Path(env_db) if (env_db and self.data_dir.resolve() == default_root_data.resolve()) else (self.data_dir / "echosphere.db")
+        self.conn_mgr = conn_mgr or SqliteConnectionManager(db_target)
+        self.project_repo = SqliteProjectRepository(self.conn_mgr)
+        self.snapshot_repo = SqliteSnapshotRepository(self.conn_mgr)
+        self.kv_repo = SqliteAppKvRepository(self.conn_mgr)
+        self.migrator = JsonToSqliteMigrator(base_dir, self.conn_mgr)
+        self.migrator.migrate_all(cleanup_legacy_files=True)
+
+        self.current_project_path: Optional[Path] = None
+        self.last_auto_save_at: Optional[float] = None
+        self.auto_save_count: int = 0
+
+    def _virtual_project_path(self, slug: str) -> Path:
+        clean_slug = slug.replace(".echo.json", "").strip() or "projeto"
+        return (self.projects_dir / f"{clean_slug}.echo.json").resolve()
+
+    def _ingest_stray_json_projects(self) -> None:
+        """Importa automaticamente eventuais arquivos .echo.json recém-colocados em projects/ sem sobrescrever existentes."""
+        if not self.projects_dir.exists():
+            return
+        for p in sorted(self.projects_dir.glob("*.echo.json")):
+            if not p.is_file():
+                continue
+            try:
+                slug_cand = p.name[: -len(".echo.json")]
+                existing = self.project_repo.load_project(slug_cand)
+                if existing is not None:
+                    p.unlink(missing_ok=True)
+                    continue
+                raw = p.read_text(encoding="utf-8")
+                proj = ProjectModel.model_validate_json(raw)
+                self.clear_legacy_acoustic_markers(proj)
+                if self.project_repo.load_project(proj.id) is not None:
+                    p.unlink(missing_ok=True)
+                    continue
+                mtime = p.stat().st_mtime
+                self.project_repo.save_project(proj, slug=slug_cand, modified_at=mtime)
+                p.unlink(missing_ok=True)
+            except Exception:
+                continue
+
+    def save_last_project_pointer(self, project: ProjectModel, file_path: Optional[Path] = None) -> None:
+        with self._lock:
+            if file_path is None or project.id == "proj-echosphere-demo":
+                existing = self.load_last_project_pointer()
+                if (
+                    existing
+                    and isinstance(existing.get("project_id"), str)
+                    and existing["project_id"] != "proj-echosphere-demo"
+                ):
+                    loaded = self.project_repo.load_project(existing["project_id"])
+                    if loaded is not None:
+                        return
+                recent = self.find_most_recent_saved_project()
+                if recent is not None:
+                    project, file_path = recent
+
+            rel_path = None
+            slug = None
+            if file_path:
+                slug = file_path.name.replace(".echo.json", "")
+                try:
+                    rel_path = str(file_path.relative_to(self.base_dir)).replace("\\", "/")
+                except ValueError:
+                    rel_path = f"projects/{slug}.echo.json"
+
+            self.kv_repo.set_config(
+                "last_project",
+                {
+                    "project_id": project.id,
+                    "project_title": project.title,
+                    "project_slug": slug,
+                    "project_file": rel_path,
+                    "updated_at": int(time.time()),
+                },
+            )
+
+    def load_last_project_pointer(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self.last_project_file.exists():
+                self.migrator._migrate_configs_and_drafts(cleanup=True)
+            return self.kv_repo.get_config("last_project")
+
+    @staticmethod
+    def clear_legacy_acoustic_markers(project: ProjectModel) -> None:
+        for act in getattr(project, "acts", []) or []:
+            for sc in getattr(act, "scenes", []) or []:
+                for ln in getattr(sc, "lines", []) or []:
+                    if getattr(ln, "acoustic_markers", None):
+                        ln.acoustic_markers = []
+
+    def find_most_recent_saved_project(self) -> Optional[Tuple[ProjectModel, Path]]:
+        with self._lock:
+            self._ingest_stray_json_projects()
+            res = self.project_repo.get_most_recent_project()
+            if res is None:
+                return None
+            proj, slug, _ = res
+            self.clear_legacy_acoustic_markers(proj)
+            return proj, self._virtual_project_path(slug)
+
+    def restore_last_project(self) -> Tuple[ProjectModel, Optional[Path]]:
+        with self._lock:
+            self._ingest_stray_json_projects()
+            pointer = self.load_last_project_pointer()
+            if pointer and isinstance(pointer, dict):
+                target = (
+                    pointer.get("project_slug")
+                    or pointer.get("project_id")
+                    or pointer.get("project_file")
+                )
+                if isinstance(target, str) and target.strip() and pointer.get("project_id") != "proj-echosphere-demo":
+                    loaded = self.project_repo.load_project(target.strip())
+                    if loaded is not None and loaded[0].id != "proj-echosphere-demo":
+                        proj, slug = loaded
+                        self.clear_legacy_acoustic_markers(proj)
+                        vpath = self._virtual_project_path(slug)
+                        self.current_project_path = vpath
+                        return proj, vpath
+
+            recent = self.find_most_recent_saved_project()
+            if recent is not None:
+                proj, vpath = recent
+                self.current_project_path = vpath
+                self.save_last_project_pointer(proj, vpath)
+                return proj, vpath
+
+            demo = self.demo_gen.ensure_demo_assets_and_project()
+            self.current_project_path = None
+            self.save_last_project_pointer(demo, None)
+            return demo, None
+
+    def create_new_project(
+        self,
+        title: str,
+        current_settings: Optional[AccessibilitySettings] = None,
+    ) -> Tuple[ProjectModel, Path, str]:
+        clean_title = title.strip() or "Novo Projeto"
+        with self._lock:
+            self._ingest_stray_json_projects()
+            slug = self.project_repo.allocate_unique_slug(clean_title)
+            vpath = self._virtual_project_path(slug)
+            proj_id = f"proj-{slug}"
+
+            w1 = WordToken(id="line-1-w-1", text="Início", start_ms=0, end_ms=450, confidence=1.0, deleted=False)
+            w2 = WordToken(id="line-1-w-2", text="da", start_ms=450, end_ms=700, confidence=1.0, deleted=False)
+            w3 = WordToken(id="line-1-w-3", text="história.", start_ms=700, end_ms=1300, confidence=1.0, deleted=False)
+
+            line1 = DialogueLine(
+                id="line-1", speaker="NARRADOR", text="Início da história.",
+                start_ms=0, end_ms=1300, gain_db=0.0, pan=0.0,
+                spatial_preset=SpatialPreset.CENTER_CLOSE, emotion_cue="NEUTRO",
+                generation_source="NEW_PROJECT", words=[w1, w2, w3], acoustic_markers=[],
+            )
+            scene1 = Scene(
+                id="scene-1", title="Cena 1", description="",
+                environment_preset="Quarto Neutro", crossfade_ms=1200,
+                lines=[line1], scene_events=[],
+            )
+            act1 = Act(id="act-1", title="Ato I", scenes=[scene1])
+            stems = {
+                StemLayer.VOICES: StemBusConfig(
+                    layer=StemLayer.VOICES, name="Camada 1: Vozes e Diálogo",
+                    gain_db=0.0, pan=0.0, ducking=DuckingProfile(enabled=False), fx_chain=[],
+                ),
+                StemLayer.SFX: StemBusConfig(
+                    layer=StemLayer.SFX, name="Camada 2: Foley e Efeitos Sonoros (SFX)",
+                    gain_db=-2.0, pan=0.0, ducking=DuckingProfile(enabled=False), fx_chain=[],
+                ),
+                StemLayer.AMBIENCE: StemBusConfig(
+                    layer=StemLayer.AMBIENCE, name="Camada 3: Ambiência Contínua de Cena",
+                    gain_db=-14.0, pan=0.0,
+                    ducking=DuckingProfile(enabled=True, threshold_db=-30.0, reduction_db=-6.0, spectral_voice_priority=True),
+                    fx_chain=[],
+                ),
+                StemLayer.MUSIC: StemBusConfig(
+                    layer=StemLayer.MUSIC, name="Camada 4: Música e Trilha Emocional",
+                    gain_db=-12.0, pan=0.0,
+                    ducking=DuckingProfile(enabled=True, threshold_db=-28.0, reduction_db=-11.0, attack_ms=35, release_ms=400, spectral_voice_priority=True),
+                    fx_chain=[],
+                ),
+            }
+            voice_cast = {
+                "NARRADOR": VoiceCastMember(
+                    speaker="NARRADOR", voice_id="JBFqnCBsd6RMkjVDRZzb",
+                    voice_name="George (Narrador Barítono Cinematográfico)",
+                    description="Voz firme, quente e pausada para narração de histórias",
+                    stability=0.55, similarity_boost=0.80, style=0.30,
+                )
+            }
+            settings = current_settings.model_copy() if current_settings else AccessibilitySettings()
+            project = ProjectModel(
+                id=proj_id, title=clean_title, sample_rate=44100, target_lufs=-16.0,
+                cursor_ms=0, is_playing=False, selected_act_id="act-1",
+                selected_scene_id="scene-1", selected_line_id="line-1",
+                selected_word_id="line-1-w-1", acts=[act1], stems=stems,
+                voice_cast=voice_cast, settings=settings,
+            )
+
+            self.project_repo.save_project(project, slug=slug)
+            self.current_project_path = vpath
+            self.save_last_project_pointer(project, vpath)
+            self._create_rotational_backup(project, vpath, reason="PROJECT_CREATED")
+
+        spoken = f"Novo projeto '{clean_title}' criado. Cena 1, Fala 1 pronta para edição."
+        self.telemetry.record_event({
+            "category": "PROJECT_CREATED", "source": "BACKEND", "active_panel": "SCRIPT",
+            "cursor_ms": 0, "summary": spoken,
+            "details": {"project_id": proj_id, "title": clean_title, "filename": vpath.name, "file_path": str(vpath)},
+        })
+        return project, vpath, spoken
+
     def _resolve_autosave_mode_info(self, project: ProjectModel) -> Dict[str, Any]:
         if not project.settings.auto_save_enabled:
             return self.AUTOSAVE_MODES[-1]
@@ -440,35 +333,12 @@ class ProjectStorageService:
         return self.AUTOSAVE_MODES[0]
 
     def _prune_orphan_backups(self) -> None:
-        """Remove pastas de backup cujos arquivos de projeto em projects/ já foram excluídos."""
         with self._lock:
-            if not self.backups_dir.exists():
-                return
-            existing_slugs = {
-                p.name.replace(".echo.json", "")
-                for p in self.projects_dir.glob("*.echo.json")
-            }
-            for sub in list(self.backups_dir.iterdir()):
-                if sub.is_dir() and sub.name not in existing_slugs:
-                    shutil.rmtree(sub, ignore_errors=True)
-                    self._last_backup_hash_by_slug.pop(sub.name, None)
+            valid_slugs = {str(r["slug"]) for r in self.project_repo.list_projects_metadata()}
+            self.snapshot_repo.prune_orphan_backups(valid_slugs)
 
     def _compute_structural_hash(self, project: ProjectModel) -> str:
-        """Hash estrutural do projeto (ignora cursor_ms e selected_* para evitar backups duplicados só por mover o cursor)."""
-        dump = project.model_dump(
-            exclude={
-                "cursor_ms",
-                "is_playing",
-                "selected_act_id",
-                "selected_scene_id",
-                "selected_line_id",
-                "selected_word_id",
-                "selection_start_ms",
-                "selection_end_ms",
-            }
-        )
-        raw = json.dumps(dump, sort_keys=True, ensure_ascii=False)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return compute_structural_hash(project)
 
     def _create_rotational_backup(
         self,
@@ -476,66 +346,18 @@ class ProjectStorageService:
         target_path: Path,
         reason: str = "AUTO_SAVE",
     ) -> Optional[Path]:
-        """Cria um ponto de restauração rotativo em data/autosave_backups/<slug>/ mantendo no máximo auto_save_max_backups."""
         with self._lock:
             self._prune_orphan_backups()
             slug = target_path.name.replace(".echo.json", "")
-            struct_hash = self._compute_structural_hash(project)
-            if self._last_backup_hash_by_slug.get(slug) == struct_hash and reason != "MANUAL_SAVE":
-                return None
-
-            proj_backup_dir = self.backups_dir / slug
-            proj_backup_dir.mkdir(parents=True, exist_ok=True)
-
-            self._backup_seq += 1
-            now_ts = int(time.time() * 1000)
-            backup_id = f"bkp-{now_ts}-{self._backup_seq:04d}"
-            backup_file = proj_backup_dir / f"{backup_id}.echo.json"
-
-            scene_count = sum(len(a.scenes) for a in project.acts)
-            line_count = sum(len(sc.lines) for a in project.acts for sc in a.scenes)
-            payload = {
-                "backup_id": backup_id,
-                "project_id": project.id,
-                "project_title": project.title,
-                "slug": slug,
-                "created_at_ms": now_ts,
-                "reason": reason,
-                "structural_hash": struct_hash,
-                "scene_count": scene_count,
-                "line_count": line_count,
-                "project": json.loads(project.model_dump_json()),
-            }
-            tmp_bkp = backup_file.with_name(f"{backup_file.name}.{os.getpid()}.tmp")
-            try:
-                with open(tmp_bkp, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                os.replace(tmp_bkp, backup_file)
-                self._last_backup_hash_by_slug[slug] = struct_hash
-            except OSError:
-                return None
-            finally:
-                if tmp_bkp.exists():
-                    try:
-                        tmp_bkp.unlink()
-                    except OSError:
-                        pass
-
-            # Rotação: mantém apenas os N backups mais recentes
-            max_keep = max(1, min(50, int(project.settings.auto_save_max_backups or 10)))
-            all_backups = sorted(
-                proj_backup_dir.glob("bkp-*.echo.json"),
-                key=lambda p: p.name,
-                reverse=True,
+            snap_id = self.snapshot_repo.create_rotational_backup(
+                project=project,
+                slug=slug,
+                reason=reason,
+                max_keep=int(project.settings.auto_save_max_backups or 10),
             )
-            for old_bkp in all_backups[max_keep:]:
-                try:
-                    old_bkp.unlink()
-                except OSError:
-                    pass
-
-            return backup_file
+            if snap_id is None:
+                return None
+            return self.backups_dir / slug / f"{snap_id}.echo.json"
 
     def save_project(
         self,
@@ -544,65 +366,61 @@ class ProjectStorageService:
         is_auto_save: bool = False,
         reason: str = "MANUAL_SAVE",
     ) -> Tuple[Path, str]:
-        """
-        Salva o projeto ativo no disco. Se um novo título for fornecido, atualiza o título e renomeia o arquivo.
-        """
         with self._lock:
-            old_file = self.current_project_path
-
+            old_id = project.id
             if target_title and target_title.strip():
                 project.title = target_title.strip()
-                slug = slugify(project.title)
-                new_file = self.projects_dir / f"{slug}.echo.json"
-                counter = 2
-                while new_file.exists() and new_file != old_file:
-                    new_file = self.projects_dir / f"{slug}-{counter}.echo.json"
-                    counter += 1
-
-                self.current_project_path = new_file
+                new_slug = self.project_repo.allocate_unique_slug(
+                    project.title,
+                    exclude_project_id=None if project.id == "proj-echosphere-demo" else project.id,
+                )
                 if project.id == "proj-echosphere-demo":
-                    project.id = f"proj-{new_file.name.replace('.echo.json', '')}"
-                if old_file and old_file.exists() and old_file != new_file:
-                    try:
-                        old_file.unlink()
-                    except OSError:
-                        pass
+                    project.id = f"proj-{new_slug}"
+                self.current_project_path = self._virtual_project_path(new_slug)
             elif self.current_project_path is None:
-                slug = slugify(project.title)
-                new_file = self.projects_dir / f"{slug}.echo.json"
-                counter = 2
-                while new_file.exists():
-                    new_file = self.projects_dir / f"{slug}-{counter}.echo.json"
-                    counter += 1
-                self.current_project_path = new_file
+                new_slug = self.project_repo.allocate_unique_slug(
+                    project.title,
+                    exclude_project_id=None if project.id == "proj-echosphere-demo" else project.id,
+                )
                 if project.id == "proj-echosphere-demo":
-                    project.id = f"proj-{new_file.name.replace('.echo.json', '')}"
+                    project.id = f"proj-{new_slug}"
+                self.current_project_path = self._virtual_project_path(new_slug)
+            else:
+                new_slug = self.current_project_path.name.replace(".echo.json", "")
 
-            target_path = self.current_project_path
-            tmp_path = target_path.with_name(
-                f"{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            )
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    f.write(project.model_dump_json(indent=2))
-                    f.flush()
-                os.replace(tmp_path, target_path)
-            finally:
-                if tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
+            # Se o identificador mudou de proj-echosphere-demo para um novo proj-<slug>, migra as pilhas de Undo/Redo
+            if old_id == "proj-echosphere-demo" and project.id != "proj-echosphere-demo":
+                try:
+                    u_stack, r_stack = self.snapshot_repo.load_undo_redo_stacks(old_id)
+                    if u_stack or r_stack:
+                        self.snapshot_repo.save_undo_redo_stacks(
+                            project.id, u_stack, r_stack, slug=new_slug
+                        )
+                except Exception:
+                    pass
 
+            # Em CURSOR_SYNC, preserva o modified_at anterior do banco de dados para não simular edição de conteúdo
+            custom_mtime = None
+            if reason == "CURSOR_SYNC":
+                with self.conn_mgr.connection() as conn:
+                    row = conn.execute(
+                        "SELECT modified_at FROM projects WHERE id = ? OR slug = ?",
+                        (project.id, new_slug),
+                    ).fetchone()
+                    if row is not None and row["modified_at"] is not None:
+                        custom_mtime = float(row["modified_at"])
+
+            saved_slug = self.project_repo.save_project(project, slug=new_slug, modified_at=custom_mtime)
+            target_path = self._virtual_project_path(saved_slug)
+            self.current_project_path = target_path
             self.save_last_project_pointer(project, target_path)
+
             if is_auto_save:
                 self.last_auto_save_at = time.time()
                 self.auto_save_count += 1
             if reason != "CURSOR_SYNC":
                 self._create_rotational_backup(
-                    project,
-                    target_path,
-                    reason="AUTO_SAVE" if is_auto_save else reason,
+                    project, target_path, reason="AUTO_SAVE" if is_auto_save else reason
                 )
 
         spoken = (
@@ -610,25 +428,15 @@ class ProjectStorageService:
             if is_auto_save
             else f"Projeto '{project.title}' salvo com sucesso."
         )
-
-        self.telemetry.record_event(
-            {
-                "category": "PROJECT_SAVED",
-                "source": "BACKEND",
-                "active_panel": "SCRIPT",
-                "cursor_ms": project.cursor_ms,
-                "summary": spoken,
-                "details": {
-                    "project_id": project.id,
-                    "title": project.title,
-                    "filename": target_path.name,
-                    "file_path": str(target_path),
-                    "auto_save": is_auto_save,
-                    "reason": reason,
-                },
-            }
-        )
-
+        self.telemetry.record_event({
+            "category": "PROJECT_SAVED", "source": "BACKEND", "active_panel": "SCRIPT",
+            "cursor_ms": project.cursor_ms, "summary": spoken,
+            "details": {
+                "project_id": project.id, "title": project.title,
+                "filename": target_path.name, "file_path": str(target_path),
+                "auto_save": is_auto_save, "reason": reason,
+            },
+        })
         return target_path, spoken
 
     def auto_save(
@@ -637,47 +445,26 @@ class ProjectStorageService:
         force: bool = False,
         reason: str = "STATE_MUTATION",
     ) -> Optional[Path]:
-        """Executa auto-save silencioso em qualquer mutação de estado ou sincronia de cursor."""
         if not force and not getattr(project.settings, "auto_save_enabled", True):
             return None
-        # Se for a História Demo e o usuário ainda não tiver salvo explicitamente em arquivo,
-        # mantém em memória para preservar o template original imutável do acervo demo.
         if self.current_project_path is None and project.id == "proj-echosphere-demo":
             return None
         path, _ = self.save_project(project, is_auto_save=True, reason=reason)
         return path
 
     def list_backups(self, project: ProjectModel) -> List[Dict[str, Any]]:
-        """Lista os pontos de restauração rotativos disponíveis para o projeto atual."""
         with self._lock:
+            if self.backups_dir.exists() and any(self.backups_dir.rglob("bkp-*.echo.json")):
+                self.migrator._migrate_backups(cleanup=True)
             self._prune_orphan_backups()
-            if self.current_project_path is not None:
-                slug = self.current_project_path.name.replace(".echo.json", "")
-            else:
-                slug = slugify(project.title)
-            proj_backup_dir = self.backups_dir / slug
-            if not proj_backup_dir.exists():
-                return []
-
-            items: List[Dict[str, Any]] = []
-            for p in sorted(proj_backup_dir.glob("bkp-*.echo.json"), key=lambda x: x.name, reverse=True):
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    items.append(
-                        {
-                            "backup_id": data.get("backup_id", p.stem.replace(".echo", "")),
-                            "filename": p.name,
-                            "project_id": data.get("project_id", project.id),
-                            "project_title": data.get("project_title", project.title),
-                            "created_at_ms": data.get("created_at_ms", int(p.stat().st_mtime * 1000)),
-                            "reason": data.get("reason", "AUTO_SAVE"),
-                            "scene_count": data.get("scene_count", 1),
-                            "line_count": data.get("line_count", 1),
-                        }
-                    )
-                except Exception:
-                    continue
+            slug = (
+                self.current_project_path.name.replace(".echo.json", "")
+                if self.current_project_path is not None
+                else slugify(project.title)
+            )
+            items = self.snapshot_repo.list_backups(project.id, slug)
+            for item in items:
+                item["project_title"] = project.title
             return items
 
     def restore_backup(
@@ -687,81 +474,56 @@ class ProjectStorageService:
         current_settings: Optional[AccessibilitySettings] = None,
         active_panel: str = "SETTINGS",
     ) -> Tuple[ProjectModel, Path, str]:
-        """Restaura um ponto de restauração automático para o projeto atual."""
         with self._lock:
             backups = self.list_backups(project)
             if not backups:
-                raise FileNotFoundError(f"Nenhum ponto de restauração automático disponível para '{project.title}'.")
-
+                raise FileNotFoundError(
+                    f"Nenhum ponto de restauração automático disponível para '{project.title}'."
+                )
             chosen = None
             target_clean = (target_backup or "latest").strip()
             if target_clean.lower() in ("latest", "ultimo", "último", "recente", "1"):
                 chosen = backups[0]
             else:
-                # Por índice numérico 1..N
                 try:
                     idx = int(target_clean) - 1
                     if 0 <= idx < len(backups):
                         chosen = backups[idx]
                 except ValueError:
                     pass
-                # Por backup_id ou filename
                 if chosen is None:
                     for b in backups:
                         if target_clean in (b["backup_id"], b["filename"]) or target_clean.lower() in b["backup_id"].lower():
                             chosen = b
                             break
-
             if chosen is None:
                 raise FileNotFoundError(f"Ponto de restauração '{target_clean}' não encontrado.")
 
-            slug = (
-                self.current_project_path.name.replace(".echo.json", "")
-                if self.current_project_path is not None
-                else slugify(project.title)
-            )
-            bkp_file = self.backups_dir / slug / chosen["filename"]
-            if not bkp_file.exists():
-                raise FileNotFoundError("Arquivo de backup não encontrado no disco.")
-
-            with open(bkp_file, "r", encoding="utf-8") as f:
-                raw_data = json.load(f)
-            proj_dict = raw_data.get("project", raw_data)
-            restored = ProjectModel.model_validate(proj_dict)
+            restored = self.snapshot_repo.load_backup_model(chosen["backup_id"])
+            if restored is None:
+                raise FileNotFoundError("Ponto de restauração não encontrado no banco SQLite.")
             self.clear_legacy_acoustic_markers(restored)
 
             if current_settings:
                 if current_settings.agent_diagnostic_enabled:
                     restored.settings.agent_diagnostic_enabled = True
-                restored.settings.elevenlabs_api_key_configured = (
-                    current_settings.elevenlabs_api_key_configured
-                )
+                restored.settings.elevenlabs_api_key_configured = current_settings.elevenlabs_api_key_configured
                 restored.settings.auto_save_enabled = current_settings.auto_save_enabled
                 restored.settings.auto_save_interval_sec = current_settings.auto_save_interval_sec
-                if current_settings.sfx_library_folders:
-                    restored.settings.sfx_library_folders = list(current_settings.sfx_library_folders)
 
             path, _ = self.save_project(restored, is_auto_save=False, reason="BACKUP_RESTORE")
             spoken = (
                 f"Ponto de restauração '{chosen['backup_id']}' restaurado em '{restored.title}' "
                 f"({chosen['scene_count']} cenas, {chosen['line_count']} falas). Pressione Ctrl+Z se quiser desfazer."
             )
-            self.telemetry.record_event(
-                {
-                    "category": "PROJECT_BACKUP_RESTORED",
-                    "source": "BACKEND",
-                    "active_panel": active_panel,
-                    "cursor_ms": restored.cursor_ms,
-                    "summary": spoken,
-                    "details": {
-                        "backup_id": chosen["backup_id"],
-                        "project_id": restored.id,
-                        "title": restored.title,
-                        "scene_count": chosen["scene_count"],
-                        "line_count": chosen["line_count"],
-                    },
-                }
-            )
+            self.telemetry.record_event({
+                "category": "PROJECT_BACKUP_RESTORED", "source": "BACKEND", "active_panel": active_panel,
+                "cursor_ms": restored.cursor_ms, "summary": spoken,
+                "details": {
+                    "backup_id": chosen["backup_id"], "project_id": restored.id,
+                    "title": restored.title, "scene_count": chosen["scene_count"], "line_count": chosen["line_count"],
+                },
+            })
             return restored, path, spoken
 
     def update_autosave_config(
@@ -774,15 +536,11 @@ class ProjectStorageService:
         max_backups: Optional[int] = None,
         active_panel: str = "SETTINGS",
     ) -> Dict[str, Any]:
-        """Atualiza ou cicla a configuração de Salvamento Automático."""
         with self._lock:
             if max_backups is not None:
                 project.settings.auto_save_max_backups = max(1, min(50, int(max_backups)))
             curr_mode = self._resolve_autosave_mode_info(project)
-            curr_idx = next(
-                (i for i, m in enumerate(self.AUTOSAVE_MODES) if m["id"] == curr_mode["id"]),
-                0,
-            )
+            curr_idx = next((i for i, m in enumerate(self.AUTOSAVE_MODES) if m["id"] == curr_mode["id"]), 0)
 
             target_mode = None
             if mode:
@@ -798,7 +556,6 @@ class ProjectStorageService:
                 if not new_enabled:
                     target_mode = self.AUTOSAVE_MODES[-1]
                 else:
-                    # Ajusta para o modo suportado mais próximo (0, 15, 30, 60, 120)
                     valid_intervals = [0, 15, 30, 60, 120]
                     closest = min(valid_intervals, key=lambda v: abs(v - max(0, new_interval)))
                     target_mode = next(
@@ -806,60 +563,36 @@ class ProjectStorageService:
                         self.AUTOSAVE_MODES[0],
                     )
             else:
-                # Toggle / avança +1 por padrão
-                next_idx = (curr_idx + 1) % len(self.AUTOSAVE_MODES)
-                target_mode = self.AUTOSAVE_MODES[next_idx]
+                target_mode = self.AUTOSAVE_MODES[(curr_idx + 1) % len(self.AUTOSAVE_MODES)]
 
             project.settings.auto_save_enabled = bool(target_mode["enabled"])
             project.settings.auto_save_interval_sec = int(target_mode["interval_sec"])
-
             if project.settings.auto_save_enabled:
                 self.auto_save(project, force=True, reason="CONFIG_CHANGE")
 
-            mode_idx = next(
-                (i for i, m in enumerate(self.AUTOSAVE_MODES) if m["id"] == target_mode["id"]),
-                0,
-            )
-            spoken = (
-                f"Salvamento Automático: {target_mode['label']} "
-                f"({mode_idx + 1} de {len(self.AUTOSAVE_MODES)})."
-            )
-            self.telemetry.record_event(
-                {
-                    "category": "AUTOSAVE_CONFIG_UPDATED",
-                    "source": "BACKEND",
-                    "active_panel": active_panel,
-                    "cursor_ms": project.cursor_ms,
-                    "summary": spoken,
-                    "details": {
-                        "mode_id": target_mode["id"],
-                        "auto_save_enabled": project.settings.auto_save_enabled,
-                        "auto_save_interval_sec": project.settings.auto_save_interval_sec,
-                        "auto_save_max_backups": project.settings.auto_save_max_backups,
-                    },
-                }
-            )
+            mode_idx = next((i for i, m in enumerate(self.AUTOSAVE_MODES) if m["id"] == target_mode["id"]), 0)
+            spoken = f"Salvamento Automático: {target_mode['label']} ({mode_idx + 1} de {len(self.AUTOSAVE_MODES)})."
+            self.telemetry.record_event({
+                "category": "AUTOSAVE_CONFIG_UPDATED", "source": "BACKEND", "active_panel": active_panel,
+                "cursor_ms": project.cursor_ms, "summary": spoken,
+                "details": {
+                    "mode_id": target_mode["id"], "auto_save_enabled": project.settings.auto_save_enabled,
+                    "auto_save_interval_sec": project.settings.auto_save_interval_sec,
+                    "auto_save_max_backups": project.settings.auto_save_max_backups,
+                },
+            })
             return {
-                "ok": True,
-                "mode": target_mode["id"],
-                "mode_id": target_mode["id"],
-                "mode_label": target_mode["label"],
-                "enabled": project.settings.auto_save_enabled,
+                "ok": True, "mode": target_mode["id"], "mode_id": target_mode["id"],
+                "mode_label": target_mode["label"], "enabled": project.settings.auto_save_enabled,
                 "auto_save_enabled": project.settings.auto_save_enabled,
                 "interval_sec": project.settings.auto_save_interval_sec,
                 "auto_save_interval_sec": project.settings.auto_save_interval_sec,
                 "max_backups": project.settings.auto_save_max_backups,
                 "auto_save_max_backups": project.settings.auto_save_max_backups,
-                "modes": self.AUTOSAVE_MODES,
-                "spoken": spoken,
+                "modes": self.AUTOSAVE_MODES, "spoken": spoken,
             }
 
-    def get_autosave_status(
-        self,
-        project: ProjectModel,
-        active_panel: str = "SETTINGS",
-    ) -> Dict[str, Any]:
-        """Retorna o status detalhado do Salvamento Automático e dos backups rotativos."""
+    def get_autosave_status(self, project: ProjectModel, active_panel: str = "SETTINGS") -> Dict[str, Any]:
         with self._lock:
             mode_info = self._resolve_autosave_mode_info(project)
             backups = self.list_backups(project)
@@ -870,117 +603,77 @@ class ProjectStorageService:
             else:
                 last_str = "nenhum nesta sessão"
 
-            if is_demo_unsaved:
-                note = "História Demo em memória (pressione Ctrl+S ou crie um novo projeto para gravar em disco)."
-            else:
-                note = f"Último salvamento automático: {last_str}. {len(backups)} ponto(s) de restauração disponíveis."
-
-            spoken = f"Salvamento Automático ({mode_info['label']}). {note}"
-            self.telemetry.record_event(
-                {
-                    "category": "AUTOSAVE_STATUS_QUERIED",
-                    "source": "BACKEND",
-                    "active_panel": active_panel,
-                    "cursor_ms": project.cursor_ms,
-                    "summary": spoken,
-                    "details": {
-                        "mode_id": mode_info["id"],
-                        "auto_save_enabled": project.settings.auto_save_enabled,
-                        "auto_save_interval_sec": project.settings.auto_save_interval_sec,
-                        "backup_count": len(backups),
-                        "auto_save_count": self.auto_save_count,
-                    },
-                }
+            note = (
+                "História Demo em memória (pressione Ctrl+S ou crie um novo projeto para gravar em disco)."
+                if is_demo_unsaved
+                else f"Último salvamento automático: {last_str}. {len(backups)} ponto(s) de restauração disponíveis."
             )
+            spoken = f"Salvamento Automático ({mode_info['label']}). {note}"
+            self.telemetry.record_event({
+                "category": "AUTOSAVE_STATUS_QUERIED", "source": "BACKEND", "active_panel": active_panel,
+                "cursor_ms": project.cursor_ms, "summary": spoken,
+                "details": {
+                    "mode_id": mode_info["id"], "auto_save_enabled": project.settings.auto_save_enabled,
+                    "auto_save_interval_sec": project.settings.auto_save_interval_sec,
+                    "backup_count": len(backups), "auto_save_count": self.auto_save_count,
+                },
+            })
             return {
-                "ok": True,
-                "mode": mode_info["id"],
-                "mode_id": mode_info["id"],
-                "mode_label": mode_info["label"],
-                "enabled": project.settings.auto_save_enabled,
+                "ok": True, "mode": mode_info["id"], "mode_id": mode_info["id"],
+                "mode_label": mode_info["label"], "enabled": project.settings.auto_save_enabled,
                 "auto_save_enabled": project.settings.auto_save_enabled,
                 "interval_sec": project.settings.auto_save_interval_sec,
                 "auto_save_interval_sec": project.settings.auto_save_interval_sec,
                 "max_backups": project.settings.auto_save_max_backups,
                 "auto_save_max_backups": project.settings.auto_save_max_backups,
-                "last_auto_save_at": self.last_auto_save_at,
-                "auto_save_count": self.auto_save_count,
-                "backup_count": len(backups),
-                "backups": backups,
-                "is_demo_unsaved": is_demo_unsaved,
-                "modes": self.AUTOSAVE_MODES,
-                "spoken": spoken,
+                "last_auto_save_at": self.last_auto_save_at, "auto_save_count": self.auto_save_count,
+                "backup_count": len(backups), "backups": backups,
+                "is_demo_unsaved": is_demo_unsaved, "modes": self.AUTOSAVE_MODES, "spoken": spoken,
             }
 
     def list_projects(self, active_project_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """
-        Lista todos os projetos salvos em projects/ mais a História Demo built-in.
-        """
         with self._lock:
+            self._ingest_stray_json_projects()
             items: List[Dict[str, Any]] = []
-
-            # 1. Projetos salvos na pasta projects/
-            curr_resolved = self.current_project_path.resolve() if self.current_project_path else None
-            for p in self.projects_dir.glob("*.echo.json"):
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    p_slug = p.name.replace(".echo.json", "")
-                    p_id = data.get("id", f"proj-{p_slug}")
-                    p_title = data.get("title", p_slug)
-                    acts = data.get("acts", [])
-                    scene_count = sum(len(a.get("scenes", [])) for a in acts)
-                    line_count = sum(len(sc.get("lines", [])) for a in acts for sc in a.get("scenes", []))
-                    mtime = p.stat().st_mtime
-                    is_active = (curr_resolved is not None and p.resolve() == curr_resolved) or (p_id == active_project_id)
-                    is_demo = p_id == "proj-echosphere-demo"
-                    items.append(
-                        {
-                            "id": p_id,
-                            "title": p_title,
-                            "filename": p.name,
-                            "scene_count": scene_count,
-                            "line_count": line_count,
-                            "modified_at": mtime,
-                            "is_active": is_active,
-                            "is_demo": is_demo,
-                        }
-                    )
-                except Exception:
-                    continue
-
-            # Ordena projetos salvos por modified_at decrescente
-            items.sort(key=lambda x: x["modified_at"], reverse=True)
-
-            # 2. Garante que a História Demo está sempre disponível
-            has_demo = any(item["is_demo"] for item in items)
-            if not has_demo:
-                demo_mtime = 0.0
-                demo_active = (active_project_id == "proj-echosphere-demo") or (self.current_project_path is None)
-                items.append(
-                    {
-                        "id": "proj-echosphere-demo",
-                        "title": "O Mistério da Taverna do Corvo (História Demo)",
-                        "filename": "demo",
-                        "scene_count": 2,
-                        "line_count": 4,
-                        "modified_at": demo_mtime,
-                        "is_active": demo_active,
-                        "is_demo": True,
-                    }
-                )
-
-            self.telemetry.record_event(
-                {
-                    "category": "PROJECT_LISTED",
-                    "source": "BACKEND",
-                    "active_panel": "COMMAND_PALETTE",
-                    "cursor_ms": 0,
-                    "summary": f"{len(items)} projetos listados",
-                    "details": {"count": len(items)},
-                }
+            curr_slug = (
+                self.current_project_path.name.replace(".echo.json", "")
+                if self.current_project_path
+                else None
             )
+            for row in self.project_repo.list_projects_metadata():
+                p_id = str(row["id"])
+                p_slug = str(row["slug"])
+                is_active = (curr_slug is not None and p_slug == curr_slug) or (p_id == active_project_id)
+                items.append({
+                    "id": p_id,
+                    "title": str(row["title"]),
+                    "filename": f"{p_slug}.echo.json",
+                    "slug": p_slug,
+                    "scene_count": int(row["scene_count"]),
+                    "line_count": int(row["line_count"]),
+                    "modified_at": float(row["modified_at"]),
+                    "is_active": is_active,
+                    "is_demo": p_id == "proj-echosphere-demo",
+                })
 
+            if not any(item["is_demo"] for item in items):
+                items.append({
+                    "id": "proj-echosphere-demo",
+                    "title": "O Mistério da Taverna do Corvo (História Demo)",
+                    "filename": "demo",
+                    "slug": "demo",
+                    "scene_count": 2,
+                    "line_count": 4,
+                    "modified_at": 0.0,
+                    "is_active": (active_project_id == "proj-echosphere-demo") or (self.current_project_path is None),
+                    "is_demo": True,
+                })
+
+            self.telemetry.record_event({
+                "category": "PROJECT_LISTED", "source": "BACKEND", "active_panel": "COMMAND_PALETTE",
+                "cursor_ms": 0, "summary": f"{len(items)} projetos listados",
+                "details": {"count": len(items)},
+            })
             return items
 
     def open_project(
@@ -988,164 +681,114 @@ class ProjectStorageService:
         target: str,
         current_settings: Optional[AccessibilitySettings] = None,
     ) -> Tuple[ProjectModel, Optional[Path], str]:
-        """
-        Abre um projeto por filename, project_id ou título.
-        Se target for 'proj-echosphere-demo' ou se não houver projeto no disco e referir-se à demo,
-        abre a História Demo.
-        """
         with self._lock:
-            target_clean = target.strip()
+            self._ingest_stray_json_projects()
+            target_clean = (target or "").strip()
             low = target_clean.lower()
-
-            # Caso ID explícito ou identificador reservado da História Demo built-in
-            # (garante que a História Demo jamais seja sequestrada por arquivos residuais em disco,
-            # mas permite abrir arquivos explícitos como demo.echo.json criados pelo usuário)
             is_explicit_file = target_clean.endswith(".echo.json") or "/" in target_clean or "\\" in target_clean
+
+            # Se o usuário passou um caminho explícito de arquivo externo .echo.json existente no disco, importa-o
+            if is_explicit_file:
+                ext_path = Path(target_clean) if Path(target_clean).is_absolute() else (self.projects_dir / target_clean)
+                if ext_path.exists() and ext_path.is_file():
+                    return self.import_project_from_json_file(ext_path, current_settings=current_settings)
+
             if not is_explicit_file and (
                 low in ("demo", "proj-echosphere-demo", "o-misterio-da-taverna-do-corvo")
                 or slugify(target_clean) in ("demo", "proj-echosphere-demo", "o-misterio-da-taverna-do-corvo")
             ):
-                demo = self.demo_gen.ensure_demo_assets_and_project()
-                if current_settings:
-                    demo.settings = current_settings.model_copy()
-                self.current_project_path = None
-                self.save_last_project_pointer(demo, None)
-                spoken = f"Projeto '{demo.title}' aberto com sucesso."
-                self.telemetry.record_event(
-                    {
-                        "category": "PROJECT_OPENED",
-                        "source": "BACKEND",
-                        "active_panel": "SCRIPT",
-                        "cursor_ms": 0,
-                        "summary": spoken,
-                        "details": {
-                            "project_id": demo.id,
-                            "title": demo.title,
-                            "filename": "demo",
-                        },
-                    }
-                )
-                return demo, None, spoken
+                return self._open_builtin_demo(current_settings)
 
-            # Busca projeto no disco
-            candidate_path: Optional[Path] = None
-
-            exact = (self.projects_dir / target_clean).resolve()
-            exact_echo = (self.projects_dir / f"{target_clean}.echo.json").resolve()
-            slug_echo = (self.projects_dir / f"{slugify(target_clean)}.echo.json").resolve()
-
-            if exact.exists() and exact.is_file():
-                candidate_path = exact
-            elif exact_echo.exists() and exact_echo.is_file():
-                candidate_path = exact_echo
-            elif slug_echo.exists() and slug_echo.is_file():
-                candidate_path = slug_echo
-            else:
-                all_echo_files = list(self.projects_dir.glob("*.echo.json"))
-                # Passo 1: Busca exata por project_id ou título exato
-                for p in all_echo_files:
-                    try:
-                        with open(p, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        p_id = data.get("id", "")
-                        p_title = data.get("title", "")
-                        if p_id == target_clean or p_title.strip().lower() == low:
-                            candidate_path = p
-                            break
-                    except Exception:
-                        continue
-
-                # Passo 2: Busca por correspondência parcial (título ou stem do arquivo)
-                if candidate_path is None:
-                    for p in all_echo_files:
-                        stem_clean = p.name.replace(".echo.json", "")
-                        if low in stem_clean.lower():
-                            candidate_path = p
-                            break
-                        try:
-                            with open(p, "r", encoding="utf-8") as f:
-                                data = json.load(f)
-                            if low in data.get("title", "").lower():
-                                candidate_path = p
-                                break
-                        except Exception:
-                            continue
-
-            # Validação de segurança: o arquivo deve estar estritamente dentro da pasta projects/
-            if candidate_path is not None:
-                try:
-                    candidate_path.resolve().relative_to(self.projects_dir.resolve())
-                except ValueError:
-                    candidate_path = None
-
-            # Se não encontrou projeto em disco, verifica se o termo refere-se à História Demo built-in
-            if candidate_path is None or not candidate_path.exists():
+            loaded = self.project_repo.load_project(target_clean)
+            if loaded is None:
                 if low == "demo" or any(k in low for k in ("taverna", "corvo", "misterio", "mistério")):
-                    demo = self.demo_gen.ensure_demo_assets_and_project()
-                    if current_settings:
-                        demo.settings = current_settings.model_copy()
-                    self.current_project_path = None
-                    self.save_last_project_pointer(demo, None)
-                    spoken = f"Projeto '{demo.title}' aberto com sucesso."
-                    self.telemetry.record_event(
-                        {
-                            "category": "PROJECT_OPENED",
-                            "source": "BACKEND",
-                            "active_panel": "SCRIPT",
-                            "cursor_ms": 0,
-                            "summary": spoken,
-                            "details": {
-                                "project_id": demo.id,
-                                "title": demo.title,
-                                "filename": "demo",
-                            },
-                        }
-                    )
-                    return demo, None, spoken
+                    return self._open_builtin_demo(current_settings)
                 raise FileNotFoundError(f"Projeto '{target_clean}' não encontrado.")
 
+            loaded_project, slug = loaded
+            self.clear_legacy_acoustic_markers(loaded_project)
+
+            if current_settings:
+                if current_settings.agent_diagnostic_enabled:
+                    loaded_project.settings.agent_diagnostic_enabled = True
+                loaded_project.settings.elevenlabs_api_key_configured = current_settings.elevenlabs_api_key_configured
+                loaded_project.settings.auto_save_enabled = current_settings.auto_save_enabled
+                loaded_project.settings.auto_save_interval_sec = current_settings.auto_save_interval_sec
+
+            vpath = self._virtual_project_path(slug)
+            self.current_project_path = vpath
+            self.save_last_project_pointer(loaded_project, vpath)
+            self._prune_orphan_backups()
+
+            spoken = f"Projeto '{loaded_project.title}' aberto com sucesso."
+            self.telemetry.record_event({
+                "category": "PROJECT_OPENED", "source": "BACKEND", "active_panel": "SCRIPT",
+                "cursor_ms": 0, "summary": spoken,
+                "details": {
+                    "project_id": loaded_project.id, "title": loaded_project.title,
+                    "filename": vpath.name, "file_path": str(vpath),
+                },
+            })
+            return loaded_project, vpath, spoken
+
+    def _open_builtin_demo(
+        self,
+        current_settings: Optional[AccessibilitySettings] = None,
+    ) -> Tuple[ProjectModel, None, str]:
+        demo = self.demo_gen.ensure_demo_assets_and_project()
+        if current_settings:
+            demo.settings = current_settings.model_copy()
+        self.current_project_path = None
+        self.save_last_project_pointer(demo, None)
+        spoken = f"Projeto '{demo.title}' aberto com sucesso."
+        self.telemetry.record_event({
+            "category": "PROJECT_OPENED", "source": "BACKEND", "active_panel": "SCRIPT",
+            "cursor_ms": 0, "summary": spoken,
+            "details": {"project_id": demo.id, "title": demo.title, "filename": "demo"},
+        })
+        return demo, None, spoken
+
+    def export_project_to_json_file(self, project: ProjectModel, target_file: Path) -> Path:
+        """Exporta sob demanda o projeto atual para um arquivo `.echo.json` externo."""
+        with self._lock:
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_text(project.model_dump_json(indent=2), encoding="utf-8")
+            return target_file.resolve()
+
+    def import_project_from_json_file(
+        self,
+        source_file: Path,
+        current_settings: Optional[AccessibilitySettings] = None,
+        cleanup_if_inside_projects_dir: bool = True,
+    ) -> Tuple[ProjectModel, Path, str]:
+        """Importa um arquivo `.echo.json` para `data/echosphere.db`."""
+        with self._lock:
             try:
-                with open(candidate_path, "r", encoding="utf-8") as f:
-                    raw = f.read()
+                raw = source_file.read_text(encoding="utf-8")
                 loaded_project = ProjectModel.model_validate_json(raw)
                 self.clear_legacy_acoustic_markers(loaded_project)
             except Exception as e:
                 raise ValueError(
-                    f"Arquivo de projeto '{candidate_path.name}' está corrompido ou em formato inválido: {e}"
+                    f"Arquivo de projeto '{source_file.name}' está corrompido ou em formato inválido: {e}"
                 )
-
-            # Preserva configurações da sessão ativa do usuário (Modo Debug, chave ElevenLabs e Auto-Save)
+            slug = source_file.name.replace(".echo.json", "").replace(".json", "")
+            mtime = source_file.stat().st_mtime if source_file.exists() else time.time()
+            saved_slug = self.project_repo.save_project(loaded_project, slug=slug, modified_at=mtime)
+            if cleanup_if_inside_projects_dir:
+                try:
+                    source_file.resolve().relative_to(self.projects_dir.resolve())
+                    source_file.unlink(missing_ok=True)
+                except ValueError:
+                    pass
             if current_settings:
                 if current_settings.agent_diagnostic_enabled:
                     loaded_project.settings.agent_diagnostic_enabled = True
-                loaded_project.settings.elevenlabs_api_key_configured = (
-                    current_settings.elevenlabs_api_key_configured
-                )
+                loaded_project.settings.elevenlabs_api_key_configured = current_settings.elevenlabs_api_key_configured
                 loaded_project.settings.auto_save_enabled = current_settings.auto_save_enabled
                 loaded_project.settings.auto_save_interval_sec = current_settings.auto_save_interval_sec
-                if current_settings.sfx_library_folders:
-                    loaded_project.settings.sfx_library_folders = list(current_settings.sfx_library_folders)
 
-            self.current_project_path = candidate_path
-            self.save_last_project_pointer(loaded_project, candidate_path)
-            self._prune_orphan_backups()
-
+            vpath = self._virtual_project_path(saved_slug)
+            self.current_project_path = vpath
+            self.save_last_project_pointer(loaded_project, vpath)
             spoken = f"Projeto '{loaded_project.title}' aberto com sucesso."
-
-            self.telemetry.record_event(
-                {
-                    "category": "PROJECT_OPENED",
-                    "source": "BACKEND",
-                    "active_panel": "SCRIPT",
-                    "cursor_ms": 0,
-                    "summary": spoken,
-                    "details": {
-                        "project_id": loaded_project.id,
-                        "title": loaded_project.title,
-                        "filename": candidate_path.name,
-                        "file_path": str(candidate_path),
-                    },
-                }
-            )
-
-            return loaded_project, candidate_path, spoken
+            return loaded_project, vpath, spoken

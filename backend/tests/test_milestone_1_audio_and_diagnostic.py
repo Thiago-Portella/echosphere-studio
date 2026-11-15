@@ -159,8 +159,7 @@ def test_api_key_masking_in_session_logs() -> None:
     log_path = Path(summary_res["log_file_path"])
     assert log_path.exists()
 
-    with open(log_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    content = state.telemetry.get_session_log_text()
 
     # Raw key MUST NOT appear anywhere in the JSONL log file!
     assert raw_key not in content

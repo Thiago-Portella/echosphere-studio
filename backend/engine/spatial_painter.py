@@ -1,10 +1,12 @@
+# Role: policy
 from __future__ import annotations
 
 import math
-from typing import Dict
+from typing import Dict, Optional
 import numpy as np
 from scipy import signal
 
+from backend.engine.biquad_envelope_dsp import apply_dynamic_pan_trajectory
 from backend.models.project import DuckingProfile, SpatialPreset
 
 
@@ -40,45 +42,60 @@ class SpatialPainter:
         preset: SpatialPreset,
         base_pan: float = 0.0,
         base_gain_db: float = 0.0,
+        pan: Optional[float] = None,
+        gain_db: Optional[float] = None,
+        pan_end: Optional[float] = None,
     ) -> np.ndarray:
-        if audio.size == 0:
+        if audio is None or audio.size == 0:
             return audio
 
+        eff_pan = float(pan if pan is not None else base_pan)
+        if not math.isfinite(eff_pan):
+            eff_pan = 0.0
+        eff_gain = float(gain_db if gain_db is not None else base_gain_db)
+        if not math.isfinite(eff_gain):
+            eff_gain = 0.0
+        if pan_end is not None and not math.isfinite(float(pan_end)):
+            pan_end = None
         stereo = self._ensure_stereo(audio).copy()
         n = stereo.shape[0]
-        gain_lin = 10.0 ** (base_gain_db / 20.0)
+        gain_lin = 10.0 ** (eff_gain / 20.0)
         stereo *= gain_lin
 
+        def _finish_pan(sig: np.ndarray, default_pan: float) -> np.ndarray:
+            if pan_end is not None and abs(float(pan_end) - default_pan) > 1e-4:
+                return apply_dynamic_pan_trajectory(sig, pan_start=default_pan, pan_end=pan_end, gain_db=0.0)
+            return self._apply_constant_pan(sig, default_pan)
+
         if preset == SpatialPreset.CENTER_CLOSE:
-            return self._apply_constant_pan(stereo, base_pan)
+            return _finish_pan(stereo, eff_pan)
 
         if preset == SpatialPreset.LEFT_CLOSE:
-            return self._apply_constant_pan(stereo, -0.45)
+            return _finish_pan(stereo, -0.45 if abs(eff_pan) < 1e-4 else eff_pan)
 
         if preset == SpatialPreset.RIGHT_CLOSE:
-            return self._apply_constant_pan(stereo, 0.45)
+            return _finish_pan(stereo, 0.45 if abs(eff_pan) < 1e-4 else eff_pan)
 
         if preset in (SpatialPreset.LEFT_FAR, SpatialPreset.RIGHT_FAR):
             target_pan = -0.65 if preset == SpatialPreset.LEFT_FAR else 0.65
             filtered = self._lowpass(stereo, cutoff_hz=2600.0) * 0.55
             reverb = self._simple_room_reflection(filtered, delay_ms=55, decay=0.35)
-            return self._apply_constant_pan(reverb, target_pan)
+            return _finish_pan(reverb, target_pan)
 
         if preset == SpatialPreset.OUTSIDE_ROOM:
             muffled = self._lowpass(stereo, cutoff_hz=720.0) * 0.48
-            return self._apply_constant_pan(muffled, base_pan)
+            return _finish_pan(muffled, eff_pan)
 
         if preset == SpatialPreset.CAVE_ECHO:
             echo1 = self._simple_room_reflection(stereo, delay_ms=110, decay=0.45)
             echo2 = self._simple_room_reflection(echo1, delay_ms=230, decay=0.32)
-            return self._apply_constant_pan(echo2, base_pan)
+            return _finish_pan(echo2, eff_pan)
 
         if preset == SpatialPreset.PHONE_RADIO:
             sos = signal.butter(2, [400.0, 3200.0], btype="bandpass", fs=self.sr, output="sos")
             band = np.column_stack([signal.sosfilt(sos, stereo[:, 0]), signal.sosfilt(sos, stereo[:, 1])])
-            # Leve saturação característica de alto-falante pequeno
             saturated = np.tanh(band * 1.8) * 0.7
-            return self._apply_constant_pan(saturated.astype(np.float32), base_pan)
+            return _finish_pan(saturated.astype(np.float32), eff_pan)
 
         if preset in (SpatialPreset.MOVE_LEFT_TO_RIGHT, SpatialPreset.MOVE_RIGHT_TO_LEFT):
             pan_curve = np.linspace(-0.85, 0.85, n, dtype=np.float32)
@@ -92,9 +109,9 @@ class SpatialPainter:
             if preset == SpatialPreset.MOVE_CLOSE_TO_FAR:
                 alpha = 1.0 - alpha
             blended = muffled * (1.0 - alpha) + stereo * alpha
-            return self._apply_constant_pan(blended.astype(np.float32), base_pan)
+            return _finish_pan(blended.astype(np.float32), eff_pan)
 
-        return self._apply_constant_pan(stereo, base_pan)
+        return _finish_pan(stereo, eff_pan)
 
     def apply_spectral_auto_ducking(
         self,
@@ -108,16 +125,14 @@ class SpatialPainter:
         Se 'spectral_voice_priority' estiver ativo, atenua com mais força a faixa de 300 Hz a 3.5 kHz
         preservando o grave e o ar da trilha musical!
         """
-        if (
-            not profile.enabled
-            or background_bus.size == 0
-            or voice_bus.size == 0
-            or not np.any(background_bus)
-        ):
+        if background_bus is None or background_bus.size == 0:
             return background_bus
+        clean_bg = self._finite(background_bus)
+        if not profile.enabled or voice_bus is None or voice_bus.size == 0 or not np.any(clean_bg):
+            return clean_bg
 
-        n = min(background_bus.shape[0], voice_bus.shape[0])
-        bg = self._ensure_stereo(background_bus[:n]).copy()
+        n = min(clean_bg.shape[0], voice_bus.shape[0])
+        bg = self._ensure_stereo(clean_bg[:n]).copy()
         v_mono = np.mean(self._ensure_stereo(voice_bus[:n]), axis=1)
 
         # Envelope de energia da voz em janelas de 25ms (convolução FFT O(N log N) para faixas longas)
@@ -159,12 +174,17 @@ class SpatialPainter:
         result = mid_band * gain_envelope + outer_band * mild_gain_envelope
         return result.astype(np.float32)
 
+    @staticmethod
+    def _finite(audio: np.ndarray) -> np.ndarray:
+        return np.nan_to_num(np.asarray(audio, dtype=np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
+
     def _ensure_stereo(self, audio: np.ndarray) -> np.ndarray:
-        if audio.ndim == 1:
-            return np.column_stack([audio, audio]).astype(np.float32)
-        if audio.shape[1] == 1:
-            return np.column_stack([audio[:, 0], audio[:, 0]]).astype(np.float32)
-        return audio[:, :2].astype(np.float32)
+        clean = self._finite(audio)
+        if clean.ndim == 1:
+            return np.column_stack([clean, clean]).astype(np.float32)
+        if clean.shape[1] == 1:
+            return np.column_stack([clean[:, 0], clean[:, 0]]).astype(np.float32)
+        return clean[:, :2].astype(np.float32)
 
     def _apply_constant_pan(self, stereo: np.ndarray, pan: float) -> np.ndarray:
         pan = max(-1.0, min(1.0, pan))

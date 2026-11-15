@@ -1,3 +1,4 @@
+# Role: policy
 """
 Comentários de Editor no Roteiro (sintaxe `//`, igual a linguagens de programação).
 

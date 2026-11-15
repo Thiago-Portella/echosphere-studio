@@ -1,3 +1,4 @@
+# Role: service
 from __future__ import annotations
 
 import re
@@ -57,12 +58,12 @@ _LAYER_ALIASES = {
 
 def _parse_offset_and_entry_mode(text: str) -> Tuple[int, str, str]:
     """Extracts pre-roll/offset in ms and entry_mode ('RIPPLE' or 'OVERLAP') from a command string."""
-    cleaned = text
-    entry_mode = "RIPPLE"
-    if re.search(r"\b(sobrepor|overlap)\b", cleaned):
-        entry_mode = "OVERLAP"
-    cleaned = re.sub(r"\b(sobrepor|overlap|ripple|abrir espaco)\b", "", cleaned)
-
+    cleaned = re.sub(r"(\d),(\d)", r"\1.\2", unicodedata.normalize("NFC", text))
+    norm = "".join(next((x for x in unicodedata.normalize("NFKD", c) if not unicodedata.combining(x)), " ").lower() for c in cleaned)
+    entry_mode = "OVERLAP" if re.search(r"\b(sobrepor|overlap)\b", norm) else "RIPPLE"
+    for m in reversed(list(re.finditer(r"\b(sobrepor|overlap|ripple|abrir espaco)\b", norm))):
+        cleaned = cleaned[:m.start()] + " " + cleaned[m.end():]
+        norm = norm[:m.start()] + " " + norm[m.end():]
     offset_ms = 0
     patterns = [
         (r"(-?\d+(?:\.\d+)?)\s*(ms|s|seg|segundos?)\s*antes\b", -1),
@@ -71,7 +72,7 @@ def _parse_offset_and_entry_mode(text: str) -> Tuple[int, str, str]:
         (r"([+-]\d+(?:\.\d+)?)\s*(ms|s|seg|segundos?)\b", 0),
     ]
     for pat, forced_sign in patterns:
-        m = re.search(pat, cleaned)
+        m = re.search(pat, norm)
         if m:
             raw_val = float(m.group(1))
             unit = m.group(2)
@@ -186,9 +187,13 @@ class NaturalCommandParser:
     ) -> None:
         self.audio_engine = audio_engine
         self.sfx_librarian = sfx_librarian
-        self.telemetry = telemetry
+        self.telemetry = getattr(telemetry, "telemetry", telemetry)
         self.elevenlabs = elevenlabs
         self.app_state = app_state
+
+    def _parse_offset_and_entry_mode(self, text: str) -> Tuple[str, int, str]:
+        offset_ms, entry_mode, cleaned = _parse_offset_and_entry_mode(text)
+        return cleaned, offset_ms, entry_mode
 
     def _resolve_context(
         self, project: ProjectModel
@@ -217,6 +222,7 @@ class NaturalCommandParser:
 
     def execute(self, raw_command: str, project: ProjectModel) -> Dict[str, Any]:
         cmd = raw_command.strip().lstrip("/").strip()
+        cmd = re.sub(r"(\d),(\d)", r"\1.\2", cmd)
         low = _normalize_text(cmd)
 
         if not low:
@@ -267,16 +273,19 @@ class NaturalCommandParser:
         if any(low.startswith(p) for p in ("debug", "modo debug", "telemetria")):
             if "desligar" in low or "desativar" in low or "off" in low:
                 project.settings.agent_diagnostic_enabled = False
-                status = self.telemetry.set_enabled(False, reason="Desativado via Paleta de Comandos (/)")
-                return {
-                    "ok": True,
-                    "action": "TELEMETRY_OFF",
-                    "data": status,
-                    "spoken": "Modo Debug desativado.",
-                }
-            if "ligar" in low or "ativar" in low or "on" in low or low in ("debug", "modo debug"):
+                status = (
+                    self.telemetry.set_enabled(False, reason="Desativado via Paleta de Comandos (/)")
+                    if hasattr(self.telemetry, "set_enabled")
+                    else {"enabled": False}
+                )
+                return {"ok": True, "action": "TELEMETRY_OFF", "data": status, "spoken": "Modo Debug desativado."}
+            if "ligar" in low or "ativar" in low or "on" in low or low in ("debug", "modo debug", "telemetria"):
                 project.settings.agent_diagnostic_enabled = True
-                status = self.telemetry.set_enabled(True, reason="Ativado via Paleta de Comandos (/)")
+                status = (
+                    self.telemetry.set_enabled(True, reason="Ativado via Paleta de Comandos (/)")
+                    if hasattr(self.telemetry, "set_enabled")
+                    else {"enabled": True}
+                )
                 return {
                     "ok": True,
                     "action": "TELEMETRY_ON",
@@ -297,104 +306,6 @@ class NaturalCommandParser:
                 "action": "BUG_FLAGGED",
                 "event_id": evt.event_id,
                 "spoken": f"Bug registrado na Caixa-Preta do Agente (ID {evt.event_id}): {note}",
-            }
-
-        # 1.5 Configuração da Pasta da Biblioteca de Áudio / SFX (/biblioteca, /pasta sfx, /indexar sfx)
-        if any(
-            low.startswith(pref)
-            for pref in (
-                "biblioteca",
-                "pasta sfx",
-                "pasta audio",
-                "pasta de audio",
-                "caminho audio",
-                "caminho sfx",
-                "indexar sfx",
-                "reindexar sfx",
-            )
-        ):
-            from pathlib import Path as _Path
-            from backend.services.sfx_librarian import DEFAULT_USER_SFX_LIBRARY_PATH
-
-            demo_dir = str(self.audio_engine.base_dir / "assets" / "sfx_library")
-            if low in ("biblioteca", "pasta sfx", "pasta audio", "caminho audio", "caminho sfx"):
-                stats = self.sfx_librarian.get_library_stats(project.settings.sfx_library_folders)
-                return {
-                    "ok": True,
-                    "action": "SFX_LIBRARY_STATUS",
-                    "data": stats,
-                    "spoken": (
-                        f"Pasta da biblioteca de áudio: '{stats['primary_folder']}' "
-                        f"({stats['total_indexed']} arquivos indexados)."
-                    ),
-                }
-
-            if low.startswith("indexar sfx") or low.startswith("reindexar sfx"):
-                folders = list(project.settings.sfx_library_folders) or [demo_dir]
-                idx_res = self.sfx_librarian.index_folders(folders, force_reindex=True)
-                return {
-                    "ok": True,
-                    "action": "SFX_LIBRARY_REINDEXED",
-                    "data": idx_res,
-                    "spoken": (
-                        f"Biblioteca de áudio reindexada: {idx_res['total_indexed']} arquivos "
-                        f"em '{idx_res['primary_folder']}'."
-                    ),
-                }
-
-            # Extrai o caminho informado pelo usuário preservando maiúsculas/minúsculas e espaços
-            raw_arg = ""
-            for prefix_candidate in (
-                "pasta de audio",
-                "pasta de áudio",
-                "pasta audio",
-                "pasta áudio",
-                "pasta sfx",
-                "caminho audio",
-                "caminho áudio",
-                "caminho sfx",
-                "biblioteca",
-            ):
-                if cmd.lower().startswith(prefix_candidate):
-                    raw_arg = cmd[len(prefix_candidate) :].strip().strip('"').strip("'")
-                    break
-            if not raw_arg and " " in cmd:
-                raw_arg = cmd.split(" ", 1)[1].strip().strip('"').strip("'")
-
-            if raw_arg.lower() in ("padrao", "padrão", "default", "reset"):
-                raw_arg = (
-                    DEFAULT_USER_SFX_LIBRARY_PATH
-                    if _Path(DEFAULT_USER_SFX_LIBRARY_PATH).exists()
-                    else demo_dir
-                )
-
-            cand_path = _Path(raw_arg)
-            if not raw_arg or not cand_path.exists() or not cand_path.is_dir():
-                return {
-                    "ok": False,
-                    "action": "SFX_LIBRARY_INVALID_PATH",
-                    "spoken": f"Pasta da biblioteca de áudio não encontrada: '{raw_arg}'.",
-                }
-
-            if self.app_state is not None and hasattr(self.app_state, "push_undo"):
-                self.app_state.push_undo("Alteração da pasta da biblioteca de áudio")
-
-            new_folders = [str(cand_path)]
-            if demo_dir not in new_folders:
-                new_folders.append(demo_dir)
-            project.settings.sfx_library_folders = new_folders
-            is_temp = any(t in str(cand_path).lower() for t in ("pytest", "\\temp\\", "/tmp/"))
-            if not is_temp:
-                self.sfx_librarian.save_configured_folders(new_folders, primary_folder=str(cand_path))
-            idx_res = self.sfx_librarian.index_folders(new_folders, force_reindex=False)
-            return {
-                "ok": True,
-                "action": "SFX_LIBRARY_UPDATED",
-                "data": idx_res,
-                "spoken": (
-                    f"Biblioteca de áudio definida para '{cand_path}'. "
-                    f"{idx_res['total_indexed']} arquivos indexados."
-                ),
             }
 
         # 1.8 Adição e Gestão de Plugins VST/Nativos nas Camadas (/plugin, /efeito, /plugins, /bypass)
@@ -582,49 +493,38 @@ class NaturalCommandParser:
                 "project": project.model_dump(),
             }
 
-        # 2. Inserção rápida de Efeito Sonoro ancorado na palavra atual
+        # 2. Inserção rápida de Efeito Sonoro ancorado na palavra atual (com suporte a Pre-Roll e Trajetória de Pan)
         if low.startswith("sfx ") or low.startswith("efeito "):
             raw_query = cmd.split(" ", 1)[1].strip() if " " in cmd else ""
+            pan_m = re.search(r"\bpan\s+([+-]?\d+(?:\.\d+)?)\s*(?:a|ate|->)\s*([+-]?\d+(?:\.\d+)?)", raw_query, re.I)
+            pan_pair = (max(-1.0, min(1.0, float(pan_m.group(1)))), max(-1.0, min(1.0, float(pan_m.group(2))))) if pan_m else None
+            if pan_m:
+                raw_query = (raw_query[:pan_m.start()] + " " + raw_query[pan_m.end():]).strip()
             offset_ms, entry_mode, query = _parse_offset_and_entry_mode(_normalize_text(raw_query))
-            if not query:
-                query = raw_query
-            results = self.sfx_librarian.search(query, limit=1)
-            if not results:
+            query = query or raw_query
+            try:
+                best = self.sfx_librarian.resolve_sfx_reference(query)
+            except (FileNotFoundError, ValueError) as exc:
+                return {"ok": False, "spoken": str(exc)}
+            if not best:
                 return {"ok": False, "spoken": f"Nenhum efeito sonoro encontrado para '{query}'."}
-            best = results[0]
             evt = self.audio_engine.anchor_sfx_to_word(
-                project,
-                best,
-                project.selected_word_id,
-                offset_ms=offset_ms,
-                entry_mode=entry_mode,
+                project, best, project.selected_word_id, offset_ms=offset_ms, entry_mode=entry_mode
             )
+            if pan_pair is not None:
+                evt.pan, evt.pan_end = round(pan_pair[0], 2), round(pan_pair[1], 2)
+                self.audio_engine.invalidate_mix_cache()
             _, _, word = self.audio_engine.find_word_by_id(project, evt.anchor_word_id or project.selected_word_id)
             w_txt = word.text if word else "ponto atual"
             if offset_ms < 0:
                 sec = abs(offset_ms) / 1000.0
-                mode_lbl = (
-                    f"abrindo {sec:.1f}s de espaço com Ripple"
-                    if evt.pushed_ripple_ms > 0
-                    else "sobrepondo na fala anterior"
-                )
+                mode_lbl = f"abrindo {sec:.1f}s de espaço com Ripple" if evt.pushed_ripple_ms > 0 else "sobrepondo na fala anterior"
                 spoken = f"Efeito '{best['name']}' ancorado {sec:.1f}s antes da palavra '{w_txt}' ({mode_lbl})."
             elif offset_ms > 0:
-                sec = offset_ms / 1000.0
-                spoken = f"Efeito '{best['name']}' ancorado {sec:.1f}s após a palavra '{w_txt}'."
+                spoken = f"Efeito '{best['name']}' ancorado {offset_ms / 1000.0:.1f}s após a palavra '{w_txt}'."
             else:
-                spoken = (
-                    f"Efeito '{best['name']}' ancorado na palavra '{w_txt}' "
-                    f"com impacto sincronizado em {best['sync_point_ms']} milissegundos."
-                )
-            return {
-                "ok": True,
-                "action": "SFX_ANCHORED",
-                "event": evt.model_dump(),
-                "offset_ms": offset_ms,
-                "entry_mode": entry_mode,
-                "spoken": spoken,
-            }
+                spoken = f"Efeito '{best['name']}' ancorado na palavra '{w_txt}' com impacto sincronizado em {best['sync_point_ms']} milissegundos."
+            return {"ok": True, "action": "SFX_ANCHORED", "event": evt.model_dump(), "offset_ms": offset_ms, "entry_mode": entry_mode, "spoken": spoken}
 
         # 2.5 Limpeza em Lote (Atenuar Respirações / Encurtar Pausas / Cortar Silêncio)
         if "atenuar respira" in low or "limpar respira" in low or "remover respira" in low:
@@ -637,7 +537,7 @@ class NaturalCommandParser:
 
         if "cortar silenc" in low or "encurtar pausa" in low or "cortar pausa" in low:
             match = re.search(r"(\d+(?:\.\d+)?)\s*(?:s|seg|ms)", low)
-            dur_ms = float(match.group(1)) * 1000.0 if match and "ms" not in match.group(0) else 400.0
+            dur_ms = (float(match.group(1)) if "ms" in match.group(0) else float(match.group(1)) * 1000.0) if match else 400.0
             res = self.audio_engine.batch_cleanup(project, action="shorten_pauses", max_pause_ms=dur_ms)
             return {"ok": res["ok"], "action": "BATCH_CLEANUP", "spoken": res["spoken"], "project": project.model_dump()}
 
@@ -657,18 +557,20 @@ class NaturalCommandParser:
             if not clean_q:
                 clean_q = "chuva"
 
-            results = self.sfx_librarian.search(clean_q, limit=1)
-            if not results:
+            try:
+                best = self.sfx_librarian.resolve_sfx_reference(clean_q)
+            except (FileNotFoundError, ValueError) as exc:
+                return {"ok": False, "spoken": str(exc)}
+            if not best:
                 results = self.sfx_librarian.search("ambiente", limit=1)
+                best = results[0] if results else None
 
             scene, line, word = self._resolve_context(project)
             if not scene:
                 return {"ok": False, "spoken": "Nenhuma cena ativa para aplicar ambiência."}
 
-            if not results:
+            if not best:
                 return {"ok": False, "spoken": f"Nenhuma ambiência encontrada para '{clean_q}'."}
-
-            best = results[0]
             if offset_ms != 0:
                 target_wid = word.id if word else (line.words[0].id if line and line.words else project.selected_word_id)
                 evt = self.audio_engine.anchor_sfx_to_word(
@@ -753,15 +655,19 @@ class NaturalCommandParser:
             if not clean_q:
                 clean_q = "suspense"
 
-            results = self.sfx_librarian.search(clean_q, limit=1)
-            if not results:
+            try:
+                best_music = self.sfx_librarian.resolve_sfx_reference(clean_q)
+            except (FileNotFoundError, ValueError) as exc:
+                return {"ok": False, "spoken": str(exc)}
+            if not best_music:
                 results = self.sfx_librarian.search("musica", limit=1)
+                best_music = results[0] if results else None
 
             scene, line, word = self._resolve_context(project)
             scene_title = scene.title if scene else "cena atual"
 
-            if offset_ms != 0 and results and scene:
-                best = results[0]
+            if offset_ms != 0 and best_music and scene:
+                best = best_music
                 target_wid = word.id if word else (line.words[0].id if line and line.words else project.selected_word_id)
                 evt = self.audio_engine.anchor_sfx_to_word(
                     project,
@@ -806,8 +712,8 @@ class NaturalCommandParser:
                 }
 
             evt_data = None
-            if results and scene:
-                best = results[0]
+            if best_music and scene:
+                best = best_music
                 evt = AnchoredEvent(
                     id=f"evt-{uuid.uuid4().hex[:6]}",
                     name=best["name"],
@@ -830,7 +736,7 @@ class NaturalCommandParser:
 
             self.audio_engine.invalidate_mix_cache()
 
-            music_name = results[0]["name"] if results else "Música"
+            music_name = best_music["name"] if best_music else "Música"
             return {
                 "ok": True,
                 "action": "MUSIC_SET",
@@ -1215,11 +1121,28 @@ class NaturalCommandParser:
                     **res,
                 }
 
-            # Busca na Biblioteca Pública da Comunidade (/comunidade <termo>, /vozes comunidade <termo>, etc.)
+            # Busca na Biblioteca Pública da Comunidade (/comunidade <termo> [pagina N], /vozes comunidade <termo>, etc.)
             if low.startswith(("comunidade", "vozes comunidade", "buscar comunidade", "shared voices", "biblioteca vozes")):
                 matched = next(p for p in ("vozes comunidade", "buscar comunidade", "biblioteca vozes", "shared voices", "comunidade") if low.startswith(p))
-                term = cmd[len(matched):].strip()
-                res = self.elevenlabs.search_community_voices(project, search=term, active_panel="COMMAND_PALETTE")
+                raw_tail = cmd[len(matched):].strip()
+                norm_tail = low[len(matched):].strip()
+                req_page = 0
+                m_page = re.search(r"\b(?:pagina|pag|page|p)\s*(\d+)\b", norm_tail)
+                if m_page:
+                    req_page = max(0, int(m_page.group(1)) - 1)
+                    raw_tail = re.sub(
+                        r"\b(?:p[áa]gina|p[áa]g|page|p)\s*\d+\b",
+                        "",
+                        raw_tail,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                term = raw_tail
+                res = self.elevenlabs.search_community_voices(
+                    project,
+                    search=term,
+                    page=req_page,
+                    active_panel="COMMAND_PALETTE",
+                )
                 items = res.get("items", [])
                 spoken = res.get("spoken", "")
                 if items:
@@ -1506,7 +1429,13 @@ class NaturalCommandParser:
             is_down = any(low.startswith(p) for p in ("diminuir volume", "abaixar volume"))
             is_up = any(low.startswith(p) for p in ("aumentar volume", "subir volume"))
 
-            match_num = re.search(r"([+-]?\d+(?:\.\d+)?)\s*(?:db)?\b", low)
+            cleaned = low
+            for pfx in ("aumentar volume", "diminuir volume", "abaixar volume", "subir volume", "volume", "ganho"):
+                if cleaned.startswith(pfx):
+                    cleaned = cleaned[len(pfx):].strip()
+                    break
+
+            match_num = re.search(r"([+-]?\d+(?:\.\d+)?)\s*db\b", cleaned) or re.search(r"([+-]?\d+(?:\.\d+)?)\b", cleaned)
             has_explicit_sign = False
             val_num: Optional[float] = None
             if match_num:
@@ -1528,15 +1457,8 @@ class NaturalCommandParser:
                 val_num = 2.0
                 has_explicit_sign = True
 
-            # Verifica se o usuário pediu apenas a fala atual ("/volume fala +3db") ou especificou um personagem ("/volume raimunda +6db")
-            cleaned = low
-            for pfx in ("aumentar volume", "diminuir volume", "abaixar volume", "subir volume", "volume", "ganho"):
-                if cleaned.startswith(pfx):
-                    cleaned = cleaned[len(pfx):].strip()
-                    break
             if match_num:
-                cleaned = (cleaned[: match_num.start()] + " " + cleaned[match_num.end() :]).strip() if cleaned else ""
-            cleaned = re.sub(r"[+-]?\d+(?:\.\d+)?\s*(?:db)?", "", cleaned).strip()
+                cleaned = (cleaned[: match_num.start()] + " " + cleaned[match_num.end() :]).strip()
             for stop_w in ("de ", "da ", "do ", "para ", "em ", "no ", "na "):
                 if cleaned.startswith(stop_w):
                     cleaned = cleaned[len(stop_w):].strip()
@@ -1737,7 +1659,21 @@ class NaturalCommandParser:
             }
 
         # 9.10 Gerenciamento Estrutural de Cenas (/cena nova <titulo>, /cena dividir, /cena fundir, /cena renomear <titulo>)
-        if low == "cena" or low.startswith("cena ") or low.startswith("nova cena") or low.startswith("dividir cena") or low.startswith("fundir cena"):
+        if low in ("consolidar", "consolidar projeto", "empacotar projeto") or low.startswith("consolidar "):
+            from backend.services.media_consolidator import MediaConsolidator
+            res = MediaConsolidator(self.audio_engine.base_dir).consolidate_project_media(project)
+            if self.app_state is not None:
+                self.app_state.auto_save()
+            return {"ok": True, "action": "PROJECT_CONSOLIDATED", **res, "project": project.model_dump()}
+
+        if low in ("limpar takes", "limpar orfaos", "expurgar takes") or low.startswith("limpar takes"):
+            from backend.services.media_consolidator import MediaConsolidator
+            u_stack = getattr(self.app_state, "undo_stack", []) if self.app_state is not None else []
+            r_stack = getattr(self.app_state, "redo_stack", []) if self.app_state is not None else []
+            res = MediaConsolidator(self.audio_engine.base_dir).purge_orphan_takes(project, u_stack, r_stack)
+            return {"ok": True, "action": "ORPHAN_TAKES_PURGED", **res}
+
+        if low == "cena" or low.startswith("cena ") or low.startswith("nova cena") or low.startswith("dividir cena") or low.startswith("fundir cena") or low.startswith("renomear cena"):
             sc, ln, _ = self._resolve_context(project)
             if low.startswith("dividir cena") or low.startswith("cena dividir"):
                 from backend.main import SceneSplitRequest, api_split_scene
@@ -1747,17 +1683,13 @@ class NaturalCommandParser:
                 from backend.main import SceneMergeRequest, api_merge_scenes
                 res = api_merge_scenes(SceneMergeRequest(scene_id=sc.id if sc else None, active_panel="COMMAND_PALETTE"))
                 return {"ok": bool(res.get("ok")), "action": "SCENE_MERGED", **res}
+            if low in ("cena renomear", "renomear cena"):
+                return {"ok": False, "spoken": "Informe o novo título da cena. Exemplo: /cena renomear A Emboscada", "project": project}
             if low.startswith("cena renomear ") or low.startswith("renomear cena "):
                 new_t = cmd.split(" ", 2)[-1].strip()
                 if sc and new_t:
                     sc.title = new_t
-                    return {
-                        "ok": True,
-                        "action": "SCENE_CREATED",
-                        "scene_id": sc.id,
-                        "spoken": f"Cena renomeada para '{sc.title}'.",
-                    }
-            # Criar nova cena
+                    return {"ok": True, "action": "SCENE_UPDATED", "scene_id": sc.id, "spoken": f"Cena renomeada para '{sc.title}'."}
             title_arg = "Nova Cena"
             for pfx in ("cena nova", "nova cena", "cena criar", "cena"):
                 if low.startswith(pfx):
@@ -1766,14 +1698,7 @@ class NaturalCommandParser:
                         title_arg = rem
                     break
             from backend.main import SceneCreateRequest, api_create_scene
-            res = api_create_scene(
-                SceneCreateRequest(
-                    title=title_arg,
-                    anchor_scene_id=sc.id if sc else None,
-                    position="after",
-                    active_panel="COMMAND_PALETTE",
-                )
-            )
+            res = api_create_scene(SceneCreateRequest(title=title_arg, anchor_scene_id=sc.id if sc else None, position="after", active_panel="COMMAND_PALETTE"))
             return {"ok": bool(res.get("ok")), "action": "SCENE_CREATED", **res}
 
         return {

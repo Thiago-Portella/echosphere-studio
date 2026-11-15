@@ -1,3 +1,4 @@
+# Role: controller
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional
@@ -18,6 +19,7 @@ from backend.main import (
     api_update_scene,
 )
 from backend.models.project import Scene, SpatialPreset
+from ui_wx.focus_guard import safe_focus, schedule_safe_focus
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
@@ -86,7 +88,7 @@ class SceneEditPropsDialog(wx.Dialog):
 
         self.SetSizer(root)
         self.CentreOnParent()
-        wx.CallLater(30, lambda: (self.txt_title.SetFocus(), self.txt_title.SelectAll()) if self.txt_title else None)
+        schedule_safe_focus(self.txt_title, select_all=True)
 
 
 class SceneManagerDialog(wx.Dialog):
@@ -142,11 +144,7 @@ class SceneManagerDialog(wx.Dialog):
             f"M funde cenas, F2 edita título e crossfade, Alt+Cima e Baixo reordenam, Delete exclui.",
             assertive=False,
         )
-        wx.CallLater(30, self._focus_list_initial)
-
-    def _focus_list_initial(self) -> None:
-        if self and self.list_ctrl:
-            self.list_ctrl.SetFocus()
+        schedule_safe_focus(self.list_ctrl)
 
     def _build_ui(self) -> None:
         root = wx.BoxSizer(wx.VERTICAL)
@@ -159,7 +157,7 @@ class SceneManagerDialog(wx.Dialog):
 
         self.list_ctrl = wx.ListCtrl(
             self,
-            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN,
+            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN | wx.WANTS_CHARS,
         )
         self.list_ctrl.SetName("Lista de Cenas do Projeto")
         self.list_ctrl.InsertColumn(0, "#", width=45)
@@ -207,18 +205,30 @@ class SceneManagerDialog(wx.Dialog):
         target_id = preserve_scene_id or self.selected_scene_id
         self.list_ctrl.Freeze()
         try:
-            self.list_ctrl.DeleteAllItems()
             new_sel = 0
-            for idx, sc in enumerate(self.scenes):
-                row = self.list_ctrl.InsertItem(idx, str(idx + 1))
-                self.list_ctrl.SetItem(row, 1, sc.title)
-                self.list_ctrl.SetItem(row, 2, f"{len(sc.lines)} falas")
-                self.list_ctrl.SetItem(row, 3, f"{len(sc.scene_events)} efeitos")
-                env_desc = str(getattr(sc.environment_preset, "value", sc.environment_preset) or "Quarto Neutro")
-                self.list_ctrl.SetItem(row, 4, env_desc)
-                self.list_ctrl.SetItem(row, 5, f"{getattr(sc, 'crossfade_ms', 1200)} ms")
-                if target_id and sc.id == target_id:
-                    new_sel = idx
+            if self.list_ctrl.GetItemCount() == len(self.scenes):
+                for idx, sc in enumerate(self.scenes):
+                    self.list_ctrl.SetItem(idx, 0, str(idx + 1))
+                    self.list_ctrl.SetItem(idx, 1, sc.title)
+                    self.list_ctrl.SetItem(idx, 2, f"{len(sc.lines)} falas")
+                    self.list_ctrl.SetItem(idx, 3, f"{len(sc.scene_events)} efeitos")
+                    env_desc = str(getattr(sc.environment_preset, "value", sc.environment_preset) or "Quarto Neutro")
+                    self.list_ctrl.SetItem(idx, 4, env_desc)
+                    self.list_ctrl.SetItem(idx, 5, f"{getattr(sc, 'crossfade_ms', 1200)} ms")
+                    if target_id and sc.id == target_id:
+                        new_sel = idx
+            else:
+                self.list_ctrl.DeleteAllItems()
+                for idx, sc in enumerate(self.scenes):
+                    row = self.list_ctrl.InsertItem(idx, str(idx + 1))
+                    self.list_ctrl.SetItem(row, 1, sc.title)
+                    self.list_ctrl.SetItem(row, 2, f"{len(sc.lines)} falas")
+                    self.list_ctrl.SetItem(row, 3, f"{len(sc.scene_events)} efeitos")
+                    env_desc = str(getattr(sc.environment_preset, "value", sc.environment_preset) or "Quarto Neutro")
+                    self.list_ctrl.SetItem(row, 4, env_desc)
+                    self.list_ctrl.SetItem(row, 5, f"{getattr(sc, 'crossfade_ms', 1200)} ms")
+                    if target_id and sc.id == target_id:
+                        new_sel = idx
             if self.scenes:
                 self.selected_index = max(0, min(new_sel, len(self.scenes) - 1))
                 self.selected_scene_id = self.scenes[self.selected_index].id
@@ -387,9 +397,12 @@ class SceneManagerDialog(wx.Dialog):
                 )
             )
             self.refresh_scenes(preserve_scene_id=sc.id)
+            dlg.Destroy()
+            self.list_ctrl.SetFocus()
             self.ctrl.announce(res.get("spoken", "Cena atualizada."), assertive=True)
+            return
         dlg.Destroy()
-        wx.CallLater(30, self._focus_list_initial)
+        self.list_ctrl.SetFocus()
 
     def _delete_selected_scene(self) -> None:
         sc = self._current_scene()
@@ -410,18 +423,19 @@ class SceneManagerDialog(wx.Dialog):
             self._close_cancel()
             return
         self.jumped_scene_id = sc.id
-        self._restore_origin()
         if self.IsModal():
             self.EndModal(wx.ID_OK)
         else:
             self.Close()
+        self._restore_origin()
 
     def _close_cancel(self) -> None:
-        self._restore_origin()
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
         else:
             self.Close()
+        self._restore_origin()
+        self.ctrl.announce("Gerenciador de cenas fechado.", assertive=True)
 
     def _restore_origin(self) -> None:
         self.ctrl.record_telemetry(
@@ -429,9 +443,7 @@ class SceneManagerDialog(wx.Dialog):
             "Gerenciador de Cenas fechado; foco restaurado ao Roteiro Vivo",
             active_element_id="script-timeline-focus-zone",
         )
-        orig = self.origin_control
-        if orig:
-            wx.CallLater(30, lambda: orig.SetFocus() if orig else None)
+        safe_focus(self.origin_control)
 
     def _on_context_menu(self, _event: wx.ContextMenuEvent) -> None:
         sc = self._current_scene()

@@ -143,29 +143,29 @@ def test_legacy_json_generation_source_mapping() -> None:
 
 def test_canonical_projects_schema_fidelity() -> None:
     """
-    Inspect all canonical .echo.json projects in disk (floresta, conto, epopeia)
+    Inspect all canonical projects in SQLite (floresta, conto, epopeia)
     and verify every line parses cleanly with valid voice_tracks.
     """
-    project_files = glob.glob("projects/*.echo.json")
-    assert len(project_files) >= 3, "At least 3 canonical projects must exist"
+    from backend.main import state
+    rows = state.project_service.project_repo.list_projects_metadata()
+    assert len(rows) >= 3, "At least 3 canonical projects must exist"
 
-    for p_path in project_files:
-        with open(p_path, "r", encoding="utf-8") as f:
-            raw_json = f.read()
-        proj = ProjectModel.model_validate_json(raw_json)
+    for row in rows:
+        loaded = state.project_service.project_repo.load_project(str(row["id"]))
+        assert loaded is not None
+        proj = loaded[0]
         assert proj.title is not None
 
         for act in proj.acts:
             for scene in act.scenes:
                 for line in scene.lines:
                     assert len(line.voice_tracks) >= 1, (
-                        f"Line {line.id} in {p_path} has empty voice_tracks"
+                        f"Line {line.id} in {row['slug']} has empty voice_tracks"
                     )
                     assert line.active_track_id is not None
                     active = line.get_active_track()
                     assert active is not None
                     assert active.id == line.active_track_id
-                    # Root audio_path must match active track
                     if active.audio_file_path:
                         assert line.audio_path == active.audio_file_path
 
@@ -509,8 +509,10 @@ def test_deep_undo_redo_serialization_stress() -> None:
     across 50 iterations with complex multi-track states, word tokens, and spatial settings.
     Ensures zero data loss, exact type parity, and identical serialization.
     """
-    with open("projects/conto-do-vento.echo.json", "r", encoding="utf-8") as f:
-        proj = ProjectModel.model_validate_json(f.read())
+    from backend.main import state
+    loaded = state.project_service.project_repo.load_project("conto-do-vento")
+    assert loaded is not None
+    proj = loaded[0].model_copy(deep=True)
 
     # Inject multi-track structure into multiple lines
     line0 = proj.acts[0].scenes[0].lines[0]
@@ -589,8 +591,10 @@ def test_audio_engine_multi_track_summing_and_limiting() -> None:
     """
     engine = AudioEngine(Path("."))
     try:
-        with open("projects/conto-do-vento.echo.json", "r", encoding="utf-8") as f:
-            proj = ProjectModel.model_validate_json(f.read())
+        from backend.main import state
+        loaded = state.project_service.project_repo.load_project("conto-do-vento")
+        assert loaded is not None
+        proj = loaded[0].model_copy(deep=True)
 
         line = proj.acts[0].scenes[0].lines[0]
         # Add 5 simultaneous tracks with high volume to test summing and limiter
@@ -626,8 +630,10 @@ def test_audio_engine_line_only_playback_and_inspection() -> None:
     """
     engine = AudioEngine(Path("."))
     try:
-        with open("projects/conto-do-vento.echo.json", "r", encoding="utf-8") as f:
-            proj = ProjectModel.model_validate_json(f.read())
+        from backend.main import state
+        loaded = state.project_service.project_repo.load_project("conto-do-vento")
+        assert loaded is not None
+        proj = loaded[0].model_copy(deep=True)
 
         line = proj.acts[0].scenes[0].lines[0]
         line.add_voice_track(
@@ -671,14 +677,13 @@ def test_disk_hygiene_post_test_cleanliness() -> None:
         "conto-do-vento.echo.json",
         "epopeia-das-sombras-final.echo.json",
     }
-    # Projetos reais do usuário existentes antes da sessão de testes (snapshot do conftest)
-    # nunca são considerados vazamento de teste.
+    from backend.main import state
     from backend.tests.conftest import CANONICAL_PROJECTS, USER_PROJECT_SNAPSHOTS
 
     tolerated = canonical_expected | set(CANONICAL_PROJECTS) | set(USER_PROJECT_SNAPSHOTS)
-    actual_projects = {p.name for p in Path("projects").glob("*.echo.json")}
+    actual_projects = {f"{r['slug']}.echo.json" for r in state.project_service.project_repo.list_projects_metadata()}
     leaked = actual_projects - tolerated
-    assert not leaked, f"Non-canonical project files found in projects/: {leaked}"
+    assert not leaked, f"Non-canonical project records found in SQLite: {leaked}"
     assert canonical_expected <= actual_projects
 
     audio_dir = Path("assets/audio")

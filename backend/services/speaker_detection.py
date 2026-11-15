@@ -1,3 +1,4 @@
+# Role: policy
 """
 Regra de detecção de personagem no prefixo "NOME: fala".
 
@@ -12,8 +13,8 @@ import re
 import unicodedata
 from typing import Any, Iterable, Optional, Set, Tuple
 
-_SPLIT_RE = re.compile(r"[,+&]")
-_FORBIDDEN_PREFIX_START = ("[", '"', "'", "“", "”", "‘", "’", "-", "—", "–")
+_SPLIT_RE = re.compile(r"[,+&]|\s+[eE]\s+")
+_FORBIDDEN_PREFIX_START = ("#", "[", '"', "'", "“", "”", "‘", "’", "-", "—", "–")
 _NAME_CHARS_RE = re.compile(r"^[^\W_]+(?:[\s\-'’][^\W_]+)*[\s\-'’]*$", re.UNICODE)
 
 
@@ -88,3 +89,55 @@ def detect_speaker_prefix(text: str, known_speakers: Iterable[str]) -> Tuple[Opt
             continue
         return None, original
     return ", ".join(p.upper() for p in parts), rest
+
+
+def sanitize_dialogue_text(
+    text: str,
+    speaker: Optional[str] = None,
+    known_speakers: Optional[Iterable[str]] = None,
+) -> str:
+    """
+    Higieniza o texto de diálogo removendo artefatos de formatação e prefixos embutidos.
+
+    Remove chaves soltas adjacentes a tags de colchetes, remove prefixos repetidos de
+    personagem no meio da fala (quando precedidos por pontuação, espaço ou fechamento
+    de colchete) e colapsa espaços em branco consecutivos.
+    """
+    raw = str(text or "")
+    if not raw:
+        return ""
+
+    cleaned = re.sub(r"\{+\s*(\[[^\]]+\])", r"\1", raw)
+    cleaned = re.sub(r"(\[[^\]]+\])\s*\}+", r"\1", cleaned)
+
+    target_names: Set[str] = set()
+    if speaker:
+        for p in split_speaker_names(str(speaker)):
+            normalized = normalize_speaker_key(p)
+            if normalized:
+                target_names.add(normalized)
+    if known_speakers:
+        for k in known_speakers:
+            normalized = normalize_speaker_key(str(k))
+            if normalized:
+                target_names.add(normalized)
+
+    if target_names:
+        def _strip_embedded_speaker(match: re.Match[str]) -> str:
+            prefix_body = match.group(2)
+            prefix_parts = split_speaker_names(prefix_body)
+            if prefix_parts and all(
+                normalize_speaker_key(part) in target_names for part in prefix_parts
+            ):
+                return match.group(1) + " "
+            return match.group(0)
+
+        pattern = re.compile(
+            r"([\s\.,;!\?\]]|^)([A-Za-zÀ-ÖØ-öø-ÿ0-9_\-'\s,\+&]+?):\s*",
+            re.UNICODE,
+        )
+        cleaned = pattern.sub(_strip_embedded_speaker, cleaned)
+
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
+

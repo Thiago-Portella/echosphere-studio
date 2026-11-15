@@ -1,3 +1,4 @@
+# Role: controller
 """Diálogo Nativo de Gerenciamento de Faixas e Takes da Fala (`Shift+L` / `Alt+T`).
 
 Implementa todas as regras do Gerenciador de Faixas de Voz em `wx.Dialog` + `wx.ListCtrl`:
@@ -22,6 +23,8 @@ import wx
 
 import backend.main as bm
 from ui_wx.controller import StudioController
+from ui_wx.focus_guard import safe_focus
+from ui_wx.focus_guard import schedule_safe_focus
 
 MIN_GAIN_DB = -60.0
 MAX_GAIN_DB = 24.0
@@ -85,7 +88,7 @@ class VoiceTracksDialog(wx.Dialog):
         else:
             self.controller.announce("Nenhuma faixa de áudio encontrada para esta fala.")
 
-        wx.CallLater(30, self.list_ctrl.SetFocus)
+        schedule_safe_focus(self.list_ctrl)
 
     def _get_current_line(self) -> Optional[Any]:
         info = self.controller.find_line_info(self.line_id)
@@ -191,27 +194,49 @@ class VoiceTracksDialog(wx.Dialog):
 
         self.list_ctrl.Freeze()
         try:
-            self.list_ctrl.DeleteAllItems()
-            for idx, trk in enumerate(tracks):
-                is_primary = bool(trk.get("is_primary") or trk.get("id") == active_track_id)
-                role = ("Take Ativo" if is_exclusive else "Voz Principal") if is_primary else "Camada"
-                state_lbl = "Ativa" if trk.get("enabled", True) else "Muda"
-                gain_val = self._get_track_gain_db(trk)
-                pan_val = float(trk.get("pan") or 0.0)
-                pan_str = (
-                    "Centro"
-                    if pan_val == 0
-                    else f"{abs(int(round(pan_val * 100)))}% Esq"
-                    if pan_val < 0
-                    else f"{abs(int(round(pan_val * 100)))}% Dir"
-                )
-                row = self.list_ctrl.InsertItem(idx, str(idx + 1))
-                self.list_ctrl.SetItem(row, 1, str(trk.get("label") or trk.get("name") or "Sem nome"))
-                self.list_ctrl.SetItem(row, 2, format_source_type(trk.get("source_type")))
-                self.list_ctrl.SetItem(row, 3, role)
-                self.list_ctrl.SetItem(row, 4, state_lbl)
-                self.list_ctrl.SetItem(row, 5, f"{gain_val:+.1f} dB")
-                self.list_ctrl.SetItem(row, 6, pan_str)
+            if self.list_ctrl.GetItemCount() == len(tracks):
+                for idx, trk in enumerate(tracks):
+                    is_primary = bool(trk.get("is_primary") or trk.get("id") == active_track_id)
+                    role = ("Take Ativo" if is_exclusive else "Voz Principal") if is_primary else "Camada"
+                    state_lbl = "Ativa" if trk.get("enabled", True) else "Muda"
+                    gain_val = self._get_track_gain_db(trk)
+                    pan_val = float(trk.get("pan") or 0.0)
+                    pan_str = (
+                        "Centro"
+                        if pan_val == 0
+                        else f"{abs(int(round(pan_val * 100)))}% Esq"
+                        if pan_val < 0
+                        else f"{abs(int(round(pan_val * 100)))}% Dir"
+                    )
+                    self.list_ctrl.SetItem(idx, 0, str(idx + 1))
+                    self.list_ctrl.SetItem(idx, 1, str(trk.get("label") or trk.get("name") or "Sem nome"))
+                    self.list_ctrl.SetItem(idx, 2, format_source_type(trk.get("source_type")))
+                    self.list_ctrl.SetItem(idx, 3, role)
+                    self.list_ctrl.SetItem(idx, 4, state_lbl)
+                    self.list_ctrl.SetItem(idx, 5, f"{gain_val:+.1f} dB")
+                    self.list_ctrl.SetItem(idx, 6, pan_str)
+            else:
+                self.list_ctrl.DeleteAllItems()
+                for idx, trk in enumerate(tracks):
+                    is_primary = bool(trk.get("is_primary") or trk.get("id") == active_track_id)
+                    role = ("Take Ativo" if is_exclusive else "Voz Principal") if is_primary else "Camada"
+                    state_lbl = "Ativa" if trk.get("enabled", True) else "Muda"
+                    gain_val = self._get_track_gain_db(trk)
+                    pan_val = float(trk.get("pan") or 0.0)
+                    pan_str = (
+                        "Centro"
+                        if pan_val == 0
+                        else f"{abs(int(round(pan_val * 100)))}% Esq"
+                        if pan_val < 0
+                        else f"{abs(int(round(pan_val * 100)))}% Dir"
+                    )
+                    row = self.list_ctrl.InsertItem(idx, str(idx + 1))
+                    self.list_ctrl.SetItem(row, 1, str(trk.get("label") or trk.get("name") or "Sem nome"))
+                    self.list_ctrl.SetItem(row, 2, format_source_type(trk.get("source_type")))
+                    self.list_ctrl.SetItem(row, 3, role)
+                    self.list_ctrl.SetItem(row, 4, state_lbl)
+                    self.list_ctrl.SetItem(row, 5, f"{gain_val:+.1f} dB")
+                    self.list_ctrl.SetItem(row, 6, pan_str)
 
             if tracks:
                 self.selected_idx = max(0, min(len(tracks) - 1, self.selected_idx))
@@ -430,7 +455,7 @@ class VoiceTracksDialog(wx.Dialog):
         trk = tracks[self.selected_idx]
         tid = str(trk.get("id", ""))
         label = trk.get("label") or trk.get("name") or "Faixa"
-        self.controller.announce(f"Ouvindo solo: {label}.")
+        self.controller.silence_announcer()
         self.controller.record_client_action(
             "VOICE_TRACK_SOLO_PREVIEW",
             f"Preview solo da faixa {label}",
@@ -510,11 +535,10 @@ class VoiceTracksDialog(wx.Dialog):
         event.Skip()
 
     def _close_dialog(self) -> None:
-        self.controller.announce("Gerenciador de faixas fechado. De volta ao Roteiro Vivo.")
-        self.controller.record_focus_change(self.origin_element_id, "SCRIPT")
-        if self.origin_control:
-            wx.CallLater(30, self.origin_control.SetFocus)
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
         else:
             self.Close()
+        safe_focus(self.origin_control)
+        self.controller.record_focus_change(self.origin_element_id, "SCRIPT")
+        self.controller.announce("Gerenciador de camadas de voz fechado.")

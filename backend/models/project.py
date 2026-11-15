@@ -1,3 +1,4 @@
+# Role: entity
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -63,6 +64,7 @@ class PluginInstance(BaseModel):
     auto_gain_match: bool = True
     compensation_gain_db: float = 0.0
     parameters: List[PluginParameter] = Field(default_factory=list)
+    params: Optional[Dict[str, float]] = None
 
 
 class WordToken(BaseModel):
@@ -90,12 +92,15 @@ class AnchoredEvent(BaseModel):
     layer: StemLayer = StemLayer.SFX
     asset_path: str
     anchor_word_id: Optional[str] = None
+    end_anchor_word_id: Optional[str] = None
+    end_line_id: Optional[str] = None
     scene_id: Optional[str] = None
     offset_ms: int = 0
     sync_point_ms: int = 0
     duration_ms: int = 1500
     gain_db: float = 0.0
     pan: float = 0.0  # -1.0 (Esquerda) a +1.0 (Direita)
+    pan_end: Optional[float] = None  # Se definido, interpola o pan de `pan` até `pan_end`
     spatial_preset: SpatialPreset = SpatialPreset.CENTER_CLOSE
     loop_scene: bool = False
     fade_in_ms: int = 20
@@ -246,6 +251,8 @@ class DialogueLine(BaseModel):
     voice_tracks: List[VoiceTrack] = Field(default_factory=list)
     active_track_id: Optional[str] = None
     is_multi_track: bool = False
+    take_mode_explicit: Optional[str] = None
+    muted: bool = False
     chorus_alignment_mode: Optional[str] = None
     custom_gap_ms: Optional[int] = None
     timing_explicitly_set: bool = False
@@ -291,31 +298,28 @@ class DialogueLine(BaseModel):
 
     @property
     def take_mode(self) -> str:
-        return "SIMULTANEOUS" if self.is_multi_track else "EXCLUSIVE"
+        if self.take_mode_explicit in ("EXCLUSIVE", "TAKE_EXCLUSIVE"):
+            return "EXCLUSIVE"
+        return "SIMULTANEOUS" if (self.take_mode_explicit in ("SIMULTANEOUS", "LAYERS") or self.is_multi_track) else "EXCLUSIVE"
 
     @take_mode.setter
     def take_mode(self, val: str) -> None:
-        self.is_multi_track = (str(val).upper() in ("SIMULTANEOUS", "LAYERS"))
+        self.take_mode_explicit = "SIMULTANEOUS" if str(val).upper() in ("SIMULTANEOUS", "LAYERS") else "EXCLUSIVE"
+        self.is_multi_track = (self.take_mode_explicit == "SIMULTANEOUS")
 
     @model_validator(mode="before")
     @classmethod
     def _migrate_legacy_voice_track(cls, data: Any) -> Any:
-        """
-        Garante retrocompatibilidade absoluta com arquivos .echo.json legados
-        e instanciações diretas com kwargs: cria automaticamente uma VoiceTrack padrão primária
-        se voice_tracks estiver ausente ou vazio.
-        """
+        """Cria automaticamente uma VoiceTrack padrão primária se voice_tracks estiver ausente ou vazio."""
         data = DialogueLine._extract_editor_comments(data)
         if isinstance(data, dict):
-            # Migração da antiga ciclagem de emoção -> Audio Tag inline no texto
             from backend.services.legacy_migration import migrate_legacy_emotion_in_line_dict
-
             data = migrate_legacy_emotion_in_line_dict(data)
-            # Normaliza aliases
             if "active_take_id" in data and "active_track_id" not in data:
                 data["active_track_id"] = data["active_take_id"]
-            if "take_mode" in data and "is_multi_track" not in data:
-                data["is_multi_track"] = (str(data["take_mode"]).upper() in ("SIMULTANEOUS", "LAYERS"))
+            if "take_mode" in data:
+                data["take_mode_explicit"] = "SIMULTANEOUS" if str(data["take_mode"]).upper() in ("SIMULTANEOUS", "LAYERS") else "EXCLUSIVE"
+                data["is_multi_track"] = (data["take_mode_explicit"] == "SIMULTANEOUS")
 
             # Sincroniza speakers e speaker com normalização e parsing seguro
             raw_speakers = data.get("speakers")
@@ -440,7 +444,7 @@ class DialogueLine(BaseModel):
                 enabled_t = next((t for t in self.voice_tracks if t.enabled), None)
                 self.active_track_id = enabled_t.id if enabled_t else self.voice_tracks[0].id
 
-            if len([t for t in self.voice_tracks if t.enabled]) > 1:
+            if len([t for t in self.voice_tracks if t.enabled]) > 1 and self.take_mode_explicit not in ("EXCLUSIVE", "TAKE_EXCLUSIVE"):
                 super().__setattr__("is_multi_track", True)
 
             active = next((t for t in self.voice_tracks if t.id == self.active_track_id), self.voice_tracks[0])
@@ -791,7 +795,7 @@ class StemBusConfig(BaseModel):
 
 
 class AccessibilitySettings(BaseModel):
-    agent_diagnostic_enabled: bool = False
+    agent_diagnostic_enabled: bool = True
     smart_ducking_announcements: bool = True
     earcons_enabled: bool = True
     web_speech_fallback: bool = False
@@ -804,12 +808,9 @@ class AccessibilitySettings(BaseModel):
     auto_save_enabled: bool = True
     auto_save_interval_sec: int = 0  # 0 = contínuo a cada alteração; 15, 30, 60, 120 = intervalo em segundos
     auto_save_max_backups: int = 10  # pontos de restauração rotativos mantidos por projeto
-    sfx_library_folders: List[str] = Field(
-        default_factory=lambda: [r"G:\Meu Drive\coisas do thiago\midias"]
-    )
-    vst3_folders: List[str] = Field(
-        default_factory=lambda: [r"C:\Program Files\Common Files\VST3"]
-    )
+    auto_room_tone_enabled: bool = True
+    sfx_library_folders: List[str] = Field(default_factory=list)
+    vst3_folders: List[str] = Field(default_factory=lambda: [r"C:\Program Files\Common Files\VST3"])
 
 
 class ProjectModel(BaseModel):
@@ -819,10 +820,10 @@ class ProjectModel(BaseModel):
     target_lufs: float = -16.0
     cursor_ms: int = 0
     is_playing: bool = False
-    selected_act_id: str = "act-1"
-    selected_scene_id: str = "scene-1"
-    selected_line_id: str = "line-1"
-    selected_word_id: str = "line-1-w-1"
+    selected_act_id: Optional[str] = "act-1"
+    selected_scene_id: Optional[str] = "scene-1"
+    selected_line_id: Optional[str] = "line-1"
+    selected_word_id: Optional[str] = "line-1-w-1"
     selection_start_ms: Optional[int] = None
     selection_end_ms: Optional[int] = None
     is_recording: bool = False
@@ -832,3 +833,4 @@ class ProjectModel(BaseModel):
     voice_cast: Dict[str, VoiceCastMember] = Field(default_factory=dict)
     settings: AccessibilitySettings = Field(default_factory=AccessibilitySettings)
     last_generated_speaker: Optional[str] = None
+    master_fx_chain: List[PluginInstance] = Field(default_factory=list)

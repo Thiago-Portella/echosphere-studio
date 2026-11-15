@@ -1,3 +1,4 @@
+# Role: service
 from __future__ import annotations
 
 import math
@@ -7,6 +8,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from scipy import signal
 
+from backend.engine.biquad_envelope_dsp import (
+    apply_iir_compressor,
+    apply_iir_noise_gate,
+    apply_peaking_biquad,
+)
+from backend.engine.vst2_native_bridge import Vst2NativeBridge
 from backend.models.project import PluginInstance, PluginParameter
 
 try:
@@ -623,6 +630,7 @@ class VstHostEngine:
     def __init__(self, sample_rate: int = 44100) -> None:
         self.sr = sample_rate
         self.discovered_vst3: List[Dict[str, Any]] = []
+        self.vst2_bridge = Vst2NativeBridge(sample_rate=sample_rate)
 
     def scan_available_plugins(self, vst3_folders: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         catalog = [
@@ -721,7 +729,21 @@ class VstHostEngine:
             return plugin_id.split(".", 1)[1].lower()
         return plugin_id.lower()
 
+    def _is_limiter_plugin(self, plugin_id: str) -> bool:
+        if not plugin_id:
+            return False
+        low = str(plugin_id).strip().lower()
+        key = self._get_imported_key(plugin_id).replace("_", "-")
+        return (
+            low == "native.master_limiter"
+            or "limiter" in low
+            or "limit" in low
+            or key in ("glimit", "gclip", "gmax", "gsatmax", "realimit", "mga-js-limiter")
+        )
+
     def create_plugin_instance(self, plugin_id: str) -> PluginInstance:
+        auto_gain = False if self._is_limiter_plugin(plugin_id) else True
+
         for item in self.NATIVE_CATALOG:
             if item["plugin_id"] == plugin_id:
                 return PluginInstance(
@@ -729,6 +751,7 @@ class VstHostEngine:
                     plugin_id=plugin_id,
                     name=item["name"],
                     format="NATIVE_DSP",
+                    auto_gain_match=auto_gain,
                     parameters=[p.model_copy(deep=True) for p in item["default_params"]],
                 )
 
@@ -744,6 +767,7 @@ class VstHostEngine:
                     name=vst["name"],
                     format=vst.get("format", "VST3"),
                     vst3_path=vst["vst3_path"],
+                    auto_gain_match=auto_gain,
                     parameters=params,
                 )
 
@@ -755,6 +779,7 @@ class VstHostEngine:
                 plugin_id=plugin_id,
                 name=spec["name"],
                 format="NYQUIST_DSP" if plugin_id.startswith("nyquist.") else "VST",
+                auto_gain_match=auto_gain,
                 parameters=[p.model_copy(deep=True) for p in spec["params"]],
             )
 
@@ -763,6 +788,7 @@ class VstHostEngine:
             plugin_id=plugin_id,
             name=f"Plugin {plugin_id}",
             format="NATIVE_DSP",
+            auto_gain_match=auto_gain,
             parameters=[
                 _param("mix", "Intensidade do Efeito (Mix)", "Principais", 50.0, 0.0, 100.0, 2.0, 0.5, "%")
             ],
@@ -776,21 +802,28 @@ class VstHostEngine:
         """
         Processa a cadeia de plugins e calcula automaticamente o Auto-Gain Match (dB)
         para que o volume percebido (LUFS/RMS) não engane o usuário nem gere clipping.
+        Mede a energia RMS na entrada de cada plugin individual e só aplica compensação
+        se o sinal de entrada for audível (> 1e-4), preservando plugins geradores.
         """
         if audio.size == 0 or not chain:
             return audio, 0.0
 
-        in_rms = float(np.sqrt(np.mean(audio ** 2))) + 1e-6
         out = audio.copy()
 
         for inst in chain:
             if inst.bypassed:
                 continue
-            out = self._process_single_plugin(out, inst)
-            if inst.auto_gain_match:
+            cur_in_rms = float(np.sqrt(np.mean(out ** 2)))
+            in_ndim = out.ndim
+            out = np.nan_to_num(self._process_single_plugin(out, inst), nan=0.0, posinf=1.0, neginf=-1.0)
+            if out.ndim != in_ndim:
+                out = self._restore_shape(out if out.ndim == 2 else np.column_stack([out, out]), in_ndim == 1)
+            if inst.auto_gain_match and cur_in_rms > 1e-4:
                 out_rms = float(np.sqrt(np.mean(out ** 2))) + 1e-6
-                ratio = in_rms / out_rms
+                ratio = (cur_in_rms + 1e-6) / out_rms
                 comp_db = max(-12.0, min(12.0, 20.0 * math.log10(ratio)))
+                if self._is_limiter_plugin(inst.plugin_id or ""):
+                    comp_db = min(0.0, comp_db)
                 inst.compensation_gain_db = round(comp_db, 2)
                 out = (out * (10.0 ** (comp_db / 20.0))).astype(np.float32)
 
@@ -818,49 +851,63 @@ class VstHostEngine:
         return ((1.0 - wet) * sig + wet * (sig + delayed * max(0.2, feedback))).astype(np.float32)
 
     def _pitch_resample(self, sig: np.ndarray, semitones: float) -> np.ndarray:
-        if abs(semitones) < 0.05 or len(sig) < 8:
-            return sig
-        factor = 2.0 ** (semitones / 12.0)
+        if not np.isfinite(semitones) or abs(semitones) < 0.05 or len(sig) < 8:
+            return np.nan_to_num(sig, nan=0.0, posinf=1.0, neginf=-1.0)
+        factor = 2.0 ** (max(-48.0, min(48.0, float(semitones))) / 12.0)
         n = len(sig)
         idx = np.arange(n, dtype=np.float32) * factor
         idx_mod = np.mod(idx, float(n - 1))
-        i0 = idx_mod.astype(np.int32)
+        i0 = np.clip(idx_mod.astype(np.int32), 0, n - 2)
         frac = (idx_mod - i0).astype(np.float32)
         if sig.ndim == 2:
             return (sig[i0] * (1.0 - frac[:, None]) + sig[i0 + 1] * frac[:, None]).astype(np.float32)
         return (sig[i0] * (1.0 - frac) + sig[i0 + 1] * frac).astype(np.float32)
 
+    def _safe_butter(self, n: int, Wn: Any, btype: str = "lowpass") -> np.ndarray:
+        nyq = float(self.sr) * 0.48
+        if isinstance(Wn, (list, tuple, np.ndarray)):
+            low = max(20.0, min(nyq * 0.85, float(Wn[0])))
+            high = max(low + 20.0, min(nyq, float(Wn[1])))
+            return signal.butter(n, [low, high], btype=btype, fs=self.sr, output="sos")
+        freq = max(20.0, min(nyq, float(Wn)))
+        return signal.butter(n, freq, btype=btype, fs=self.sr, output="sos")
+
     def _process_single_plugin(self, audio: np.ndarray, inst: PluginInstance) -> np.ndarray:
         if audio.size == 0:
             return audio
         params = {p.id: p.value for p in inst.parameters}
+        extra_params = getattr(inst, "params", None) or (inst.__pydantic_extra__ or {}).get("params")
+        if isinstance(extra_params, dict):
+            for k, v in extra_params.items():
+                try:
+                    params[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    pass
         pid = inst.plugin_id
         key = self._get_imported_key(pid).replace("_", "-")
 
         # --- NATIVE PLUGINS ---
         if pid == "native.vocal_clarity_eq" or key == "reaeq":
             low_cut = max(20.0, min(500.0, params.get("low_cut_hz", params.get("hp_freq_hz", 85.0))))
-            sos_hp = signal.butter(2, low_cut, btype="highpass", fs=self.sr, output="sos")
+            sos_hp = self._safe_butter(2, low_cut, btype="highpass")
             out = self._apply_sos(audio, sos_hp)
+            mud_db = params.get("mud_cut_db", -2.5)
+            out = apply_peaking_biquad(out, sr=self.sr, freq_hz=250.0, gain_db=mud_db, q=1.2)
             presence_db = params.get("presence_boost_db", params.get("high_presence_db", 2.5))
+            out = apply_peaking_biquad(out, sr=self.sr, freq_hz=3500.0, gain_db=presence_db, q=0.9)
             out_gain_db = params.get("output_gain_db", 0.0)
-            gain = 10.0 ** ((presence_db * 0.5 + out_gain_db) / 20.0)
-            return (out * gain).astype(np.float32)
+            return (out * (10.0 ** (out_gain_db / 20.0))).astype(np.float32)
 
         if pid == "native.studio_compressor" or key in ("gcomp", "gcomp2", "reacomp"):
-            thresh_db = params.get("threshold_db", -18.0)
-            ratio = max(1.1, params.get("ratio", 3.0))
-            makeup_db = params.get("makeup_db", 1.5)
-            thresh_lin = 10.0 ** (thresh_db / 20.0)
-            abs_sig = np.maximum(np.abs(audio), 1e-6)
-            over = abs_sig > thresh_lin
-            out = audio.copy()
-            if np.any(over):
-                db_over = 20.0 * np.log10(abs_sig[over] / thresh_lin)
-                db_target = thresh_db + (db_over / ratio)
-                scale = (10.0 ** (db_target / 20.0)) / abs_sig[over]
-                out[over] *= scale
-            return (out * (10.0 ** (makeup_db / 20.0))).astype(np.float32)
+            return apply_iir_compressor(
+                audio,
+                sr=self.sr,
+                threshold_db=params.get("threshold_db", -18.0),
+                ratio=max(1.1, params.get("ratio", 3.0)),
+                attack_ms=params.get("attack_ms", 15.0),
+                release_ms=params.get("release_ms", 120.0),
+                makeup_db=params.get("makeup_db", 1.5),
+            )
 
         if pid == "native.story_reverb" or key in ("gspace", "reaverb", "reaverbate"):
             room = params.get("room_size", params.get("room_size_pct", 50.0)) / 100.0
@@ -874,21 +921,22 @@ class VstHostEngine:
             if audio.shape[0] > d2:
                 wet_sig[d2:] += audio[:-d2] * (0.28 * room)
             damp_hz = max(600.0, min(14000.0, params.get("damping_hz", 5500.0)))
-            sos_lp = signal.butter(1, damp_hz, btype="lowpass", fs=self.sr, output="sos")
+            sos_lp = self._safe_butter(1, damp_hz, btype="lowpass")
             wet_sig = self._apply_sos(wet_sig, sos_lp)
             return ((1.0 - wet) * audio + wet * (audio + wet_sig)).astype(np.float32)
 
         if pid == "native.noise_gate_debreath" or key in ("ggate", "noisegate", "trimsilence"):
-            thresh_db = params.get("threshold_db", params.get("gate_thresh_db", -40.0))
-            red_db = params.get("reduction_db", params.get("floor_db", params.get("level_reduction_db", -20.0)))
-            thresh_lin = 10.0 ** (thresh_db / 20.0)
-            atten_lin = 10.0 ** (min(0.0, red_db) / 20.0)
-            out = audio.copy()
-            quiet = np.abs(out) < thresh_lin
-            out[quiet] *= atten_lin
+            out = apply_iir_noise_gate(
+                audio,
+                sr=self.sr,
+                threshold_db=params.get("threshold_db", params.get("gate_thresh_db", -40.0)),
+                reduction_db=params.get("reduction_db", params.get("floor_db", params.get("level_reduction_db", -20.0))),
+                attack_ms=params.get("attack_ms", 4.0),
+                release_ms=params.get("release_ms", 90.0),
+            )
             if "low_cut_hz" in params:
                 lc = max(20.0, min(400.0, params["low_cut_hz"]))
-                sos_hp = signal.butter(2, lc, btype="highpass", fs=self.sr, output="sos")
+                sos_hp = self._safe_butter(2, lc, btype="highpass")
                 out = self._apply_sos(out, sos_hp)
             return out.astype(np.float32)
 
@@ -910,21 +958,21 @@ class VstHostEngine:
             low_c = max(30.0, min(3000.0, params.get("low_cut_hz", 350.0)))
             high_c = max(low_c + 200.0, min(18000.0, params.get("high_cut_hz", 3200.0)))
             mix = params.get("mix", 100.0) / 100.0
-            sos = signal.butter(2, [low_c, high_c], btype="bandpass", fs=self.sr, output="sos")
+            sos = self._safe_butter(2, [low_c, high_c], btype="bandpass")
             filtered = self._apply_sos(stereo, sos)
             return self._restore_shape((1.0 - mix) * stereo + mix * filtered, was_mono)
 
         if key == "ghi":
             cut = max(20.0, min(2000.0, params.get("cutoff_hz", 100.0)))
             mix = params.get("mix", 100.0) / 100.0
-            sos = signal.butter(2, cut, btype="highpass", fs=self.sr, output="sos")
+            sos = self._safe_butter(2, cut, btype="highpass")
             filtered = self._apply_sos(stereo, sos)
             return self._restore_shape((1.0 - mix) * stereo + mix * filtered, was_mono)
 
         if key == "glow":
             cut = max(100.0, min(12000.0, params.get("cutoff_hz", 850.0)))
             mix = params.get("mix", 100.0) / 100.0
-            sos = signal.butter(2, cut, btype="lowpass", fs=self.sr, output="sos")
+            sos = self._safe_butter(2, cut, btype="lowpass")
             filtered = self._apply_sos(stereo, sos)
             return self._restore_shape((1.0 - mix) * stereo + mix * filtered, was_mono)
 
@@ -967,7 +1015,7 @@ class VstHostEngine:
             mix = params.get("mix", params.get("wet_mix", 100.0)) / 100.0
             shifted = self._pitch_resample(stereo, shift_st)
             f_center = max(250.0, min(4000.0, 900.0 * (2.0 ** (formant_st / 12.0))))
-            sos = signal.butter(2, [max(100.0, f_center * 0.7), min(8000.0, f_center * 1.4)], btype="bandpass", fs=self.sr, output="sos")
+            sos = self._safe_butter(2, [max(100.0, f_center * 0.7), min(8000.0, f_center * 1.4)], btype="bandpass")
             formant_layer = self._apply_sos(shifted, sos) * 0.6 + shifted * 0.7
             return self._restore_shape((1.0 - mix) * stereo + mix * formant_layer, was_mono)
 
@@ -993,8 +1041,8 @@ class VstHostEngine:
             fc = max(40.0, min(500.0, params.get("crossover_hz", params.get("cutoff_hz", 140.0))))
             sub_db = params.get("sub_gain_db", 1.2)
             sub_lin = 10.0 ** (sub_db / 20.0)
-            sos_lp = signal.butter(2, fc, btype="lowpass", fs=self.sr, output="sos")
-            sos_hp = signal.butter(2, fc, btype="highpass", fs=self.sr, output="sos")
+            sos_lp = self._safe_butter(2, fc, btype="lowpass")
+            sos_hp = self._safe_butter(2, fc, btype="highpass")
             low = self._apply_sos(stereo, sos_lp)
             high = self._apply_sos(stereo, sos_hp)
             mono_low = 0.5 * (low[:, 0] + low[:, 1]) * sub_lin
@@ -1045,15 +1093,20 @@ class VstHostEngine:
 
         if key == "repair-channel":
             mode = int(round(params.get("repair_mode", 3.0)))
+            blend = max(0.0, min(1.0, params.get("blend_pct", 100.0) / 100.0))
             out = stereo.copy()
             if mode == 1:
-                out[:, 1] = out[:, 0]
+                repaired_r = out[:, 0]
+                out[:, 1] = (1.0 - blend) * out[:, 1] + blend * repaired_r
             elif mode == 2:
-                out[:, 0] = out[:, 1]
+                repaired_l = out[:, 1]
+                out[:, 0] = (1.0 - blend) * out[:, 0] + blend * repaired_l
             else:
                 avg = 0.5 * (out[:, 0] + out[:, 1])
-                out[:, 0] = 0.7 * out[:, 0] + 0.3 * avg
-                out[:, 1] = 0.7 * out[:, 1] + 0.3 * avg
+                target_l = 0.7 * out[:, 0] + 0.3 * avg
+                target_r = 0.7 * out[:, 1] + 0.3 * avg
+                out[:, 0] = (1.0 - blend) * out[:, 0] + blend * target_l
+                out[:, 1] = (1.0 - blend) * out[:, 1] + blend * target_r
             return self._restore_shape(out, was_mono)
 
         if key == "pseudostereo":
@@ -1092,15 +1145,25 @@ class VstHostEngine:
 
         if key == "vocalrediso":
             strength = params.get("isolation_strength_pct", 75.0) / 100.0
-            mid = 0.5 * (stereo[:, 0] + stereo[:, 1])
-            side = 0.5 * (stereo[:, 0] - stereo[:, 1])
-            if strength >= 0:
-                out_mid = mid
-                out_side = side * (1.0 - strength * 0.85)
-            else:
-                out_mid = mid * (1.0 + strength * 0.85)
+            action_mode = int(round(params.get("action_mode", 0.0)))
+            nyq = float(self.sr) * 0.48
+            low_c = max(30.0, min(nyq * 0.5, float(params.get("low_cut_hz", 120.0))))
+            high_c = max(low_c + 50.0, min(nyq, float(params.get("high_cut_hz", 8000.0))))
+            sos_voice = signal.butter(2, [low_c, high_c], btype="bandpass", fs=self.sr, output="sos")
+            voice_band = self._apply_sos(stereo, sos_voice)
+            out_band = stereo - voice_band
+
+            mid = 0.5 * (voice_band[:, 0] + voice_band[:, 1])
+            side = 0.5 * (voice_band[:, 0] - voice_band[:, 1])
+            eff_strength = abs(strength) if action_mode == 1 else strength
+            if eff_strength >= 0 and action_mode == 0:
+                out_mid = mid * (1.0 - max(0.15, eff_strength) * 0.85)
                 out_side = side
-            return self._restore_shape(np.column_stack([out_mid + out_side, out_mid - out_side]), was_mono)
+            else:
+                out_mid = mid
+                out_side = side * (1.0 - max(0.15, abs(eff_strength)) * 0.85)
+            processed = np.column_stack([out_mid + out_side, out_mid - out_side])
+            return self._restore_shape(out_band * 0.35 + processed, was_mono)
 
         if key == "dualtapedecks":
             wow_hz = params.get("wow_rate_hz", 1.5)
@@ -1144,10 +1207,15 @@ class VstHostEngine:
 
         if key == "studiofadeout":
             tail_pct = max(0.05, min(1.0, params.get("fade_tail_pct", 35.0) / 100.0))
-            tail_len = max(2, int(n * tail_pct))
+            curve_shape = float(params.get("curve_shape", 0.0))
+            high_cut = max(200.0, min(float(self.sr) * 0.48, float(params.get("high_cut_sweep_hz", 2500.0))))
+            tail_len = max(1, min(n, int(n * tail_pct)))
             out = stereo.copy()
-            curve = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, tail_len, dtype=np.float32)))
-            out[-tail_len:] *= curve[:, None]
+            base_curve = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, tail_len, dtype=np.float32)))
+            curve = np.power(np.clip(base_curve, 0.0, 1.0), max(0.25, 1.0 + curve_shape * 0.5)).astype(np.float32)
+            sos_tail = signal.butter(1, high_cut, btype="lowpass", fs=self.sr, output="sos")
+            tail_filt = self._apply_sos(out[-tail_len:], sos_tail)
+            out[-tail_len:] = tail_filt * curve[:, None]
             return self._restore_shape(out, was_mono)
 
         if key in ("firex", "surf-lfo", "surf-oxy", "chimesdelay3"):
@@ -1158,11 +1226,25 @@ class VstHostEngine:
                 noise = rng.normal(0.0, 0.08, size=(n, 2)).astype(np.float32)
                 sparks = (rng.random((n, 2)) > 0.992).astype(np.float32) * 0.35
                 tex = noise * 0.3 + sparks
-            elif key in ("surf-lfo", "surf-oxy"):
+            elif key == "surf-oxy":
+                surf_db = float(params.get("surf_level_db", -12.0))
+                surf_gain = 10.0 ** ((surf_db + 12.0) / 20.0)
+                wind_f = max(100.0, min(float(self.sr) * 0.45, float(params.get("wind_sweep_hz", 900.0))))
+                spread = max(0.0, min(1.0, float(params.get("stereo_spread_pct", 90.0)) / 100.0))
+                low_w = max(40.0, wind_f * 0.4)
+                high_w = min(float(self.sr) * 0.48, max(low_w + 50.0, wind_f * 1.6))
+                sos_wind = signal.butter(2, [low_w, high_w], btype="bandpass", fs=self.sr, output="sos")
+                pink1 = rng.normal(0.0, 0.12, size=n).astype(np.float32)
+                pink2 = rng.normal(0.0, 0.12, size=n).astype(np.float32)
+                tex_l = signal.sosfilt(sos_wind, pink1)
+                tex_r = signal.sosfilt(sos_wind, (1.0 - spread) * pink1 + spread * pink2)
+                tex = np.column_stack([tex_l, tex_r]).astype(np.float32) * surf_gain
+            elif key == "surf-lfo":
                 period = max(1.0, params.get("wave_period_s", 5.0))
                 lfo = (0.5 + 0.5 * np.sin(2.0 * np.pi * (1.0 / period) * t))[:, None]
                 pink = rng.normal(0.0, 0.12, size=(n, 2)).astype(np.float32)
-                sos_bp = signal.butter(2, [200.0, 1800.0], btype="bandpass", fs=self.sr, output="sos")
+                nyq = float(self.sr) * 0.48
+                sos_bp = signal.butter(2, [min(200.0, nyq * 0.4), min(1800.0, nyq)], btype="bandpass", fs=self.sr, output="sos")
                 tex = self._apply_sos(pink, sos_bp) * lfo
             else:
                 freq = params.get("shimmer_freq_hz", 2200.0)
@@ -1173,51 +1255,34 @@ class VstHostEngine:
                 tex = np.column_stack([shimmer, np.roll(shimmer, max(1, int(0.04 * self.sr)))])
             return self._restore_shape((1.0 - mix * 0.3) * stereo + mix * tex.astype(np.float32), was_mono)
 
-        # Fallback DSP para qualquer outro plugin descoberto
+        # Ponte C ABI VST2 64-bit se o plugin apontar para uma DLL local sem rota matemática dedicada
+        if inst.vst3_path and inst.vst3_path.lower().endswith(".dll") and Path(inst.vst3_path).exists():
+            norm_vals = [
+                (p.value - p.min_value) / max(1e-6, p.max_value - p.min_value)
+                for p in inst.parameters
+            ]
+            vst_res = self.vst2_bridge.process_dll(Path(inst.vst3_path), stereo, norm_vals)
+            if vst_res is not None:
+                return self._restore_shape(vst_res, was_mono)
+
         mix_val = params.get("mix", params.get("wet_mix", 50.0)) / 100.0
-        gain_db = params.get("output_gain_db", 0.0)
-        gain_lin = 10.0 ** (gain_db / 20.0)
+        gain_lin = 10.0 ** (params.get("output_gain_db", 0.0) / 20.0)
         sos_gentle = signal.butter(1, 100.0, btype="highpass", fs=self.sr, output="sos")
         wet_sig = self._apply_sos(stereo, sos_gentle) * gain_lin
         return self._restore_shape((1.0 - mix_val) * stereo + mix_val * wet_sig, was_mono)
 
     def _inspect_vst3_parameters(self, vst3_path: Optional[str], plugin_id: Optional[str] = None) -> List[PluginParameter]:
-        if plugin_id:
-            key = self._get_imported_key(plugin_id)
-            spec = self.IMPORTED_PLUGIN_SPECS.get(key) or self.IMPORTED_PLUGIN_SPECS.get(key.replace("_", "-"))
+        for raw_key in filter(None, [
+            self._get_imported_key(plugin_id) if plugin_id else None,
+            Path(vst3_path).stem.lower() if vst3_path else None,
+        ]):
+            spec = (
+                self.IMPORTED_PLUGIN_SPECS.get(raw_key)
+                or self.IMPORTED_PLUGIN_SPECS.get(raw_key.replace("_", "-"))
+                or self.IMPORTED_PLUGIN_SPECS.get(raw_key.replace(" ", "_"))
+            )
             if spec:
                 return [p.model_copy(deep=True) for p in spec["params"]]
-
-        if vst3_path:
-            stem_key = Path(vst3_path).stem.lower()
-            spec = self.IMPORTED_PLUGIN_SPECS.get(stem_key) or self.IMPORTED_PLUGIN_SPECS.get(stem_key.replace(" ", "_"))
-            if spec:
-                return [p.model_copy(deep=True) for p in spec["params"]]
-
-        if HAS_PEDALBOARD and vst3_path and Path(vst3_path).exists() and Path(vst3_path).suffix.lower() in (".vst3", ".dll"):
-            try:
-                plug = pedalboard.load_plugin(vst3_path)
-                extracted: List[PluginParameter] = []
-                for name, param in list(plug.parameters.items())[:40]:
-                    val = float(getattr(param, "raw_value", 0.5))
-                    extracted.append(
-                        PluginParameter(
-                            id=name,
-                            name=name.replace("_", " ").title(),
-                            category=self.classify_parameter_category(name),
-                            value=round(val * 100.0, 1),
-                            min_value=0.0,
-                            max_value=100.0,
-                            step=2.0,
-                            fine_step=0.5,
-                            unit="%",
-                        )
-                    )
-                if extracted:
-                    return extracted
-            except Exception:
-                pass
-
         return [
             _param("mix", "Mix (Dry / Wet)", "Espaço", 50.0, 0.0, 100.0, 2.0, 0.5, "%"),
             _param("output_gain_db", "Ganho de Saída", "Principais", 0.0, -24.0, 12.0, 1.0, 0.2, "dB"),
@@ -1225,8 +1290,5 @@ class VstHostEngine:
 
     def _apply_sos(self, audio: np.ndarray, sos: np.ndarray) -> np.ndarray:
         if audio.ndim > 1:
-            return np.column_stack([
-                signal.sosfilt(sos, audio[:, 0]),
-                signal.sosfilt(sos, audio[:, 1]),
-            ]).astype(np.float32)
+            return np.column_stack([signal.sosfilt(sos, audio[:, 0]), signal.sosfilt(sos, audio[:, 1])]).astype(np.float32)
         return signal.sosfilt(sos, audio).astype(np.float32)

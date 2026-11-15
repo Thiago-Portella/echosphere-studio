@@ -1,0 +1,15 @@
+{
+  "name": "echosphere-telemetry",
+  "version": "1.0.0",
+  "description": "Servidor de telemetria, diagnóstico de acessibilidade NVDA e observabilidade causal do Echosphere Studio.",
+  "author": "Echosphere Team",
+  "mcpServers": {
+    "echosphere-telemetry": {
+      "command": "C:\\Python314\\python.exe",
+      "args": [
+        "-B",
+        "T:\\codigos\\echosphere-studio\\mcp\\telemetry_server\\server.py"
+      ]
+    }
+  }
+}

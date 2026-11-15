@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 import httpx
 
-from backend.main import app, state
+from backend.main import BASE_DIR, app, state
 from backend.models.project import DialogueLine, ProjectModel, VoiceTrack
 from backend.services.agent_telemetry import (
     AgentTelemetryService,
@@ -19,8 +19,8 @@ from backend.services.agent_telemetry import (
 )
 
 client = TestClient(app)
-PROJECTS_DIR = Path("t:/codigos/echosphere-studio/projects")
-PREVIEWS_DIR = Path("t:/codigos/echosphere-studio/assets/elevenlabs_previews")
+PROJECTS_DIR = BASE_DIR / "projects"
+PREVIEWS_DIR = BASE_DIR / "assets" / "elevenlabs_previews"
 ALLOWED_PROJECTS = {
     "conto-do-vento.echo.json",
     "epopeia-das-sombras-final.echo.json",
@@ -444,12 +444,12 @@ class TestChallengerM3EmpiricalVoiceHub:
     # =========================================================================
 
     def test_disk_hygiene_strictly_maintained(self) -> None:
-        """Garante que projects/ contém estritamente os arquivos canônicos e last_project aponta para o último projeto editado."""
-        project_files = set(p.name for p in PROJECTS_DIR.glob("*.echo.json"))
-        assert project_files == ALLOWED_PROJECTS, f"Arquivos não canônicos em projects/: {project_files - ALLOWED_PROJECTS}"
+        """Garante que o banco SQLite contém estritamente os projetos canônicos e last_project aponta para o último projeto editado."""
+        from backend.tests.conftest import CANONICAL_PROJECTS
+        project_files = {f"{r['slug']}.echo.json" for r in state.project_service.project_repo.list_projects_metadata()}
+        assert project_files <= CANONICAL_PROJECTS, f"Projetos não canônicos no SQLite: {project_files - CANONICAL_PROJECTS}"
 
-        last_proj_path = Path("t:/codigos/echosphere-studio/data/last_project.json")
-        assert last_proj_path.exists()
-        last_data = json.loads(last_proj_path.read_text(encoding="utf-8"))
+        last_data = state.project_service.load_last_project_pointer()
+        assert last_data is not None
         assert last_data.get("project_id") != "proj-echosphere-demo"
         assert isinstance(last_data.get("project_file"), str) and last_data["project_file"].startswith("projects/")

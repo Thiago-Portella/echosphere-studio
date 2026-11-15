@@ -34,6 +34,7 @@ data/elevenlabs_config.json
 *.db
 *.db-journal
 *.db-wal
+*.db-shm
 data/*.db
 data/*.json
 data/*.tmp
@@ -42,6 +43,8 @@ data/autosave_backups/
 # Caches de Áudio, Previews da ElevenLabs, Takes Gerados, Projetos Pessoais, Exportações e Logs
 assets/elevenlabs_cache/
 assets/elevenlabs_previews/
+assets/elevenlabs_sfx_cache/
+assets/sfx_library/Gerados_ElevenLabs/
 assets/audio/
 projects/*.echo.json
 exports/

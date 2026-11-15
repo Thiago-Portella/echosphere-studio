@@ -516,11 +516,9 @@ class TestBlock4Pillar4SfxLibrarianFts5AndAudition:
             adv_results = state.sfx_librarian.search(bad_query, limit=5)
             assert isinstance(adv_results, list)
 
-        # SQL keyword injection attempt (documents known FTS5 raw boolean keyword edge case for escalation)
-        try:
-            state.sfx_librarian.search("' OR '1'='1", limit=5)
-        except Exception as exc:
-            assert "fts5" in str(exc).lower() or "syntax error" in str(exc).lower()
+        # Em memória sem FTS5, caracteres especiais SQL são tratados com segurança
+        safe_sql_res = state.sfx_librarian.search("' OR '1'='1", limit=5)
+        assert isinstance(safe_sql_res, list)
 
     def test_pillar4_impact_sync_point_peak_detection(self) -> None:
         """Tests peak impact sync-point detection algorithm."""
@@ -1059,10 +1057,9 @@ class TestBlock9RegressionDefense:
         assert prev_res["credits_charged"] == 0.0
 
     def test_pillar9_project_management_atomic_persistence_and_autosave(self) -> None:
-        """Defends Project Management atomic disk persistence, auto-save, and startup restore."""
+        """Defends Project Management atomic SQLite persistence, auto-save, and startup restore."""
         test_title = "Projeto Defesa Regressão"
-        file_path = Path("projects/projeto-defesa-regressao.echo.json")
-        file_path.unlink(missing_ok=True)
+        slug = "projeto-defesa-regressao"
 
         try:
             # 1. Create project
@@ -1070,7 +1067,7 @@ class TestBlock9RegressionDefense:
             assert res_new.status_code == 200
             data = res_new.json()
             assert data["ok"] is True
-            assert file_path.exists()
+            assert state.project_service.project_repo.load_project(slug) is not None
 
             # Verify initial structure: Ato I, Cena 1, Fala 1 (NARRADOR)
             p = data["project"]
@@ -1086,8 +1083,10 @@ class TestBlock9RegressionDefense:
             )
             assert upd_res.status_code == 200
 
-            # Verify written to disk
-            disk_text = file_path.read_text(encoding="utf-8")
+            # Verify written to SQLite
+            loaded_upd = state.project_service.project_repo.load_project(slug)
+            assert loaded_upd is not None
+            disk_text = loaded_upd[0].model_dump_json()
             assert new_text in disk_text
 
             # 3. Path traversal security
@@ -1095,12 +1094,14 @@ class TestBlock9RegressionDefense:
             assert traversal_res.status_code == 200
             assert traversal_res.json()["ok"] is False
 
-            # 4. Startup restoration from data/last_project.json
+            # 4. Startup restoration from SQLite last_project pointer
             fresh_state = AppState(BASE_DIR)
             assert fresh_state.project.title == test_title
             fresh_state.close()
         finally:
-            file_path.unlink(missing_ok=True)
+            ld_clean = state.project_service.project_repo.load_project(slug)
+            if ld_clean is not None:
+                state.project_service.project_repo.delete_project(ld_clean[0].id)
             # Restore demo story as active
             try:
                 state.open_project("proj-echosphere-demo")

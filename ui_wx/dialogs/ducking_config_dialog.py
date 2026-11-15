@@ -1,3 +1,5 @@
+# Role: controller
+"""Configuração Fina de Auto-Ducking Espectral em wxPython."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -5,20 +7,13 @@ import wx
 
 from backend.main import StemUpdateRequest, update_stem_parameters
 from backend.models.project import StemBusConfig, StemLayer
+from ui_wx.focus_guard import schedule_safe_focus
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
 
 
 class DuckingConfigDialog(wx.Dialog):
-    """
-    Configuração Fina de Auto-Ducking Espectral (Shift+D / Ctrl+D no Mixer Alt+3):
-    - Setas Cima/Baixo: navega entre os 6 parâmetros do Auto-Ducking da camada
-    - Setas Esquerda/Direita (ou Espaço nos booleanos): ajusta o valor imediatamente
-      (Shift = passo fino, Ctrl = passo largo)
-    - R: restaura os padrões de fábrica do Auto-Ducking
-    - Enter / Escape: fecha e devolve o foco ao Mixer (30ms)
-    """
 
     PARAM_SPECS: List[Dict[str, Any]] = [
         {"key": "enabled", "label": "Estado do Auto-Ducking", "kind": "bool"},
@@ -65,11 +60,7 @@ class DuckingConfigDialog(wx.Dialog):
             f"Use Setas Cima e Baixo para escolher o parâmetro, Esquerda e Direita para ajustar, R para padrão de fábrica e Enter ou Escape para fechar.",
             assertive=False,
         )
-        wx.CallLater(30, self._focus_list_initial)
-
-    def _focus_list_initial(self) -> None:
-        if self and self.list_ctrl:
-            self.list_ctrl.SetFocus()
+        schedule_safe_focus(self.list_ctrl)
 
     def _bus(self) -> Optional[StemBusConfig]:
         return self.ctrl.project.stems.get(self.layer)
@@ -84,23 +75,22 @@ class DuckingConfigDialog(wx.Dialog):
 
         self.list_ctrl = wx.ListCtrl(
             self,
-            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN,
+            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN | wx.WANTS_CHARS,
         )
         self.list_ctrl.SetName("Parâmetros de Auto-Ducking")
         self.list_ctrl.InsertColumn(0, "Parâmetro", width=380)
         self.list_ctrl.InsertColumn(1, "Valor Atual", width=220)
 
         self.list_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
-        self.list_ctrl.Bind(wx.EVT_CHAR, self._on_char)
+        self.list_ctrl.Bind(wx.EVT_CHAR, lambda e: e.Skip() if e.GetKeyCode() == wx.WXK_TAB else None)
         root.Add(self.list_ctrl, 1, wx.ALL | wx.EXPAND, 8)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
-        btn_reset = wx.Button(self, wx.ID_ANY, "&Restaurar Padrão (R)")
-        btn_close = wx.Button(self, wx.ID_OK, "&Concluir (Enter / Esc)")
-        btn_reset.Bind(wx.EVT_BUTTON, lambda _e: self._reset_defaults())
-        btn_close.Bind(wx.EVT_BUTTON, lambda _e: self._close_dialog())
-        btn_row.Add(btn_reset, 0, wx.RIGHT, 8)
-        btn_row.Add(btn_close, 0)
+        self.btn_reset = wx.Button(self, wx.ID_ANY, "&Restaurar Padrão (R)")
+        self.btn_close = wx.Button(self, wx.ID_OK, "&Concluir (Enter / Esc)")
+        self.btn_reset.Bind(wx.EVT_BUTTON, lambda _e: self._reset_defaults())
+        self.btn_close.Bind(wx.EVT_BUTTON, lambda _e: self._close_dialog())
+        btn_row.Add(self.btn_reset, 0, wx.RIGHT, 8); btn_row.Add(self.btn_close, 0)
         root.Add(btn_row, 0, wx.ALL | wx.ALIGN_RIGHT, 8)
 
         self.SetSizer(root)
@@ -108,31 +98,27 @@ class DuckingConfigDialog(wx.Dialog):
 
     def _format_val(self, spec: Dict[str, Any]) -> str:
         bus = self._bus()
-        if not bus:
-            return ""
-        d = bus.ducking
-        k = spec["key"]
-        if k == "enabled":
-            return "ATIVADO" if d.enabled else "DESATIVADO"
-        if k == "spectral_voice_priority":
-            return "ATIVADO (300Hz–3.5kHz)" if d.spectral_voice_priority else "DESATIVADO (Banda Larga)"
-        if k == "reduction_db":
-            return f"{d.reduction_db:+.1f} dB"
-        if k == "threshold_db":
-            return f"{d.threshold_db:+.1f} dB"
-        if k == "attack_ms":
-            return f"{d.attack_ms:.0f} ms"
-        if k == "release_ms":
-            return f"{d.release_ms:.0f} ms"
+        if not bus: return ""
+        d = bus.ducking; k = spec["key"]
+        if k == "enabled": return "ATIVADO" if d.enabled else "DESATIVADO"
+        if k == "spectral_voice_priority": return "ATIVADO (300Hz–3.5kHz)" if d.spectral_voice_priority else "DESATIVADO (Banda Larga)"
+        if k == "reduction_db": return f"{d.reduction_db:+.1f} dB"
+        if k == "threshold_db": return f"{d.threshold_db:+.1f} dB"
+        if k == "attack_ms": return f"{d.attack_ms:.0f} ms"
+        if k == "release_ms": return f"{d.release_ms:.0f} ms"
         return ""
 
     def refresh_list(self) -> None:
         self.list_ctrl.Freeze()
         try:
-            self.list_ctrl.DeleteAllItems()
-            for idx, spec in enumerate(self.PARAM_SPECS):
-                row = self.list_ctrl.InsertItem(idx, spec["label"])
-                self.list_ctrl.SetItem(row, 1, self._format_val(spec))
+            if self.list_ctrl.GetItemCount() == len(self.PARAM_SPECS):
+                for idx, spec in enumerate(self.PARAM_SPECS):
+                    self.list_ctrl.SetItem(idx, 1, self._format_val(spec))
+            else:
+                self.list_ctrl.DeleteAllItems()
+                for idx, spec in enumerate(self.PARAM_SPECS):
+                    row = self.list_ctrl.InsertItem(idx, spec["label"])
+                    self.list_ctrl.SetItem(row, 1, self._format_val(spec))
             self.selected_index = max(0, min(self.selected_index, len(self.PARAM_SPECS) - 1))
             self.list_ctrl.Select(self.selected_index)
             self.list_ctrl.Focus(self.selected_index)
@@ -144,13 +130,20 @@ class DuckingConfigDialog(wx.Dialog):
         val_str = self._format_val(spec)
         self.ctrl.announce(f"{spec['label']}: {val_str}", assertive=True)
 
-    def _on_char(self, event: wx.KeyEvent) -> None:
-        if event.GetKeyCode() == wx.WXK_TAB:
-            event.Skip()
-
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        try:
+            self.ctrl.record_key_press(code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown())
+        except Exception:
+            pass
         if code == wx.WXK_ESCAPE:
+            self._close_dialog()
+            return
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            focused = wx.Window.FindFocus()
+            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_close", None):
+                event.Skip()
+                return
             self._close_dialog()
             return
         event.Skip()
@@ -239,9 +232,7 @@ class DuckingConfigDialog(wx.Dialog):
             "Diálogo de Auto-Ducking fechado; foco restaurado ao Mixer",
             active_element_id="mixer-stem-list",
         )
-        orig = self.origin_control
-        if orig:
-            wx.CallLater(30, lambda: orig.SetFocus() if orig else None)
+        schedule_safe_focus(self.origin_control)
         if self.IsModal():
             self.EndModal(wx.ID_OK)
         else:

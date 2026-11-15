@@ -178,8 +178,7 @@ def test_secret_sanitization_deep_nested_lowercase() -> None:
     log_path = Path(summary_res["log_file_path"])
     assert log_path.exists()
 
-    with open(log_path, "r", encoding="utf-8") as f:
-        log_content = f.read()
+    log_content = state.telemetry.get_session_log_text()
 
     for key in raw_keys:
         assert key not in log_content, f"Raw secret leaked to log: {key}"

@@ -1,3 +1,4 @@
+# Role: controller
 """Script Oficial de Compilação e Versionamento do Executável Único (`EchosphereStudio.exe`).
 
 Uso:
@@ -114,17 +115,27 @@ VSVersionInfo(
 
 
 def stop_running_exe() -> None:
-    """Encerra instâncias abertas de EchosphereStudio.exe antes de sobrescrever o binário."""
-    try:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "EchosphereStudio.exe"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
+    """Encerra instâncias abertas de EchosphereStudio.exe e libera o binário antes da compilação."""
+    for _ in range(5):
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/IM", "EchosphereStudio.exe"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            time.sleep(0.5)
+            if OUTPUT_EXE_PATH.exists():
+                OUTPUT_EXE_PATH.unlink()
+            break
+        except PermissionError:
+            time.sleep(0.8)
+        except Exception:
+            break
+    if OUTPUT_EXE_PATH.exists():
+        raise RuntimeError(
+            f"O arquivo {OUTPUT_EXE_PATH.name} permanece bloqueado em uso após 5 tentativas; feche o app antes de compilar."
         )
-        time.sleep(0.4)
-    except Exception:
-        pass
 
 
 def build_single_executable() -> int:
@@ -144,6 +155,9 @@ def build_single_executable() -> int:
     version = read_current_version()
     if args.set_version:
         version = args.set_version.strip()
+        if not re.match(r"^\d+\.\d+\.\d+$", version):
+            print(f"[ERROR] Versão SemVer inválida '{version}'. Use X.Y.Z (ex.: 1.2.3).", file=sys.stderr)
+            return 2
         write_version(version)
         print(f"[VERSION] Versão definida para v{version}")
     elif args.bump:
@@ -178,8 +192,42 @@ def build_single_executable() -> int:
         print(f"[ERROR] Executável esperado não foi encontrado em {OUTPUT_EXE_PATH}", file=sys.stderr)
         return 1
 
+    subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            (
+                "$c = Get-ChildItem Cert:\\CurrentUser\\Root -CodeSigningCert | "
+                "Where-Object { $_.HasPrivateKey } | Select-Object -First 1; "
+                f"if ($c) {{ Set-AuthenticodeSignature -FilePath '{OUTPUT_EXE_PATH}' -Certificate $c | Out-Null }}"
+            ),
+        ],
+        check=False,
+    )
+
     size_mb = OUTPUT_EXE_PATH.stat().st_size / (1024 * 1024)
-    print(f"[OK] Executável único gerado com sucesso: {OUTPUT_EXE_PATH} ({size_mb:.2f} MB) — v{version}")
+    try:
+        subprocess.run(
+            [str(OUTPUT_EXE_PATH), "--version"],
+            cwd=str(PROJECT_ROOT),
+            check=True,
+            timeout=15,
+        )
+    except OSError as exc:
+        print(
+            f"[ERROR] O binário {OUTPUT_EXE_PATH.name} foi gerado ({size_mb:.2f} MB), mas o Windows bloqueou sua execução ({exc}).",
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as exc:
+        print(
+            f"[ERROR] Falha ao validar a execução de {OUTPUT_EXE_PATH.name} --version: {exc}",
+            file=sys.stderr,
+        )
+        return 3
+
+    print(f"[OK] Executável único gerado e validado com sucesso: {OUTPUT_EXE_PATH} ({size_mb:.2f} MB) — v{version}")
     return 0
 
 

@@ -1,10 +1,5 @@
-"""Diálogo Dropdown Pesquisável Universal (Ctrl+<Tecla> — Regra 9).
-
-Em wxPython, usa um `wx.Dialog` nativo com `wx.TextCtrl` de busca normalizada (`NFKD`)
-sincronizado com um `wx.ListBox` nativo: as setas Cima/Baixo movem a seleção da lista
-mesmo enquanto o foco permanece no campo de busca, anunciando cada opção no NVDA.
-Ao fechar com `Enter` ou `Escape`, devolve o foco ao controle exato de origem.
-"""
+# Role: controller
+"""Diálogo Dropdown Pesquisável Universal (Ctrl+<Tecla> — Regra 9)."""
 
 from __future__ import annotations
 
@@ -13,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 import wx
 
 from ui_wx.controller import StudioController
+from ui_wx.focus_guard import safe_focus, schedule_safe_focus
 from ui_wx.voice_profile import normalize_nfkd
 
 
@@ -77,11 +73,7 @@ class CycleDropdownDialog(wx.Dialog):
             f"Menu dropdown '{title}' aberto ({len(self.filtered_items)} opções)",
             {"title": title, "count": len(self.filtered_items), "origin_element_id": origin_element_id},
         )
-        wx.CallLater(30, self._focus_search)
-
-    def _focus_search(self) -> None:
-        if self and self.search_input:
-            self.search_input.SetFocus()
+        schedule_safe_focus(self.search_input)
 
     def _build_ui(self) -> None:
         root_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -129,11 +121,17 @@ class CycleDropdownDialog(wx.Dialog):
     def _populate_listbox(self) -> None:
         self.listbox.Freeze()
         try:
-            self.listbox.Clear()
+            same_count = self.listbox.GetCount() == len(self.filtered_items)
+            if not same_count:
+                self.listbox.Clear()
             for idx, item in enumerate(self.filtered_items):
                 cur_tag = " [Atual]" if item.is_current else ""
                 desc_tag = f" — {item.description}" if item.description else ""
-                self.listbox.Append(f"{idx + 1}. {item.label}{cur_tag}{desc_tag}")
+                text = f"{idx + 1}. {item.label}{cur_tag}{desc_tag}"
+                if same_count:
+                    self.listbox.SetString(idx, text)
+                else:
+                    self.listbox.Append(text)
             if self.filtered_items:
                 self.selected_idx = max(0, min(len(self.filtered_items) - 1, self.selected_idx))
                 self.listbox.SetSelection(self.selected_idx)
@@ -195,33 +193,25 @@ class CycleDropdownDialog(wx.Dialog):
             self._cancel()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            focused = wx.Window.FindFocus()
+            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_ok", None):
+                event.Skip()
+                return
             self._confirm_selection()
             return
         event.Skip()
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
-        if code == wx.WXK_DOWN:
-            self.move_selection(1, wrap=True)
-            return
-        if code == wx.WXK_UP:
-            self.move_selection(-1, wrap=True)
-            return
-        if code == wx.WXK_PAGEDOWN:
-            self.move_selection(5, wrap=False)
-            return
-        if code == wx.WXK_PAGEUP:
-            self.move_selection(-5, wrap=False)
+        step_map = {wx.WXK_DOWN: (1, True), wx.WXK_UP: (-1, True), wx.WXK_PAGEDOWN: (5, False), wx.WXK_PAGEUP: (-5, False)}
+        if code in step_map:
+            self.move_selection(*step_map[code])
             return
         event.Skip()
 
     def _restore_origin_focus(self) -> None:
+        safe_focus(self.origin_control)
         self.controller.record_focus_change(self.origin_element_id)
-        if self.origin_control is not None:
-            try:
-                wx.CallLater(30, self.origin_control.SetFocus)
-            except Exception:
-                pass
 
     def _confirm_selection(self) -> None:
         if not self.filtered_items:
@@ -229,6 +219,11 @@ class CycleDropdownDialog(wx.Dialog):
             return
         chosen = self.filtered_items[self.selected_idx]
         self.selected_item = chosen
+        if self.IsModal():
+            self.EndModal(wx.ID_OK)
+        else:
+            self.Close()
+        self._restore_origin_focus()
         self.controller.record_client_action(
             "DROPDOWN_ITEM_SELECTED",
             f"Opção selecionada em '{self.dropdown_title}': {chosen.label}",
@@ -236,21 +231,16 @@ class CycleDropdownDialog(wx.Dialog):
         )
         if self.on_select is not None:
             self.on_select(chosen)
-        self._restore_origin_focus()
-        if self.IsModal():
-            self.EndModal(wx.ID_OK)
-        else:
-            self.Close()
 
     def _cancel(self) -> None:
-        self.controller.announce(f"Menu {self.dropdown_title} fechado.")
+        if self.IsModal():
+            self.EndModal(wx.ID_CANCEL)
+        else:
+            self.Close()
+        self._restore_origin_focus()
         self.controller.record_client_action(
             "DROPDOWN_CANCELLED",
             f"Menu dropdown '{self.dropdown_title}' cancelado com Escape",
             {"title": self.dropdown_title},
         )
-        self._restore_origin_focus()
-        if self.IsModal():
-            self.EndModal(wx.ID_CANCEL)
-        else:
-            self.Close()
+        self.controller.announce(f"Menu {self.dropdown_title} fechado.")

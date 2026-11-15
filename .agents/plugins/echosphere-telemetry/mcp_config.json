@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "echosphere-telemetry": {
+      "command": "C:\\Python314\\python.exe",
+      "args": [
+        "-B",
+        "T:\\codigos\\echosphere-studio\\mcp\\telemetry_server\\server.py"
+      ]
+    }
+  }
+}

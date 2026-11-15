@@ -1,7 +1,9 @@
+# Role: controller
 """Painel 4: Host Acessível de Plugins VST3 / JSFX / Nyquist (VstRackPanel — Alt+4) em wxPython."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import wx
@@ -25,6 +27,15 @@ STEM_LABELS: Dict[StemLayer, str] = {
     StemLayer.AMBIENCE: "Ambiência & Atmosfera (AMBIENCE)",
     StemLayer.MUSIC: "Música & Trilha (MUSIC)",
 }
+
+@dataclass
+class VstTargetItem:
+    target_type: str  # "BUS", "CHARACTER", "LINE", "EVENT", "MASTER"
+    target_id: Optional[str]
+    label: str
+    description: str = ""
+    layer: Optional[StemLayer] = None
+    speaker: Optional[str] = None
 
 SEMANTIC_CATEGORIES: List[str] = [
     "TODOS",
@@ -60,16 +71,15 @@ class VstRackPanel(wx.Panel):
 
         self.lbl_header = wx.StaticText(
             self,
-            label="Rack VST Acessível (L: Camada | Tab: Plugin | Alt+Cima/Baixo: Reordenar | Delete: Remover | R/Shift+R: Reset | P: Presets | B: Bypass | G: Sonda GR | S: Solo EQ | A: Inserir)",
+            label="Rack VST Acessível (L: Alvo | Tab: Plugin | Alt+Cima/Baixo: Reordenar | Delete: Remover | R/Shift+R: Reset | P: Presets | B: Bypass | G: Sonda GR | S: Solo EQ | A: Inserir)",
         )
         root_sizer.Add(self.lbl_header, 0, wx.ALL | wx.EXPAND, 6)
 
         bar_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
-        lbl_layer = wx.StaticText(self, label="&Camada (L):")
-        self.choice_layer = wx.Choice(self, choices=[STEM_LABELS[l] for l in STEM_LAYERS])
-        self.choice_layer.SetName("Camada Alvo do Rack VST")
-        self.choice_layer.SetSelection(0)
+        lbl_layer = wx.StaticText(self, label="&Alvo (L):")
+        self.choice_layer = wx.Choice(self, choices=[])
+        self.choice_layer.SetName("Alvo do Rack VST")
 
         lbl_plugin = wx.StaticText(self, label="&Plugin na Cadeia (Tab):")
         self.choice_plugin = wx.Choice(self, choices=[])
@@ -102,7 +112,7 @@ class VstRackPanel(wx.Panel):
 
         self.list_ctrl = wx.ListCtrl(
             self,
-            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN,
+            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN | wx.WANTS_CHARS,
         )
         self.list_ctrl.SetName("Parâmetros Semânticos do Plugin VST")
         self.list_ctrl.InsertColumn(0, "Parâmetro", width=260)
@@ -140,12 +150,127 @@ class VstRackPanel(wx.Panel):
         event.Skip()
 
     @property
+    def available_targets(self) -> List[VstTargetItem]:
+        targets: List[VstTargetItem] = []
+        # Nível 1: 4 Busses Globais
+        for l in STEM_LAYERS:
+            targets.append(
+                VstTargetItem(
+                    target_type="BUS",
+                    target_id=l.value.lower(),
+                    label=f"[Bus] {STEM_LABELS[l]}",
+                    description=f"Barramento global de {STEM_LABELS[l]}",
+                    layer=l,
+                )
+            )
+        # Master Global
+        targets.append(
+            VstTargetItem(
+                target_type="MASTER",
+                target_id="master",
+                label="[Master] Master Global",
+                description="Cadeia de saída master e limiter",
+            )
+        )
+        # Nível 2: Personagens do Elenco
+        voice_cast = getattr(self.controller.project, "voice_cast", {}) or {}
+        for spk, cast in voice_cast.items():
+            targets.append(
+                VstTargetItem(
+                    target_type="CHARACTER",
+                    target_id=spk,
+                    label=f"[Personagem] {spk} ({cast.voice_name})",
+                    description=f"Cadeia de processamento vocal de {spk}",
+                    speaker=spk,
+                    layer=StemLayer.VOICES,
+                )
+            )
+        seen_spks = set(voice_cast.keys())
+        for act in self.controller.project.acts:
+            for sc in act.scenes:
+                for ln in sc.lines:
+                    if ln.speaker and ln.speaker not in seen_spks:
+                        seen_spks.add(ln.speaker)
+                        targets.append(
+                            VstTargetItem(
+                                target_type="CHARACTER",
+                                target_id=ln.speaker,
+                                label=f"[Personagem] {ln.speaker}",
+                                description=f"Cadeia de voz de {ln.speaker}",
+                                speaker=ln.speaker,
+                                layer=StemLayer.VOICES,
+                            )
+                        )
+        # Nível 3: Fala Atual
+        cur_line = None
+        if self.controller.project.selected_line_id:
+            info = self.controller.find_line_info(self.controller.project.selected_line_id)
+            if info:
+                cur_line = info.get("line")
+        if not cur_line and self.controller.project.acts:
+            for act in self.controller.project.acts:
+                for sc in act.scenes:
+                    if sc.lines:
+                        cur_line = sc.lines[0]
+                        break
+                if cur_line:
+                    break
+        if cur_line:
+            snippet = cur_line.text[:35] if cur_line.text else ""
+            targets.append(
+                VstTargetItem(
+                    target_type="LINE",
+                    target_id=cur_line.id,
+                    label=f"[Fala Atual] {cur_line.speaker}: \"{snippet}...\"",
+                    description=f"Processamento exclusivo da fala {cur_line.id}",
+                    speaker=cur_line.speaker,
+                    layer=StemLayer.VOICES,
+                )
+            )
+        # Nível 4: Efeitos Sonoros Ancorados da Cena
+        cur_sc = None
+        if self.controller.project.selected_scene_id:
+            for act in self.controller.project.acts:
+                for sc in act.scenes:
+                    if sc.id == self.controller.project.selected_scene_id:
+                        cur_sc = sc
+                        break
+        if not cur_sc and self.controller.project.acts and self.controller.project.acts[0].scenes:
+            cur_sc = self.controller.project.acts[0].scenes[0]
+        if cur_sc:
+            for ev in getattr(cur_sc, "scene_events", []) or []:
+                targets.append(
+                    VstTargetItem(
+                        target_type="EVENT",
+                        target_id=ev.id,
+                        label=f"[Efeito Ancorado] {ev.name} ({ev.layer.value})",
+                        description=f"Cadeia de processamento do efeito sonoro {ev.name}",
+                        layer=ev.layer,
+                    )
+                )
+        return targets
+
+    @property
+    def current_target(self) -> VstTargetItem:
+        targets = self.available_targets
+        if not targets:
+            return VstTargetItem("BUS", "voices", "[Bus] Vozes & Diálogos (VOICES)", "", StemLayer.VOICES)
+        idx = max(0, min(len(targets) - 1, self.selected_layer_idx))
+        return targets[idx]
+
+    @property
     def current_layer(self) -> StemLayer:
-        idx = max(0, min(len(STEM_LAYERS) - 1, self.selected_layer_idx))
-        return STEM_LAYERS[idx]
+        return self.current_target.layer or StemLayer.VOICES
 
     @property
     def current_chain(self) -> List[PluginInstance]:
+        tgt = self.current_target
+        try:
+            chain, _ = bm._resolve_target_fx_chain(tgt.target_type, tgt.target_id, tgt.layer)
+            if chain is not None:
+                return chain
+        except Exception:
+            pass
         bus = self.controller.project.stems.get(self.current_layer)
         return list(bus.fx_chain) if bus else []
 
@@ -182,7 +307,11 @@ class VstRackPanel(wx.Panel):
     def sync_from_project(self) -> None:
         self._updating_ui = True
         try:
-            self.selected_layer_idx = max(0, min(len(STEM_LAYERS) - 1, self.selected_layer_idx))
+            targets = self.available_targets
+            target_labels = [t.label for t in targets] if targets else ["[Bus] Vozes & Diálogos (VOICES)"]
+            if self.choice_layer.GetStrings() != target_labels:
+                self.choice_layer.Set(target_labels)
+            self.selected_layer_idx = max(0, min(len(targets) - 1, self.selected_layer_idx)) if targets else 0
             self.choice_layer.SetSelection(self.selected_layer_idx)
 
             chain = self.current_chain
@@ -201,25 +330,54 @@ class VstRackPanel(wx.Panel):
 
             self.choice_cat.SetSelection(self.selected_category_idx)
 
-            self.list_ctrl.DeleteAllItems()
             params = self.filtered_parameters
             plugin = self.current_plugin
-            for idx, p in enumerate(params):
-                row = self.list_ctrl.InsertItem(idx, p.name)
-                val_str = f"{p.value:g} {p.unit}".strip()
-                if self.soloed_band_param_id == p.id:
-                    val_str += " [SOLO EQ ATIVO]"
-                self.list_ctrl.SetItem(row, 1, val_str)
-                self.list_ctrl.SetItem(row, 2, p.category or "Principais")
-                self.list_ctrl.SetItem(row, 3, f"{p.min_value:g} a {p.max_value:g} {p.unit}".strip())
-                self.list_ctrl.SetItem(row, 4, plugin.name if plugin else "")
+            if self.list_ctrl.GetItemCount() == len(params):
+                for idx, p in enumerate(params):
+                    val_str = f"{p.value:g} {p.unit}".strip()
+                    if self.soloed_band_param_id == p.id:
+                        val_str += " [SOLO EQ ATIVO]"
+                    self.list_ctrl.SetItem(idx, 0, p.name)
+                    self.list_ctrl.SetItem(idx, 1, val_str)
+                    self.list_ctrl.SetItem(idx, 2, p.category or "Principais")
+                    self.list_ctrl.SetItem(idx, 3, f"{p.min_value:g} a {p.max_value:g} {p.unit}".strip())
+                    self.list_ctrl.SetItem(idx, 4, plugin.name if plugin else "")
+            else:
+                self.list_ctrl.DeleteAllItems()
+                for idx, p in enumerate(params):
+                    row = self.list_ctrl.InsertItem(idx, p.name)
+                    val_str = f"{p.value:g} {p.unit}".strip()
+                    if self.soloed_band_param_id == p.id:
+                        val_str += " [SOLO EQ ATIVO]"
+                    self.list_ctrl.SetItem(row, 1, val_str)
+                    self.list_ctrl.SetItem(row, 2, p.category or "Principais")
+                    self.list_ctrl.SetItem(row, 3, f"{p.min_value:g} a {p.max_value:g} {p.unit}".strip())
+                    self.list_ctrl.SetItem(row, 4, plugin.name if plugin else "")
 
             if params:
                 self.selected_param_idx = max(0, min(len(params) - 1, self.selected_param_idx))
-                self.list_ctrl.Select(self.selected_param_idx)
-                self.list_ctrl.Focus(self.selected_param_idx)
+                if self.list_ctrl.GetFirstSelected() != self.selected_param_idx:
+                    self.list_ctrl.Select(self.selected_param_idx)
+                    self.list_ctrl.Focus(self.selected_param_idx)
         finally:
             self._updating_ui = False
+
+    def select_event_target(self, event_id: str, announce: bool = True) -> bool:
+        """Select a specific anchored scene event target directly in the VST Rack."""
+        targets = self.available_targets
+        match_idx = next(
+            (i for i, t in enumerate(targets) if t.target_type == "EVENT" and t.target_id == event_id),
+            -1,
+        )
+        if match_idx < 0:
+            return False
+        self.selected_layer_idx = match_idx
+        self.selected_plugin_idx = 0
+        self.selected_param_idx = 0
+        self.sync_from_project()
+        if announce:
+            self.controller.announce(f"Rack VST focado no efeito ancorado: {self.current_target.label}.")
+        return True
 
     def _on_choice_layer(self, event: wx.CommandEvent) -> None:
         self.selected_layer_idx = self.choice_layer.GetSelection()
@@ -251,11 +409,12 @@ class VstRackPanel(wx.Panel):
         event.Skip()
 
     def announce_current_target(self) -> None:
-        layer = self.current_layer
+        tgt = self.current_target
+        targets = self.available_targets
         chain = self.current_chain
         first_plugin = chain[0].name if chain else "Cadeia vazia"
         self.controller.announce(
-            f"Camada do Rack VST: {STEM_LABELS[layer]} ({self.selected_layer_idx + 1} de {len(STEM_LAYERS)}). "
+            f"Alvo do Rack VST: {tgt.label} ({self.selected_layer_idx + 1} de {len(targets)}). "
             f"{len(chain)} plugins na cadeia. Atual: {first_plugin}"
         )
 
@@ -290,20 +449,24 @@ class VstRackPanel(wx.Panel):
         )
 
     def cycle_target(self, direction: int) -> None:
-        self.selected_layer_idx = (self.selected_layer_idx + direction) % len(STEM_LAYERS)
+        targets = self.available_targets
+        n = len(targets) if targets else 1
+        self.selected_layer_idx = (self.selected_layer_idx + direction) % n
         self.selected_plugin_idx = 0
         self.selected_param_idx = 0
         self.sync_from_project()
         self.announce_current_target()
 
     def open_target_dropdown(self) -> None:
+        targets = self.available_targets
         items = [
             CycleDropdownItem(
                 id=str(i),
-                label=STEM_LABELS[layer],
+                label=tgt.label,
+                description=tgt.description,
                 is_current=(i == self.selected_layer_idx),
             )
-            for i, layer in enumerate(STEM_LAYERS)
+            for i, tgt in enumerate(targets)
         ]
 
         def _on_sel(it: CycleDropdownItem) -> None:
@@ -316,7 +479,7 @@ class VstRackPanel(wx.Panel):
         dlg = CycleDropdownDialog(
             parent=self.GetTopLevelParent(),
             controller=self.controller,
-            title="Camada do Rack VST (Ctrl+L)",
+            title="Alvo do Rack VST (Ctrl+L)",
             items=items,
             initial_selected_idx=self.selected_layer_idx,
             origin_element_id="vst-rack-focus-zone",
@@ -325,6 +488,21 @@ class VstRackPanel(wx.Panel):
         )
         dlg.ShowModal()
         dlg.Destroy()
+
+    def set_target(self, target_type: str, target_id: Optional[str] = None) -> bool:
+        """Seleciona programaticamente um alvo (BUS, CHARACTER, LINE, EVENT, MASTER)."""
+        self.sync_from_project()
+        targets = self.available_targets
+        for idx, t in enumerate(targets):
+            if t.target_type.upper() == target_type.upper():
+                if target_id is None or str(t.target_id) == str(target_id):
+                    self.selected_layer_idx = idx
+                    self.selected_plugin_idx = 0
+                    self.selected_param_idx = 0
+                    self.sync_from_project()
+                    self.announce_current_target()
+                    return True
+        return False
 
     def cycle_plugin(self, direction: int) -> None:
         chain = self.current_chain
@@ -409,7 +587,11 @@ class VstRackPanel(wx.Panel):
         plugin = self.current_plugin
         param = self.current_parameter
         if not plugin or not param:
+            self.controller.announce(
+                "Cadeia de efeitos vazia nesta camada. Pressione P para aplicar um preset de fábrica ou Ctrl+A para inserir um plugin."
+            )
             return
+        tgt = self.current_target
         step = param.fine_step if fine else (param.step * 5.0 if coarse else param.step)
         new_val = max(param.min_value, min(param.max_value, round(param.value + direction * step, 3)))
         resp = bm.update_plugin_param(
@@ -418,6 +600,9 @@ class VstRackPanel(wx.Panel):
                 instance_id=plugin.instance_id,
                 param_id=param.id,
                 value=new_val,
+                target_type=tgt.target_type,
+                target_id=tgt.target_id,
+                speaker=tgt.speaker,
             )
         )
         self.sync_from_project()
@@ -428,11 +613,15 @@ class VstRackPanel(wx.Panel):
         if not plugin:
             self.controller.announce("Nenhum plugin selecionado.")
             return
+        tgt = self.current_target
         resp = bm.bypass_plugin(
             bm.VstBypassRequest(
                 layer=self.current_layer,
                 instance_id=plugin.instance_id,
                 bypassed=not plugin.bypassed,
+                target_type=tgt.target_type,
+                target_id=tgt.target_id,
+                speaker=tgt.speaker,
             )
         )
         self.sync_from_project()
@@ -476,10 +665,14 @@ class VstRackPanel(wx.Panel):
         self.catalog_cursor_idx = idx % len(catalog)
         entry = catalog[self.catalog_cursor_idx]
         plugin_id = entry.get("id") or entry.get("plugin_id") or entry.get("name")
+        tgt = self.current_target
         resp = bm.add_plugin_to_layer(
             bm.AddPluginRequest(
                 layer=self.current_layer,
                 plugin_id=str(plugin_id),
+                target_type=tgt.target_type,
+                target_id=tgt.target_id,
+                speaker=tgt.speaker,
             )
         )
         chain = self.current_chain
@@ -520,11 +713,15 @@ class VstRackPanel(wx.Panel):
         if not plugin:
             self.controller.announce("Nenhum plugin na cadeia desta camada para remover.")
             return
+        tgt = self.current_target
         resp = bm.remove_plugin_from_layer(
             bm.VstRemovePluginRequest(
                 layer=self.current_layer,
                 instance_id=plugin.instance_id,
                 active_panel="VST_RACK",
+                target_type=tgt.target_type,
+                target_id=tgt.target_id,
+                speaker=tgt.speaker,
             )
         )
         chain = self.current_chain
@@ -539,12 +736,16 @@ class VstRackPanel(wx.Panel):
         if not plugin:
             self.controller.announce("Nenhum plugin selecionado para reordenar.")
             return
+        tgt = self.current_target
         resp = bm.reorder_plugin_in_layer(
             bm.VstReorderPluginRequest(
                 layer=self.current_layer,
                 instance_id=plugin.instance_id,
                 direction=direction,
                 active_panel="VST_RACK",
+                target_type=tgt.target_type,
+                target_id=tgt.target_id,
+                speaker=tgt.speaker,
             )
         )
         if resp.get("ok") and "new_index" in resp:
@@ -562,57 +763,57 @@ class VstRackPanel(wx.Panel):
         if not reset_all and not param:
             self.controller.announce("Nenhum parâmetro selecionado para restaurar.")
             return
-        resp = bm.reset_plugin_param(
-            bm.VstResetParamRequest(
-                layer=self.current_layer,
-                instance_id=plugin.instance_id,
-                param_id=param.id if param else None,
-                reset_all=reset_all,
-                active_panel="VST_RACK",
-            )
-        )
+        tgt = self.current_target
+        resp = bm.reset_plugin_param(bm.VstResetParamRequest(
+            layer=self.current_layer, instance_id=plugin.instance_id,
+            param_id=param.id if param else None, reset_all=reset_all, active_panel="VST_RACK",
+            target_type=tgt.target_type, target_id=tgt.target_id, speaker=tgt.speaker,
+        ))
         self.sync_from_project()
         if resp.get("spoken"):
             self.controller.announce(resp["spoken"])
 
     def open_fx_presets_dialog(self, focus_save_input: bool = False) -> None:
+        tgt = self.current_target
         dlg = FxChainPresetsDialog(
-            parent=self,
-            controller=self.controller,
-            layer=self.current_layer,
-            origin_element_id="vst-rack-focus-zone",
-            origin_control=self.list_ctrl,
-            focus_save_input=focus_save_input,
+            parent=self, controller=self.controller, layer=self.current_layer,
+            origin_element_id="vst-rack-focus-zone", origin_control=self.list_ctrl,
+            focus_save_input=focus_save_input, target_type=tgt.target_type, target_id=tgt.target_id,
         )
         dlg.ShowModal()
+        spoken = getattr(dlg, "applied_spoken", None)
         dlg.Destroy()
-        self.selected_plugin_idx = 0
-        self.selected_param_idx = 0
+        self.selected_plugin_idx, self.selected_param_idx = 0, 0
         self.sync_from_project()
+        self.list_ctrl.SetFocus()
+        if spoken:
+            self.controller.announce(spoken)
+
+    def announce_parameter_details(self) -> None:
+        tgt, plugin, param = self.current_target, self.current_plugin, self.current_parameter
+        if not plugin or not param:
+            self.controller.announce("Nenhum plugin ou parâmetro ativo para exibir detalhes."); return
+        status = "Bypass ativado" if plugin.bypassed else "Ativo"
+        unit_str = f" {param.unit}" if getattr(param, "unit", "") else ""
+        cat_str = f", Categoria: {param.category}" if getattr(param, "category", "") else ""
+        msg = (
+            f"Alvo: {tgt.label}. Plugin: {plugin.name} ({status}). "
+            f"Parâmetro: {param.name}, Valor atual: {param.value:g}{unit_str}{cat_str}, "
+            f"Faixa: de {param.min_value:g} a {param.max_value:g}, Padrão: {param.default_value:g}{unit_str}."
+        )
+        self.controller.announce(msg)
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        ctrl = event.ControlDown()
-        shift = event.ShiftDown()
-        alt = event.AltDown()
+        code, ctrl, shift, alt = event.GetKeyCode(), event.ControlDown(), event.ShiftDown(), event.AltDown()
         uni = event.GetUnicodeKey() or code
         ch = chr(uni).lower() if 32 <= uni <= 126 else ""
 
         if code == wx.WXK_DELETE and not ctrl and not alt:
-            self.remove_current_plugin()
-            return
-
-        if (alt and not ctrl and code in (wx.WXK_UP, wx.WXK_DOWN)) or (
-            not ctrl and not alt and ch in ("[", "]")
-        ):
-            direction = -1 if (code == wx.WXK_UP or ch == "[") else 1
-            self.reorder_current_plugin(direction)
-            return
-
+            self.remove_current_plugin(); return
+        if (alt and not ctrl and code in (wx.WXK_UP, wx.WXK_DOWN)) or (not ctrl and not alt and ch in ("[", "]")):
+            self.reorder_current_plugin(-1 if (code == wx.WXK_UP or ch == "[") else 1); return
         if code == ord("R") and not ctrl and not alt:
-            self.reset_current_parameter(reset_all=shift)
-            return
-
+            self.reset_current_parameter(reset_all=shift); return
         if code == ord("P") and not ctrl and not alt:
             self.open_fx_presets_dialog(focus_save_input=shift)
             return
@@ -653,6 +854,10 @@ class VstRackPanel(wx.Panel):
                 self.selected_param_idx = max(0, self.selected_param_idx - 1)
                 self.sync_from_project()
                 self.announce_current_parameter()
+            else:
+                self.controller.announce(
+                    "Cadeia de efeitos vazia nesta camada. Pressione P para aplicar um preset ou Ctrl+A para inserir um plugin."
+                )
             return
 
         if code == wx.WXK_DOWN and not ctrl and not alt:
@@ -661,6 +866,10 @@ class VstRackPanel(wx.Panel):
                 self.selected_param_idx = min(len(params) - 1, self.selected_param_idx + 1)
                 self.sync_from_project()
                 self.announce_current_parameter()
+            else:
+                self.controller.announce(
+                    "Cadeia de efeitos vazia nesta camada. Pressione P para aplicar um preset ou Ctrl+A para inserir um plugin."
+                )
             return
 
         if code == wx.WXK_LEFT and not ctrl and not alt:
@@ -674,6 +883,26 @@ class VstRackPanel(wx.Panel):
             return
         if code == wx.WXK_PAGEDOWN and not ctrl and not alt:
             self.adjust_current_parameter(-1, coarse=True)
+            return
+
+        if code == wx.WXK_HOME and not ctrl and not alt:
+            params = self.filtered_parameters
+            if params:
+                self.selected_param_idx = 0
+                self.sync_from_project()
+                self.announce_current_parameter()
+            return
+
+        if code == wx.WXK_END and not ctrl and not alt:
+            params = self.filtered_parameters
+            if params:
+                self.selected_param_idx = len(params) - 1
+                self.sync_from_project()
+                self.announce_current_parameter()
+            return
+
+        if code == ord("H") and not ctrl and not alt:
+            self.announce_parameter_details()
             return
 
         if code == ord("B") and not ctrl and not alt:

@@ -1,3 +1,4 @@
+# Role: controller
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -13,6 +14,7 @@ from backend.main import (
     save_vst_chain_preset,
 )
 from backend.models.project import StemLayer
+from ui_wx.focus_guard import safe_focus, schedule_safe_focus
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
@@ -36,17 +38,22 @@ class FxChainPresetsDialog(wx.Dialog):
         origin_element_id: str = "vst-rack-focus-zone",
         origin_control: Optional[wx.Window] = None,
         focus_save_input: bool = False,
+        target_type: Optional[str] = None,
+        target_id: Optional[str] = None,
     ) -> None:
         bus = controller.project.stems.get(layer)
         bus_name = bus.name if bus else layer.value
+        title_target = f"Presets de Cadeia de Efeitos (FX Chain) — {target_id or bus_name}" if target_type else f"Presets de Cadeia de Efeitos (FX Chain) — {bus_name}"
         super().__init__(
             parent,
-            title=f"Presets de Cadeia de Efeitos (FX Chain) — {bus_name}",
+            title=title_target,
             size=(780, 460),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         self.ctrl = controller
         self.layer = layer
+        self.target_type = target_type
+        self.target_id = target_id
         self.origin_element_id = origin_element_id
         self.origin_control = origin_control
         self.focus_save_input = focus_save_input
@@ -68,15 +75,7 @@ class FxChainPresetsDialog(wx.Dialog):
             f"Setas navegam, Enter aplica na camada, Ctrl+S salva a cadeia atual como novo preset, Delete exclui preset do usuário.",
             assertive=False,
         )
-        wx.CallLater(30, self._focus_initial)
-
-    def _focus_initial(self) -> None:
-        if not self:
-            return
-        if self.focus_save_input and self.txt_name:
-            self.txt_name.SetFocus()
-        elif self.list_ctrl:
-            self.list_ctrl.SetFocus()
+        schedule_safe_focus(self.txt_name if (self.focus_save_input and self.txt_name) else self.list_ctrl)
 
     def _build_ui(self) -> None:
         root = wx.BoxSizer(wx.VERTICAL)
@@ -89,7 +88,7 @@ class FxChainPresetsDialog(wx.Dialog):
 
         self.list_ctrl = wx.ListCtrl(
             self,
-            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN,
+            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN | wx.WANTS_CHARS,
         )
         self.list_ctrl.SetName("Lista de Presets de Cadeia de Efeitos")
         self.list_ctrl.InsertColumn(0, "#", width=40)
@@ -136,13 +135,21 @@ class FxChainPresetsDialog(wx.Dialog):
         self.presets = list(res.get("presets", []))
         self.list_ctrl.Freeze()
         try:
-            self.list_ctrl.DeleteAllItems()
-            for idx, p in enumerate(self.presets):
-                row = self.list_ctrl.InsertItem(idx, str(idx + 1))
-                self.list_ctrl.SetItem(row, 1, p.get("name", ""))
-                self.list_ctrl.SetItem(row, 2, "Fábrica" if p.get("factory") else "Usuário")
-                self.list_ctrl.SetItem(row, 3, f"{len(p.get('plugins', []))} plugins")
-                self.list_ctrl.SetItem(row, 4, p.get("description", ""))
+            if self.list_ctrl.GetItemCount() == len(self.presets):
+                for idx, p in enumerate(self.presets):
+                    self.list_ctrl.SetItem(idx, 0, str(idx + 1))
+                    self.list_ctrl.SetItem(idx, 1, p.get("name", ""))
+                    self.list_ctrl.SetItem(idx, 2, "Fábrica" if p.get("factory") else "Usuário")
+                    self.list_ctrl.SetItem(idx, 3, f"{len(p.get('plugins', []))} plugins")
+                    self.list_ctrl.SetItem(idx, 4, p.get("description", ""))
+            else:
+                self.list_ctrl.DeleteAllItems()
+                for idx, p in enumerate(self.presets):
+                    row = self.list_ctrl.InsertItem(idx, str(idx + 1))
+                    self.list_ctrl.SetItem(row, 1, p.get("name", ""))
+                    self.list_ctrl.SetItem(row, 2, "Fábrica" if p.get("factory") else "Usuário")
+                    self.list_ctrl.SetItem(row, 3, f"{len(p.get('plugins', []))} plugins")
+                    self.list_ctrl.SetItem(row, 4, p.get("description", ""))
             if self.presets:
                 self.selected_index = max(0, min(self.selected_index, len(self.presets) - 1))
                 self.list_ctrl.Select(self.selected_index)
@@ -196,6 +203,20 @@ class FxChainPresetsDialog(wx.Dialog):
                 self.list_ctrl.Focus(self.selected_index)
                 self._announce_current()
             return
+        if code == wx.WXK_HOME:
+            if self.presets:
+                self.selected_index = 0
+                self.list_ctrl.Select(self.selected_index)
+                self.list_ctrl.Focus(self.selected_index)
+                self._announce_current()
+            return
+        if code == wx.WXK_END:
+            if self.presets:
+                self.selected_index = len(self.presets) - 1
+                self.list_ctrl.Select(self.selected_index)
+                self.list_ctrl.Focus(self.selected_index)
+                self._announce_current()
+            return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             self._apply_selected_and_close()
             return
@@ -213,6 +234,8 @@ class FxChainPresetsDialog(wx.Dialog):
             VstPresetSaveRequest(
                 name=name,
                 layer=self.layer,
+                target_type=self.target_type,
+                target_id=self.target_id,
                 active_panel="VST_RACK",
             )
         )
@@ -242,23 +265,26 @@ class FxChainPresetsDialog(wx.Dialog):
             VstPresetApplyRequest(
                 preset_id=p["id"],
                 layer=self.layer,
+                target_type=self.target_type,
+                target_id=self.target_id,
                 replace_existing=True,
                 active_panel="VST_RACK",
             )
         )
         self.applied_spoken = res.get("spoken", "Preset aplicado.")
-        self._restore_origin()
         if self.IsModal():
             self.EndModal(wx.ID_OK)
         else:
             self.Close()
+        self._restore_origin()
 
     def _close_cancel(self) -> None:
-        self._restore_origin()
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
         else:
             self.Close()
+        self._restore_origin()
+        self.ctrl.announce("Presets de cadeia fechado.", assertive=True)
 
     def _restore_origin(self) -> None:
         self.ctrl.record_telemetry(
@@ -266,6 +292,4 @@ class FxChainPresetsDialog(wx.Dialog):
             "Diálogo de Presets FX fechado; foco restaurado ao Rack VST",
             active_element_id="vst-rack-chain-list",
         )
-        orig = self.origin_control
-        if orig:
-            wx.CallLater(30, lambda: orig.SetFocus() if orig else None)
+        safe_focus(self.origin_control)

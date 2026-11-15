@@ -1,3 +1,4 @@
+# Role: controller
 from __future__ import annotations
 
 import base64
@@ -6,16 +7,18 @@ import io
 import json
 import os
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import soundfile as sf
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from backend.engine.audio_engine import AudioEngine
+from backend.engine.export_service import ExportService
 from backend.models.project import (
     AnchoredEvent,
     DialogueLine,
@@ -23,6 +26,7 @@ from backend.models.project import (
     ProjectModel,
     Scene,
     SpatialPreset,
+    StemBusConfig,
     StemLayer,
     VoiceCastMember,
 )
@@ -57,6 +61,7 @@ app.add_middleware(
 
 class AppState:
     def __init__(self, base_dir: Path) -> None:
+        self._lock = threading.RLock()
         self.base_dir = base_dir
         self.telemetry = AgentTelemetryService(base_dir)
         self.demo_gen = DemoAssetGenerator(base_dir)
@@ -73,20 +78,20 @@ class AppState:
             self.telemetry.set_enabled(
                 True, reason="Iniciado em Modo Debug via flag de linha de comando (--debug)"
             )
-        self.sfx_librarian = SfxLibrarianService(base_dir / "data" / "sfx_catalog.db")
-        demo_sfx_dir = str(base_dir / "assets" / "sfx_library")
-        saved_folders = self.sfx_librarian.load_saved_folders(default_demo_folder=demo_sfx_dir)
-        for sf_dir in saved_folders:
-            if sf_dir not in self.project.settings.sfx_library_folders:
-                self.project.settings.sfx_library_folders.append(sf_dir)
-        primary_sfx = self.sfx_librarian.get_primary_folder(self.project.settings.sfx_library_folders)
-        if primary_sfx and primary_sfx in self.project.settings.sfx_library_folders:
-            self.project.settings.sfx_library_folders.remove(primary_sfx)
-            self.project.settings.sfx_library_folders.insert(0, primary_sfx)
-        self.sfx_librarian.index_folders(self.project.settings.sfx_library_folders)
+        elif self.project.settings.agent_diagnostic_enabled and not self.telemetry.enabled:
+            self.telemetry.set_enabled(
+                True, reason="Ativado pelas configurações do projeto"
+            )
+        self.sfx_librarian = SfxLibrarianService(base_dir=base_dir, kv_repo=self.project_service.kv_repo)
         self.audio_engine = AudioEngine(base_dir)
+        self.export_service = ExportService(base_dir=base_dir)
         self.whisper = WhisperAlignmentService()
-        self.elevenlabs = ElevenLabsDialogueService(base_dir, self.audio_engine, self.telemetry)
+        self.elevenlabs = ElevenLabsDialogueService(
+            base_dir,
+            self.audio_engine,
+            self.telemetry,
+            kv_repo=self.project_service.kv_repo,
+        )
         self.project.settings.elevenlabs_api_key_configured = self.elevenlabs.has_api_key()
         self.elevenlabs.hydrate_project_from_cache(self.project)
         self.cmd_parser = NaturalCommandParser(
@@ -99,31 +104,47 @@ class AppState:
         self.diag_daemon = DiagnosticInspectionDaemon(
             self.telemetry, host="127.0.0.1", port=8766
         )
-        if self.project.settings.agent_diagnostic_enabled:
+        if self.project.settings.agent_diagnostic_enabled and not os.environ.get("ECHOSPHERE_TEST_WORKER"):
             self.diag_daemon.start(
                 get_project_cb=lambda: self.project,
                 audio_engine=self.audio_engine,
                 command_parser=self.cmd_parser,
             )
-        # Pré-aquece cache de RAM da mixagem e dos arquivos WAV (<1ms nas teclas do usuário!)
-        self.audio_engine.render_full_mix(self.project)
-        self.undo_stack: List[Dict[str, Any]] = []
-        self.redo_stack: List[Dict[str, Any]] = []
+        if os.environ.get("ECHOSPHERE_SKIP_BOOT_WARMUP") == "1":
+            self.audio_engine._mix_dirty = True
+        else:
+            self.audio_engine.render_full_mix(self.project)
         self.max_undo_depth: int = 50
+        self.undo_stack, self.redo_stack = self.project_service.snapshot_repo.load_undo_redo_stacks(
+            self.project.id
+        )
+
+    def _sync_undo_redo_to_sqlite(self) -> None:
+        slug = (
+            self.current_project_path.name.replace(".echo.json", "")
+            if self.current_project_path is not None
+            else ""
+        )
+        self.project_service.snapshot_repo.save_undo_redo_stacks(
+            project_id=self.project.id,
+            undo_stack=self.undo_stack,
+            redo_stack=self.redo_stack,
+            slug=slug,
+            max_depth=self.max_undo_depth,
+        )
 
     def push_undo(self, action_label: str) -> None:
-        if not hasattr(self, "undo_stack"):
-            self.undo_stack = []
-        if not hasattr(self, "redo_stack"):
-            self.redo_stack = []
-        snapshot = copy.deepcopy(self.project.model_dump())
-        self.undo_stack.append({
-            "label": action_label,
-            "snapshot": snapshot,
-        })
-        if len(self.undo_stack) > self.max_undo_depth:
-            self.undo_stack.pop(0)
-        self.redo_stack.clear()
+        with self._lock:
+            if not hasattr(self, "undo_stack"):
+                self.undo_stack = []
+            if not hasattr(self, "redo_stack"):
+                self.redo_stack = []
+            snapshot = copy.deepcopy(self.project.model_dump())
+            self.undo_stack.append({"label": action_label, "snapshot": snapshot})
+            if len(self.undo_stack) > self.max_undo_depth:
+                self.undo_stack.pop(0)
+            self.redo_stack.clear()
+            self._sync_undo_redo_to_sqlite()
 
     def create_new_project(self, title: str) -> Tuple[Any, Path, str]:
         new_proj, path, spoken = self.project_service.create_new_project(
@@ -133,6 +154,7 @@ class AppState:
         self.current_project_path = path
         self.undo_stack.clear()
         self.redo_stack.clear()
+        self._sync_undo_redo_to_sqlite()
         self.audio_engine.invalidate_mix_cache()
         self.audio_engine.render_full_mix(self.project)
         return new_proj, path, spoken
@@ -142,6 +164,7 @@ class AppState:
             self.project, target_title=title, is_auto_save=False
         )
         self.current_project_path = path
+        self._sync_undo_redo_to_sqlite()
         return path, spoken
 
     def auto_save(self, force: bool = False, reason: str = "STATE_MUTATION") -> Optional[Path]:
@@ -163,6 +186,7 @@ class AppState:
         )
         self.project = restored
         self.current_project_path = path
+        self._sync_undo_redo_to_sqlite()
         self.elevenlabs.hydrate_project_from_cache(self.project)
         self.audio_engine.invalidate_mix_cache()
         self.audio_engine.render_full_mix(self.project)
@@ -177,8 +201,16 @@ class AppState:
         )
         self.project = proj
         self.current_project_path = path
-        self.undo_stack.clear()
-        self.redo_stack.clear()
+        if self.project.settings.agent_diagnostic_enabled and not self.telemetry.enabled:
+            self.telemetry.set_enabled(True, reason="Ativado pelas configurações do projeto")
+            self.diag_daemon.start(
+                get_project_cb=lambda: self.project,
+                audio_engine=self.audio_engine,
+                command_parser=self.cmd_parser,
+            )
+        self.undo_stack, self.redo_stack = self.project_service.snapshot_repo.load_undo_redo_stacks(
+            self.project.id
+        )
         self.elevenlabs.hydrate_project_from_cache(self.project)
         self.audio_engine.invalidate_mix_cache()
         self.audio_engine.render_full_mix(self.project)
@@ -189,6 +221,8 @@ class AppState:
             self.diag_daemon.stop()
         if hasattr(self, "audio_engine") and self.audio_engine is not None:
             self.audio_engine.close()
+        if hasattr(self, "telemetry") and self.telemetry is not None:
+            self.telemetry.close()
 
 
 state = AppState(BASE_DIR)
@@ -205,7 +239,9 @@ class ScriptPasteRequest(BaseModel):
 
 
 class AnchorSfxRequest(BaseModel):
-    sfx_id: str
+    sfx_id: Optional[str] = None
+    file_path: Optional[str] = None
+    custom_name: Optional[str] = None
     word_id: Optional[str] = None
     layer: StemLayer = StemLayer.SFX
     spatial_preset: SpatialPreset = SpatialPreset.CENTER_CLOSE
@@ -213,6 +249,14 @@ class AnchorSfxRequest(BaseModel):
     offset_ms: int = 0
     entry_mode: str = "RIPPLE"  # "RIPPLE" (abre espaço na timeline) ou "OVERLAP" (sobrepõe fala anterior)
     loop_scene: Optional[bool] = None
+    active_panel: str = "SCRIPT"
+
+
+class SfxPreviewRequest(BaseModel):
+    sfx_id: Optional[str] = None
+    file_path: Optional[str] = None
+    custom_name: Optional[str] = None
+    active_panel: str = "SCRIPT"
 
 
 class SfxRemoveRequest(BaseModel):
@@ -228,6 +272,8 @@ class SfxEventUpdateRequest(BaseModel):
     delta_gain_db: Optional[float] = None
     pan: Optional[float] = None
     delta_pan: Optional[float] = None
+    pan_end: Optional[float] = None
+    delta_pan_end: Optional[float] = None
     offset_ms: Optional[int] = None
     delta_offset_ms: Optional[int] = None
     entry_mode: Optional[str] = None
@@ -237,7 +283,34 @@ class SfxEventUpdateRequest(BaseModel):
     fade_in_ms: Optional[int] = None
     fade_out_ms: Optional[int] = None
     muted: Optional[bool] = None
+    end_anchor_word_id: Optional[str] = None
+    clear_end_anchor: bool = False
     auto_preview: bool = False
+    active_panel: str = "SCRIPT"
+
+
+class SfxGenerateRequest(BaseModel):
+    prompt: str
+    duration_seconds: Optional[float] = None
+    prompt_influence: float = 0.3
+    loop: bool = False
+    layer: Optional[StemLayer] = StemLayer.SFX
+    anchor_at_cursor: bool = False
+    active_panel: str = "SCRIPT"
+
+
+class ExportProjectRequest(BaseModel):
+    scope: str = "ENTIRE_STORY"
+    delivery: str = "MASTER_STEREO"
+    format: str = "WAV_24"
+    sample_rate: int = 44100
+    lufs_preset: str = "-16_PODCAST"
+    export_subtitles: bool = True
+    subtitles_srt: bool = True
+    subtitles_vtt: bool = False
+    subtitles_txt: bool = True
+    output_dir: Optional[str] = None
+    scene_id: Optional[str] = None
     active_panel: str = "SCRIPT"
 
 
@@ -275,7 +348,9 @@ class StemUpdateRequest(BaseModel):
 
 
 class VstRemovePluginRequest(BaseModel):
-    layer: StemLayer = StemLayer.VOICES
+    layer: Optional[StemLayer] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     instance_id: Optional[str] = None
     plugin_id: Optional[str] = None
     speaker: Optional[str] = None
@@ -283,7 +358,9 @@ class VstRemovePluginRequest(BaseModel):
 
 
 class VstReorderPluginRequest(BaseModel):
-    layer: StemLayer = StemLayer.VOICES
+    layer: Optional[StemLayer] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     instance_id: str
     direction: int = -1  # -1 = subir (antes na cadeia), +1 = descer (depois na cadeia)
     speaker: Optional[str] = None
@@ -291,7 +368,9 @@ class VstReorderPluginRequest(BaseModel):
 
 
 class VstResetParamRequest(BaseModel):
-    layer: StemLayer = StemLayer.VOICES
+    layer: Optional[StemLayer] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     instance_id: str
     param_id: Optional[str] = None
     reset_all: bool = False
@@ -302,14 +381,18 @@ class VstResetParamRequest(BaseModel):
 class VstPresetSaveRequest(BaseModel):
     name: str
     description: str = ""
-    layer: StemLayer = StemLayer.VOICES
+    layer: Optional[StemLayer] = StemLayer.VOICES
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     speaker: Optional[str] = None
     active_panel: str = "VST_RACK"
 
 
 class VstPresetApplyRequest(BaseModel):
     preset_id: str
-    layer: StemLayer = StemLayer.VOICES
+    layer: Optional[StemLayer] = StemLayer.VOICES
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     speaker: Optional[str] = None
     replace_existing: bool = True
     active_panel: str = "VST_RACK"
@@ -379,6 +462,8 @@ class BatchCleanupRequest(BaseModel):
 
 class VstBypassRequest(BaseModel):
     layer: Optional[StemLayer] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     stem: Optional[str] = None
     plugin_id: Optional[str] = None
     instance_id: Optional[str] = None
@@ -399,17 +484,23 @@ class VstProbeEqSoloRequest(BaseModel):
 
 
 class PluginParamUpdateRequest(BaseModel):
-    layer: StemLayer
+    layer: Optional[StemLayer] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     instance_id: str
     param_id: str
     value: float
     speaker: Optional[str] = None
+    active_panel: str = "VST_RACK"
 
 
 class AddPluginRequest(BaseModel):
-    layer: StemLayer
+    layer: Optional[StemLayer] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
     plugin_id: str
     speaker: Optional[str] = None
+    active_panel: str = "VST_RACK"
 
 
 class SpatialUpdateRequest(BaseModel):
@@ -425,10 +516,6 @@ class TransportPlayRequest(BaseModel):
     line_id: Optional[str] = None
     word_id: Optional[str] = None
     loop: bool = False
-
-
-class SfxPreviewRequest(BaseModel):
-    sfx_id: str
 
 
 class ElevenLabsGenerateLineRequest(BaseModel):
@@ -538,6 +625,20 @@ class ElevenLabsCommunityAddRequest(BaseModel):
     active_panel: str = "COMMUNITY_VOICES"
 
 
+class ElevenLabsVoiceFavoriteToggleRequest(BaseModel):
+    voice_id: str
+    voice_name: Optional[str] = ""
+    public_owner_id: Optional[str] = ""
+    tab: str = "MY_VOICES"
+    active_panel: str = "VOICE_EXPLORER"
+
+
+class ElevenLabsVoiceDeleteRequest(BaseModel):
+    voice_id: str
+    voice_name: Optional[str] = ""
+    active_panel: str = "VOICE_EXPLORER"
+
+
 class LineTrackToggleRequest(BaseModel):
     line_id: str
     track_id: str
@@ -631,6 +732,7 @@ class ProjectOpenRequest(BaseModel):
     filename: Optional[str] = None
     project_id: Optional[str] = None
     title: Optional[str] = None
+    target: Optional[str] = None
 
 
 class AutoSaveStateSyncRequest(BaseModel):
@@ -931,11 +1033,42 @@ def api_restore_project_backup(req: BackupRestoreRequest = BackupRestoreRequest(
     except (FileNotFoundError, ValueError) as e:
         if state.undo_stack and state.undo_stack[-1]["label"] == "Restauração de backup automático":
             state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
         return {
             "ok": False,
             "spoken": str(e),
             "project": state.project.model_dump(),
         }
+
+
+@app.post("/api/projects/consolidate")
+def api_consolidate_project_media() -> Dict[str, Any]:
+    from backend.services.media_consolidator import consolidate_project_media
+
+    state.push_undo("Consolidação de mídias do projeto")
+    res = consolidate_project_media(state.base_dir, state.project)
+    if res.get("ok", True):
+        state.audio_engine.invalidate_mix_cache()
+        with _PEAKS_CACHE_LOCK:
+            _PEAKS_CACHE.clear()
+        state.save_project()
+    else:
+        with state._lock:
+            if state.undo_stack:
+                state.undo_stack.pop()
+                state._sync_undo_redo_to_sqlite()
+    return {**res, "project": state.project.model_dump()}
+
+
+@app.post("/api/projects/purge-orphans")
+def api_purge_orphan_takes() -> Dict[str, Any]:
+    from backend.services.media_consolidator import purge_orphan_takes
+
+    with state._lock:
+        undo_copy = list(state.undo_stack)
+        redo_copy = list(state.redo_stack)
+    res = purge_orphan_takes(state.base_dir, state.project, undo_stack=undo_copy, redo_stack=redo_copy)
+    return {**res, "project": state.project.model_dump()}
 
 
 @app.get("/api/projects")
@@ -950,7 +1083,7 @@ def api_list_projects() -> Dict[str, Any]:
 
 @app.post("/api/projects/open")
 def api_open_project(req: ProjectOpenRequest) -> Dict[str, Any]:
-    target = req.filename or req.project_id or req.title or "demo"
+    target = req.target or req.filename or req.project_id or req.title or "demo"
     try:
         proj, path, spoken = state.open_project(target)
         return {
@@ -997,8 +1130,10 @@ def api_project_undo() -> Dict[str, Any]:
         state.redo_stack.pop(0)
 
     state.project = ProjectModel.model_validate(entry["snapshot"])
+    _PEAKS_CACHE.clear()
     state.audio_engine.invalidate_mix_cache()
     state.auto_save()
+    state._sync_undo_redo_to_sqlite()
 
     spoken = f"Desfeito: {entry['label']}."
     state.telemetry.record_event(
@@ -1049,8 +1184,10 @@ def api_project_redo() -> Dict[str, Any]:
         state.undo_stack.pop(0)
 
     state.project = ProjectModel.model_validate(entry["snapshot"])
+    _PEAKS_CACHE.clear()
     state.audio_engine.invalidate_mix_cache()
     state.auto_save()
+    state._sync_undo_redo_to_sqlite()
 
     spoken = f"Refeito: {entry['label']}."
     state.telemetry.record_event(
@@ -1173,139 +1310,34 @@ def get_project() -> Dict[str, Any]:
     }
 
 
-class SfxLibraryConfigRequest(BaseModel):
-    folder_path: Optional[str] = None
-    folders: Optional[List[str]] = None
-    force_reindex: bool = False
-    reset_default: bool = False
-    persist_global: bool = True
-    active_panel: str = "SETTINGS"
-
-
-@app.get("/api/sfx/library")
-def get_sfx_library_config(active_panel: str = "SETTINGS") -> Dict[str, Any]:
-    stats = state.sfx_librarian.get_library_stats(state.project.settings.sfx_library_folders)
-    spoken = (
-        f"Biblioteca de áudio: pasta '{stats['primary_folder']}' "
-        f"({stats['total_indexed']} efeitos sonoros indexados)."
-    )
-    state.telemetry.record_event(
-        {
-            "category": "SFX_LIBRARY_QUERIED",
-            "source": "BACKEND",
-            "active_panel": active_panel,
-            "cursor_ms": state.project.cursor_ms,
-            "summary": spoken,
-            "details": stats,
-        }
-    )
-    return {"ok": True, **stats, "spoken": spoken}
-
-
-@app.post("/api/sfx/library")
-def update_sfx_library_config(req: SfxLibraryConfigRequest) -> Dict[str, Any]:
-    from backend.services.sfx_librarian import DEFAULT_USER_SFX_LIBRARY_PATH
-
-    demo_sfx_dir = str(state.base_dir / "assets" / "sfx_library")
-    target_folders: List[str] = []
-
-    if req.reset_default:
-        if Path(DEFAULT_USER_SFX_LIBRARY_PATH).exists():
-            target_folders.append(DEFAULT_USER_SFX_LIBRARY_PATH)
-        target_folders.append(demo_sfx_dir)
-    elif req.folder_path is not None:
-        clean_path = req.folder_path.strip().strip('"').strip("'")
-        if not clean_path:
-            return {
-                "ok": False,
-                "spoken": "Informe um caminho válido para a pasta da biblioteca de áudio.",
-            }
-        p = Path(clean_path)
-        if not p.exists() or not p.is_dir():
-            spoken_err = f"Pasta da biblioteca de áudio não encontrada: '{clean_path}'."
-            state.telemetry.record_event(
-                {
-                    "category": "ANOMALY",
-                    "source": "BACKEND",
-                    "active_panel": req.active_panel,
-                    "cursor_ms": state.project.cursor_ms,
-                    "summary": spoken_err,
-                    "details": {"requested_path": clean_path},
-                }
-            )
-            return {"ok": False, "spoken": spoken_err}
-        target_folders.append(str(p))
-        if demo_sfx_dir not in target_folders:
-            target_folders.append(demo_sfx_dir)
-    elif req.folders:
-        for f in req.folders:
-            clean_f = str(f or "").strip().strip('"').strip("'")
-            if clean_f:
-                pf = Path(clean_f)
-                if pf.exists() and pf.is_dir() and str(pf) not in target_folders:
-                    target_folders.append(str(pf))
-        if not target_folders:
-            return {
-                "ok": False,
-                "spoken": "Nenhuma das pastas informadas existe no disco.",
-            }
-        if demo_sfx_dir not in target_folders:
-            target_folders.append(demo_sfx_dir)
-    else:
-        target_folders = list(state.project.settings.sfx_library_folders) or [demo_sfx_dir]
-
-    state.push_undo("Configuração da pasta da biblioteca de áudio")
-    state.project.settings.sfx_library_folders = list(target_folders)
-    primary_folder = target_folders[0]
-
-    is_temp_test = any(
-        tok in primary_folder.lower() for tok in ("pytest", "\\temp\\", "/tmp/")
-    )
-    if req.persist_global and not is_temp_test:
-        state.sfx_librarian.save_configured_folders(
-            target_folders, primary_folder=primary_folder
-        )
-
-    idx_res = state.sfx_librarian.index_folders(
-        target_folders, force_reindex=req.force_reindex
-    )
-    state.auto_save(reason="SFX_LIBRARY_UPDATED")
-
-    spoken = (
-        f"Biblioteca de áudio definida para '{primary_folder}'. "
-        f"{idx_res['total_indexed']} arquivos disponíveis para busca instantânea."
-    )
-    state.telemetry.record_event(
-        {
-            "category": "SFX_LIBRARY_UPDATED",
-            "source": "BACKEND",
-            "active_panel": req.active_panel,
-            "cursor_ms": state.project.cursor_ms,
-            "summary": spoken,
-            "details": {
-                "primary_folder": primary_folder,
-                "folders": target_folders,
-                "indexed_count": idx_res["indexed_count"],
-                "total_indexed": idx_res["total_indexed"],
-                "force_reindex": req.force_reindex,
-            },
-        }
-    )
-    return {
-        "ok": True,
-        "primary_folder": primary_folder,
-        "folders": target_folders,
-        "indexed_count": idx_res["indexed_count"],
-        "total_indexed": idx_res["total_indexed"],
-        "spoken": spoken,
-        "project": state.project.model_dump(),
-    }
-
-
 @app.get("/api/sfx/search")
 def search_sfx(q: str = "", limit: int = 60) -> Dict[str, Any]:
     items = state.sfx_librarian.search(q, limit=limit)
     return {"query": q, "count": len(items), "items": items}
+
+
+def _resolve_sfx_candidate(
+    sfx_id: Optional[str] = None,
+    file_path: Optional[str] = None,
+    custom_name: Optional[str] = None,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Resolve direct audio file path first, falling back to built-in/cached SFX stem ID."""
+    clean_path = (file_path or "").strip()
+    if clean_path:
+        try:
+            return state.sfx_librarian.inspect_audio_file(clean_path, custom_name=custom_name), None
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            return None, str(exc)
+    if sfx_id:
+        candidate = state.sfx_librarian.get_by_id(sfx_id, analyze_if_needed=True)
+        if not candidate:
+            items = state.sfx_librarian.search("", limit=100)
+            candidate = next((i for i in items if i["id"] == sfx_id), None)
+        if candidate:
+            if custom_name:
+                candidate = {**candidate, "name": custom_name.strip()}
+            return candidate, None
+    return None, "Informe um arquivo de áudio válido ou um efeito local."
 
 
 @app.post("/api/transport/play")
@@ -1374,18 +1406,15 @@ def transport_position() -> Dict[str, Any]:
 
 @app.post("/api/sfx/preview")
 def preview_sfx_isolated(req: SfxPreviewRequest) -> Dict[str, Any]:
-    candidate = state.sfx_librarian.get_by_id(req.sfx_id, analyze_if_needed=True)
+    candidate, err_msg = _resolve_sfx_candidate(req.sfx_id, req.file_path, req.custom_name)
     if not candidate:
-        items = state.sfx_librarian.search("", limit=100)
-        candidate = next((i for i in items if i["id"] == req.sfx_id), None)
-    if not candidate:
-        return {"ok": False, "spoken": "Efeito sonoro não encontrado."}
+        return {"ok": False, "spoken": err_msg or "Efeito sonoro não encontrado."}
     res = state.audio_engine.preview_sfx_isolated(candidate)
     state.telemetry.record_event(
         {
             "category": "AUDIO_STATE",
             "source": "BACKEND",
-            "active_panel": "SFX_LIBRARIAN",
+            "active_panel": req.active_panel or "SCRIPT",
             "cursor_ms": state.project.cursor_ms,
             "summary": f"Preview isolado do efeito {candidate['name']}",
             "details": res,
@@ -1396,12 +1425,9 @@ def preview_sfx_isolated(req: SfxPreviewRequest) -> Dict[str, Any]:
 
 @app.post("/api/sfx/audition")
 def audition_sfx_in_place(req: AnchorSfxRequest) -> Dict[str, Any]:
-    candidate = state.sfx_librarian.get_by_id(req.sfx_id, analyze_if_needed=True)
+    candidate, err_msg = _resolve_sfx_candidate(req.sfx_id, req.file_path, req.custom_name)
     if not candidate:
-        items = state.sfx_librarian.search("", limit=100)
-        candidate = next((i for i in items if i["id"] == req.sfx_id), None)
-    if not candidate:
-        return {"ok": False, "spoken": "Efeito sonoro não encontrado no catálogo."}
+        return {"ok": False, "spoken": err_msg or "Efeito sonoro não encontrado."}
     res = state.audio_engine.render_audition_in_place(
         state.project,
         candidate,
@@ -1415,7 +1441,7 @@ def audition_sfx_in_place(req: AnchorSfxRequest) -> Dict[str, Any]:
         {
             "category": "AUDIO_STATE",
             "source": "BACKEND",
-            "active_panel": "SFX_LIBRARIAN",
+            "active_panel": req.active_panel or "SCRIPT",
             "cursor_ms": state.project.cursor_ms,
             "summary": f"Audition in Place executado para {candidate['name']}",
             "details": res,
@@ -1426,12 +1452,9 @@ def audition_sfx_in_place(req: AnchorSfxRequest) -> Dict[str, Any]:
 
 @app.post("/api/sfx/anchor")
 def anchor_sfx(req: AnchorSfxRequest) -> Dict[str, Any]:
-    candidate = state.sfx_librarian.get_by_id(req.sfx_id, analyze_if_needed=True)
+    candidate, err_msg = _resolve_sfx_candidate(req.sfx_id, req.file_path, req.custom_name)
     if not candidate:
-        items = state.sfx_librarian.search("", limit=100)
-        candidate = next((i for i in items if i["id"] == req.sfx_id), None)
-    if not candidate:
-        return {"ok": False, "spoken": "Efeito sonoro não encontrado."}
+        return {"ok": False, "spoken": err_msg or "Efeito sonoro não encontrado."}
     state.push_undo("Ancoragem de efeito sonoro")
     evt = state.audio_engine.anchor_sfx_to_word(
         state.project,
@@ -1470,7 +1493,7 @@ def anchor_sfx(req: AnchorSfxRequest) -> Dict[str, Any]:
         {
             "category": "STATE_MUTATION",
             "source": "BACKEND",
-            "active_panel": "SFX_LIBRARIAN",
+            "active_panel": req.active_panel or "SCRIPT",
             "cursor_ms": state.project.cursor_ms,
             "summary": spoken,
             "details": evt.model_dump(),
@@ -1634,6 +1657,8 @@ def update_anchored_sfx_event(req: SfxEventUpdateRequest) -> Dict[str, Any]:
         delta_gain_db=req.delta_gain_db,
         pan=req.pan,
         delta_pan=req.delta_pan,
+        pan_end=req.pan_end,
+        delta_pan_end=req.delta_pan_end,
         offset_ms=req.offset_ms,
         delta_offset_ms=req.delta_offset_ms,
         entry_mode=req.entry_mode,
@@ -1643,11 +1668,14 @@ def update_anchored_sfx_event(req: SfxEventUpdateRequest) -> Dict[str, Any]:
         fade_in_ms=req.fade_in_ms,
         fade_out_ms=req.fade_out_ms,
         muted=req.muted,
+        end_anchor_word_id=req.end_anchor_word_id,
+        clear_end_anchor=req.clear_end_anchor,
         auto_preview=req.auto_preview,
     )
     if not res.get("ok"):
         if state.undo_stack:
             state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
         return {**res, "project": state.project.model_dump()}
 
     state.telemetry.record_event(
@@ -1668,6 +1696,96 @@ def update_anchored_sfx_event(req: SfxEventUpdateRequest) -> Dict[str, Any]:
     return {**res, "project": state.project.model_dump()}
 
 
+@app.post("/api/sfx/generate")
+def generate_sfx_endpoint(req: SfxGenerateRequest) -> Dict[str, Any]:
+    res = state.elevenlabs.generate_sound_effect(
+        prompt=req.prompt,
+        duration_seconds=req.duration_seconds,
+        prompt_influence=req.prompt_influence,
+        loop=req.loop,
+        output_library_folder=None,
+        sfx_librarian=state.sfx_librarian,
+    )
+    if not res.get("ok"):
+        return {**res, "project": state.project.model_dump()}
+
+    asset_meta = res.get("asset_meta")
+    anchored_evt = None
+    if req.anchor_at_cursor and asset_meta:
+        state.push_undo(f"Ancoragem de efeito gerado '{req.prompt}'")
+        anchored_evt = state.audio_engine.anchor_sfx_to_word(
+            state.project,
+            asset_meta,
+            word_id=state.project.selected_word_id,
+            layer=req.layer or StemLayer.SFX,
+            loop_scene=req.loop,
+        )
+        state.auto_save()
+
+    state.telemetry.record_event(
+        {
+            "category": "SFX_GENERATED",
+            "source": "BACKEND",
+            "active_panel": req.active_panel,
+            "cursor_ms": state.project.cursor_ms,
+            "summary": res.get("spoken", f"Efeito gerado: {req.prompt}"),
+            "details": {
+                "prompt": req.prompt,
+                "file_path": res.get("file_path"),
+                "cache_hash": res.get("cache_hash"),
+                "anchored_event_id": anchored_evt.id if anchored_evt else None,
+            },
+        }
+    )
+    return {
+        **res,
+        "asset": asset_meta,
+        "sfx_id": asset_meta.get("id") if isinstance(asset_meta, dict) else None,
+        "anchored_event": anchored_evt.model_dump() if anchored_evt else None,
+        "project": state.project.model_dump(),
+    }
+
+
+@app.post("/api/export")
+@app.post("/api/project/export")
+def export_project_endpoint(req: ExportProjectRequest) -> Dict[str, Any]:
+    res = state.export_service.export_project(
+        state.project,
+        audio_engine=state.audio_engine,
+        scope=req.scope,
+        delivery=req.delivery,
+        audio_format=req.format,
+        sample_rate=req.sample_rate,
+        lufs_preset=req.lufs_preset,
+        export_subtitles=req.export_subtitles,
+        subtitles_srt=req.subtitles_srt,
+        subtitles_vtt=req.subtitles_vtt,
+        subtitles_txt=req.subtitles_txt,
+        output_dir=req.output_dir,
+        scene_id=req.scene_id or state.project.selected_scene_id,
+    )
+    files_list = res.get("files", [])
+    spoken = res.get("spoken") or f"Exportação concluída com {len(files_list)} arquivo(s)."
+    state.telemetry.record_event(
+        {
+            "category": "EXPORT_PROJECT",
+            "source": "BACKEND",
+            "active_panel": req.active_panel,
+            "cursor_ms": state.project.cursor_ms,
+            "summary": spoken,
+            "details": {
+                "scope": req.scope,
+                "delivery": req.delivery,
+                "format": req.format,
+                "lufs_preset": req.lufs_preset,
+                "files_count": len(files_list),
+                "export_dir": res.get("export_dir"),
+            },
+        }
+    )
+    return {**res, "spoken": spoken, "project": state.project.model_dump()}
+
+
 @app.post("/api/script/adjust-timing")
 def adjust_script_timing(req: ScriptAdjustTimingRequest) -> Dict[str, Any]:
     state.push_undo("Ajuste de pausa dramática / timing entre falas")
@@ -1682,6 +1800,7 @@ def adjust_script_timing(req: ScriptAdjustTimingRequest) -> Dict[str, Any]:
     if not res.get("ok"):
         if state.undo_stack:
             state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
         return {**res, "project": state.project.model_dump()}
 
     state.telemetry.record_event(
@@ -1732,6 +1851,10 @@ def cut_word(
     )
     if res.get("ok"):
         state.auto_save()
+    else:
+        if state.undo_stack:
+            state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
     return {**res, "project": state.project.model_dump()}
 
 
@@ -1830,6 +1953,7 @@ def stop_mic_recording(
     else:
         if state.undo_stack:
             state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
 
     return {**res, "project": state.project.model_dump()}
 
@@ -1994,6 +2118,10 @@ def api_batch_cleanup(req: BatchCleanupRequest) -> Dict[str, Any]:
     )
     if res.get("ok"):
         state.auto_save()
+    else:
+        if state.undo_stack:
+            state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
     return {**res, "project": state.project.model_dump()}
 
 
@@ -2384,6 +2512,9 @@ def update_script_line(req: LineTextUpdateRequest) -> Dict[str, Any]:
         active_panel=req.active_panel,
     )
     if not res.get("ok"):
+        if state.undo_stack:
+            state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
         return res
     state.auto_save()
     if req.synthesize_now:
@@ -2405,9 +2536,13 @@ def update_script_line(req: LineTextUpdateRequest) -> Dict[str, Any]:
 
 # --- Rotas de Integração e Economia Financeira ElevenLabs ---
 @app.get("/api/elevenlabs/status")
-def get_elevenlabs_status(line_id: Optional[str] = None, active_panel: str = "SCRIPT") -> Dict[str, Any]:
+def get_elevenlabs_status(
+    line_id: Optional[str] = None,
+    active_panel: str = "SCRIPT",
+    fetch_live: bool = True,
+) -> Dict[str, Any]:
     res = state.elevenlabs.get_subscription_and_cost_status(
-        state.project, line_id=line_id, active_panel=active_panel
+        state.project, line_id=line_id, active_panel=active_panel, fetch_live=fetch_live
     )
     return {**res, "project": state.project.model_dump()}
 
@@ -2441,6 +2576,10 @@ def update_elevenlabs_cast(req: ElevenLabsCastUpdateRequest) -> Dict[str, Any]:
     )
     if res.get("ok", True):
         state.auto_save()
+    else:
+        if state.undo_stack:
+            state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
     return {**res, "project": state.project.model_dump()}
 
 
@@ -2449,6 +2588,9 @@ def search_elevenlabs_voices(
     q: str = "",
     gender: str = "",
     category: str = "",
+    age: str = "",
+    language: str = "",
+    sort_by: str = "recent",
     refresh: bool = False,
     active_panel: str = "VOICE_EXPLORER",
 ) -> Dict[str, Any]:
@@ -2457,8 +2599,33 @@ def search_elevenlabs_voices(
         query=q,
         gender=gender,
         category=category,
+        age=age,
+        language=language,
+        sort_by=sort_by,
         force_refresh=refresh,
         active_panel=active_panel,
+    )
+
+
+@app.post("/api/elevenlabs/voices/favorite")
+def toggle_elevenlabs_voice_favorite(req: ElevenLabsVoiceFavoriteToggleRequest) -> Dict[str, Any]:
+    return state.elevenlabs.toggle_voice_favorite(
+        project=state.project,
+        voice_id=req.voice_id,
+        voice_name=req.voice_name or "",
+        public_owner_id=req.public_owner_id or "",
+        tab=req.tab,
+        active_panel=req.active_panel,
+    )
+
+
+@app.post("/api/elevenlabs/voices/delete")
+def delete_elevenlabs_voice(req: ElevenLabsVoiceDeleteRequest) -> Dict[str, Any]:
+    return state.elevenlabs.delete_voice_from_account(
+        project=state.project,
+        voice_id=req.voice_id,
+        voice_name=req.voice_name or "",
+        active_panel=req.active_panel,
     )
 
 
@@ -2509,6 +2676,11 @@ def save_voice_design(req: ElevenLabsVoiceDesignSaveRequest) -> Dict[str, Any]:
     )
     if res.get("ok"):
         state.auto_save()
+    else:
+        with state._lock:
+            if state.undo_stack:
+                state.undo_stack.pop()
+                state._sync_undo_redo_to_sqlite()
     res["project"] = state.project.model_dump()
     return res
 
@@ -2526,6 +2698,11 @@ def update_voice_profile(req: ElevenLabsVoiceProfileUpdateRequest) -> Dict[str, 
     )
     if res.get("ok"):
         state.auto_save()
+    else:
+        with state._lock:
+            if state.undo_stack:
+                state.undo_stack.pop()
+                state._sync_undo_redo_to_sqlite()
     res["project"] = state.project.model_dump()
     return res
 
@@ -2542,6 +2719,7 @@ def get_community_voices(
     accent: str = "",
     language: str = "",
     category: str = "",
+    sort_by: str = "recent",
     active_panel: str = "COMMUNITY_VOICES",
 ) -> Dict[str, Any]:
     return state.elevenlabs.search_community_voices(
@@ -2554,6 +2732,7 @@ def get_community_voices(
         accent=accent,
         language=language,
         category=category,
+        sort_by=sort_by,
         active_panel=active_panel,
     )
 
@@ -2583,6 +2762,11 @@ def add_community_voice(req: ElevenLabsCommunityAddRequest) -> Dict[str, Any]:
     )
     if res.get("ok"):
         state.auto_save()
+    else:
+        with state._lock:
+            if state.undo_stack:
+                state.undo_stack.pop()
+                state._sync_undo_redo_to_sqlite()
     res["project"] = state.project.model_dump()
     return res
 
@@ -2605,6 +2789,7 @@ def regenerate_elevenlabs_segment(req: ElevenLabsRegenerateSegmentRequest) -> Di
     if not res.get("ok"):
         if state.undo_stack:
             state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
         state.telemetry.record_event(
             {
                 "category": "ANOMALY",
@@ -2662,6 +2847,10 @@ def api_append_voice_layer(req: ElevenLabsAppendLayerRequest) -> Dict[str, Any]:
     )
     if res.get("ok"):
         state.auto_save()
+    else:
+        if state.undo_stack:
+            state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
     return {**res, "project": state.project.model_dump()}
 
 
@@ -2679,6 +2868,10 @@ def generate_elevenlabs_line(req: ElevenLabsGenerateLineRequest) -> Dict[str, An
     )
     if res.get("ok", True):
         state.auto_save()
+    else:
+        if state.undo_stack:
+            state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
     return {**res, "project": state.project.model_dump()}
 
 
@@ -3620,6 +3813,7 @@ def align_line_chorus(req: LineChorusAlignRequest) -> Dict[str, Any]:
     if not res.get("ok"):
         if state.undo_stack:
             state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
         state.telemetry.record_event(
             {
                 "category": "ANOMALY",
@@ -3678,6 +3872,7 @@ def get_line_tracks(line_id: str) -> Dict[str, Any]:
 
 _PEAKS_CACHE: Dict[Tuple[Any, ...], List[List[float]]] = {}
 _PEAKS_CACHE_MAX = 128
+_PEAKS_CACHE_LOCK = threading.RLock()
 
 
 def _compute_line_peaks(sources: List[Tuple[str, int]], buckets: int) -> Optional[Tuple[List[List[float]], int]]:
@@ -3732,15 +3927,17 @@ def get_line_peaks(line_id: str, buckets: int = 600) -> Dict[str, Any]:
     result: Optional[Tuple[List[List[float]], int]] = None
     if sources:
         key = (tuple(sources), buckets)
-        cached = _PEAKS_CACHE.get(key)
+        with _PEAKS_CACHE_LOCK:
+            cached = _PEAKS_CACHE.get(key)
         if cached is not None:
             result = cached  # type: ignore[assignment]
         else:
             result = _compute_line_peaks(sources, buckets)
             if result is not None:
-                if len(_PEAKS_CACHE) >= _PEAKS_CACHE_MAX:
-                    _PEAKS_CACHE.pop(next(iter(_PEAKS_CACHE)))
-                _PEAKS_CACHE[key] = result  # type: ignore[assignment]
+                with _PEAKS_CACHE_LOCK:
+                    if len(_PEAKS_CACHE) >= _PEAKS_CACHE_MAX:
+                        _PEAKS_CACHE.pop(next(iter(_PEAKS_CACHE)))
+                    _PEAKS_CACHE[key] = result  # type: ignore[assignment]
     if result is None:
         state.telemetry.record_event(
             {
@@ -3852,15 +4049,101 @@ def mix_health_summary() -> Dict[str, Any]:
     return report
 
 
+
+def _resolve_target_fx_chain(target_type: Optional[str], target_id: Optional[str], layer: Optional[StemLayer] = None) -> Tuple[Optional[List[PluginInstance]], str]:
+    tt = str(target_type or "").strip().upper()
+    if tt == "MASTER":
+        return state.project.master_fx_chain, "MASTER"
+    if tt in ("BUS", "STEM"):
+        eff_layer = layer
+        if eff_layer is None and target_id:
+            for sl in StemLayer:
+                if sl.value.upper() == str(target_id).strip().upper() or sl.name.upper() == str(target_id).strip().upper():
+                    eff_layer = sl
+                    break
+            if eff_layer is None:
+                return None, f"Camada {target_id} não encontrada"
+        eff_layer = eff_layer or StemLayer.VOICES
+        bus = state.project.stems.get(eff_layer) or state.project.stems.get(eff_layer.value)  # type: ignore[arg-type]
+        if bus is None:
+            bus = StemBusConfig(layer=eff_layer, name=f"Camada {eff_layer.value}")
+            state.project.stems[eff_layer] = bus
+        return bus.fx_chain, f"Camada {eff_layer.value}"
+    if tt == "CHARACTER":
+        if target_id and target_id in state.project.voice_cast:
+            return state.project.voice_cast[target_id].fx_chain, f"Personagem {target_id}"
+        found = next((c for k, c in state.project.voice_cast.items() if k.upper() == str(target_id).upper()), None)
+        if found:
+            return found.fx_chain, f"Personagem {found.speaker}"
+        return None, "Personagem não encontrado"
+    if tt == "LINE":
+        for act in state.project.acts:
+            for scn in act.scenes:
+                for ln in scn.lines:
+                    if ln.id == target_id:
+                        return ln.fx_chain, f"Fala {ln.id}"
+        return None, "Fala não encontrada"
+    if tt == "EVENT":
+        for act in state.project.acts:
+            for scn in act.scenes:
+                for ev in scn.scene_events:
+                    if ev.id == target_id:
+                        return ev.fx_chain, f"Evento {ev.id}"
+        return None, "Evento não encontrado"
+    if tt and tt not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "EVENT"):
+        return None, "UNKNOWN_TARGET"
+    eff_layer = layer or StemLayer.VOICES
+    bus = state.project.stems.get(eff_layer)
+    if bus:
+        return bus.fx_chain, f"Camada {eff_layer.value}"
+    return None, "Camada não encontrada"
+
 @app.post("/api/vst/add")
 def add_plugin_to_layer(req: AddPluginRequest) -> Dict[str, Any]:
+    target_t = str(req.target_type or "").upper()
+    if target_t and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "EVENT"):
+        raise HTTPException(status_code=400, detail=f"Invalid target_type: {req.target_type}")
+
     state.push_undo("Adição de plugin na cadeia")
     inst = state.audio_engine.vst_host.create_plugin_instance(req.plugin_id)
-    state.project.stems[req.layer].fx_chain.append(inst)
+
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None and target_t in ("CHARACTER", "LINE", "EVENT", "BUS", "STEM"):
+        if state.undo_stack:
+            state.undo_stack.pop()
+            state._sync_undo_redo_to_sqlite()
+        raise HTTPException(status_code=404, detail=desc)
+    if chain is not None:
+        chain.append(inst)
+        state.audio_engine.invalidate_mix_cache()
+        if target_t in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "EVENT"):
+            spoken_t = f"Plugin '{inst.name}' adicionado em {desc} com Auto-Gain Match ativo."
+            state.telemetry.record_event(
+                {
+                    "category": "STATE_MUTATION",
+                    "source": "BACKEND",
+                    "active_panel": req.active_panel,
+                    "cursor_ms": state.project.cursor_ms,
+                    "summary": spoken_t,
+                    "details": {
+                        "target_type": target_t,
+                        "target_id": req.target_id,
+                        "instance_id": inst.instance_id,
+                        "plugin_id": inst.plugin_id,
+                        "plugin_name": inst.name,
+                    },
+                }
+            )
+            state.auto_save()
+            return {"ok": True, "instance_id": inst.instance_id, "plugin_id": inst.plugin_id, "instance": inst.model_dump(), "project": state.project.model_dump(), "spoken": spoken_t}
+
+    eff_layer = req.layer or StemLayer.VOICES
+    if eff_layer in state.project.stems and inst not in state.project.stems[eff_layer].fx_chain:
+        state.project.stems[eff_layer].fx_chain.append(inst)
     state.audio_engine.invalidate_mix_cache()
 
     target_spk = None
-    if req.layer == StemLayer.VOICES:
+    if eff_layer == StemLayer.VOICES:
         active_line = None
         if state.project.selected_line_id:
             _, active_line = state.elevenlabs._find_line_and_scene(state.project, state.project.selected_line_id)
@@ -3874,7 +4157,12 @@ def add_plugin_to_layer(req: AddPluginRequest) -> Dict[str, Any]:
             primary_spk = (active_line.speakers[0] if active_line.speakers else active_line.speaker)
             primary_spk = primary_spk.strip().upper() if primary_spk else ""
             last_spk = active_line.last_generated_speaker.strip().upper() if active_line.last_generated_speaker else ""
-            if (not active_line.speakers or len(active_line.speakers) <= 1) or target_spk == primary_spk or (last_spk and target_spk == last_spk):
+            if (
+                (not active_line.speakers or len(active_line.speakers) <= 1)
+                or target_spk == primary_spk
+                or (last_spk and target_spk == last_spk)
+                or (req.speaker and req.speaker.strip().upper() == (active_line.speaker or "").strip().upper())
+            ):
                 active_line.fx_explicitly_set = True
                 inst_line = PluginInstance.model_validate(inst.model_dump())
                 active_line.fx_chain.append(inst_line)
@@ -3916,16 +4204,22 @@ def add_plugin_to_layer(req: AddPluginRequest) -> Dict[str, Any]:
     if target_spk:
         spoken = f"Plugin '{inst.name}' adicionado aos efeitos do personagem {target_spk} com Auto-Gain Match ativo."
     else:
-        spoken = f"Plugin '{inst.name}' adicionado na {state.project.stems[req.layer].name} com Auto-Gain Match ativo."
+        spoken = f"Plugin '{inst.name}' adicionado na {state.project.stems[eff_layer].name} com Auto-Gain Match ativo."
 
     state.telemetry.record_event(
         {
             "category": "STATE_MUTATION",
             "source": "BACKEND",
-            "active_panel": "VST_RACK",
+            "active_panel": req.active_panel,
             "cursor_ms": state.project.cursor_ms,
             "summary": spoken,
-            "details": {"layer": req.layer.value, "plugin": inst.model_dump(), "speaker": target_spk},
+            "details": {
+                "layer": eff_layer.value,
+                "instance_id": inst.instance_id,
+                "plugin_id": inst.plugin_id,
+                "plugin_name": inst.name,
+                "speaker": target_spk,
+            },
         }
     )
     state.auto_save()
@@ -3934,10 +4228,12 @@ def add_plugin_to_layer(req: AddPluginRequest) -> Dict[str, Any]:
 
 @app.post("/api/vst/param")
 def update_plugin_param(req: PluginParamUpdateRequest) -> Dict[str, Any]:
-    bus = state.project.stems.get(req.layer)
-    if not bus:
-        return {"ok": False, "spoken": "Camada não encontrada."}
-    for inst in bus.fx_chain:
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None:
+        return {"ok": False, "spoken": f"Alvo não encontrado: {desc}."}
+    eff_layer = req.layer or StemLayer.VOICES
+    target_t = str(req.target_type or "").strip().upper()
+    for inst in chain:
         if inst.instance_id == req.instance_id:
             for p in inst.parameters:
                 if p.id == req.param_id:
@@ -3945,7 +4241,7 @@ def update_plugin_param(req: PluginParamUpdateRequest) -> Dict[str, Any]:
                     p.value = max(p.min_value, min(p.max_value, req.value))
                     state.audio_engine.invalidate_mix_cache()
 
-                    if req.layer == StemLayer.VOICES:
+                    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "EVENT"):
                         active_line = None
                         if state.project.selected_line_id:
                             _, active_line = state.elevenlabs._find_line_and_scene(state.project, state.project.selected_line_id)
@@ -3990,11 +4286,12 @@ def update_plugin_param(req: PluginParamUpdateRequest) -> Dict[str, Any]:
                         {
                             "category": "STATE_MUTATION",
                             "source": "BACKEND",
-                            "active_panel": "VST_RACK",
+                            "active_panel": req.active_panel,
                             "cursor_ms": state.project.cursor_ms,
                             "summary": spoken,
                             "details": {
-                                "layer": req.layer.value,
+                                "layer": eff_layer.value if hasattr(eff_layer, "value") else str(eff_layer),
+                                "target_type": req.target_type,
                                 "instance_id": req.instance_id,
                                 "param_id": req.param_id,
                                 "value": p.value,
@@ -4019,28 +4316,17 @@ def _audio_to_b64_wav(audio: np.ndarray, sr: int = 44100) -> str:
 
 @app.post("/api/vst/bypass")
 def bypass_plugin(req: VstBypassRequest) -> Dict[str, Any]:
-    layer = req.layer
-    if layer is None and req.stem:
-        for sl in StemLayer:
-            if sl.value == req.stem or sl.name == req.stem:
-                layer = sl
-                break
-    layer = layer or StemLayer.VOICES
-
-    bus = state.project.stems.get(layer)
-    if not bus:
-        return {"ok": False, "status": "error", "spoken": f"Camada {layer.value} não encontrada."}
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None or not chain:
+        return {"ok": False, "status": "error", "spoken": f"Nenhum plugin encontrado em {desc}."}
 
     target_inst = None
     if req.instance_id:
-        target_inst = next((i for i in bus.fx_chain if i.instance_id == req.instance_id), None)
+        target_inst = next((i for i in chain if i.instance_id == req.instance_id), None)
     elif req.plugin_id:
-        target_inst = next(
-            (i for i in bus.fx_chain if i.plugin_id == req.plugin_id or req.plugin_id in i.instance_id),
-            None,
-        )
-    if not target_inst and bus.fx_chain:
-        target_inst = bus.fx_chain[0]
+        target_inst = next((i for i in chain if i.plugin_id == req.plugin_id or req.plugin_id in i.instance_id), None)
+    if not target_inst and chain:
+        target_inst = chain[0]
 
     if not target_inst:
         return {"ok": False, "status": "error", "spoken": "Nenhum plugin encontrado na cadeia para alternar bypass."}
@@ -4051,14 +4337,13 @@ def bypass_plugin(req: VstBypassRequest) -> Dict[str, Any]:
     else:
         target_inst.bypassed = not target_inst.bypassed
 
-    target_spk = None
-    if layer == StemLayer.VOICES:
+    eff_layer = req.layer or StemLayer.VOICES
+    if eff_layer == StemLayer.VOICES and str(req.target_type or "").upper() not in ("MASTER", "BUS", "CHARACTER", "LINE", "EVENT"):
         active_line = None
         if state.project.selected_line_id:
             _, active_line = state.elevenlabs._find_line_and_scene(state.project, state.project.selected_line_id)
         if active_line:
             target_spk = (req.speaker or active_line.last_generated_speaker or (active_line.speakers[0] if active_line.speakers else active_line.speaker)).strip().upper()
-            cast = state.project.voice_cast.get(target_spk)
             primary_spk = (active_line.speakers[0] if active_line.speakers else active_line.speaker)
             primary_spk = primary_spk.strip().upper() if primary_spk else ""
             last_spk = active_line.last_generated_speaker.strip().upper() if active_line.last_generated_speaker else ""
@@ -4071,12 +4356,6 @@ def bypass_plugin(req: VstBypassRequest) -> Dict[str, Any]:
                     for p_inst in trk.fx_chain:
                         if p_inst.instance_id == target_inst.instance_id or p_inst.plugin_id == target_inst.plugin_id:
                             p_inst.bypassed = target_inst.bypassed
-            if cast:
-                for p_inst in cast.fx_chain:
-                    if p_inst.instance_id == target_inst.instance_id or p_inst.plugin_id == target_inst.plugin_id:
-                        p_inst.bypassed = target_inst.bypassed
-        elif req.speaker:
-            target_spk = req.speaker.strip().upper()
             cast = state.project.voice_cast.get(target_spk)
             if cast:
                 for p_inst in cast.fx_chain:
@@ -4084,20 +4363,9 @@ def bypass_plugin(req: VstBypassRequest) -> Dict[str, Any]:
                         p_inst.bypassed = target_inst.bypassed
 
     state.audio_engine.invalidate_mix_cache()
-    state.audio_engine.render_full_mix(state.project)
-
     auto_gain_db = target_inst.compensation_gain_db if target_inst.auto_gain_match else 0.0
     status_str = "BYPASS (Desligado)" if target_inst.bypassed else "ATIVO (Ligado)"
-    if target_spk:
-        spoken = (
-            f"Plugin '{target_inst.name}' do personagem {target_spk}: {status_str} "
-            f"(Auto-Gain Match compensando {auto_gain_db:+.1f} dB)."
-        )
-    else:
-        spoken = (
-            f"Plugin '{target_inst.name}' em {bus.name}: {status_str} "
-            f"(Auto-Gain Match compensando {auto_gain_db:+.1f} dB)."
-        )
+    spoken = f"Plugin '{target_inst.name}' em {desc}: {status_str}."
 
     state.telemetry.record_event(
         {
@@ -4107,11 +4375,11 @@ def bypass_plugin(req: VstBypassRequest) -> Dict[str, Any]:
             "cursor_ms": state.project.cursor_ms,
             "summary": spoken,
             "details": {
-                "layer": layer.value,
+                "layer": eff_layer.value if hasattr(eff_layer, "value") else str(eff_layer),
                 "plugin_id": target_inst.plugin_id,
                 "instance_id": target_inst.instance_id,
                 "bypassed": target_inst.bypassed,
-                "auto_gain_db": auto_gain_db,
+                "target_type": req.target_type,
             },
         }
     )
@@ -4119,6 +4387,7 @@ def bypass_plugin(req: VstBypassRequest) -> Dict[str, Any]:
     return {
         "status": "ok",
         "ok": True,
+        "instance_id": target_inst.instance_id,
         "bypassed": target_inst.bypassed,
         "auto_gain_db": auto_gain_db,
         "spoken": spoken,
@@ -4290,30 +4559,30 @@ def _sync_voice_fx_chain_from_bus(bus_chain: List[PluginInstance], speaker: Opti
 
 @app.post("/api/vst/remove")
 def remove_plugin_from_layer(req: VstRemovePluginRequest) -> Dict[str, Any]:
-    bus = state.project.stems.get(req.layer)
-    if not bus or not bus.fx_chain:
-        return {"ok": False, "spoken": "Nenhum plugin na cadeia para remover."}
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None or not chain:
+        return {"ok": False, "spoken": f"Nenhum plugin em {desc} para remover."}
 
     target_idx = -1
     if req.instance_id:
-        target_idx = next((i for i, p in enumerate(bus.fx_chain) if p.instance_id == req.instance_id), -1)
+        target_idx = next((i for i, p in enumerate(chain) if p.instance_id == req.instance_id), -1)
     if target_idx < 0 and req.plugin_id:
-        target_idx = next((i for i, p in enumerate(bus.fx_chain) if p.plugin_id == req.plugin_id), -1)
+        target_idx = next((i for i, p in enumerate(chain) if p.plugin_id == req.plugin_id), -1)
     if target_idx < 0:
         return {"ok": False, "spoken": "Plugin não encontrado na cadeia ativa."}
 
-    removed_inst = bus.fx_chain[target_idx]
+    removed_inst = chain[target_idx]
     state.push_undo(f"Remoção do plugin '{removed_inst.name}' da cadeia")
-    bus.fx_chain.pop(target_idx)
+    chain.pop(target_idx)
 
-    target_spk = None
-    if req.layer == StemLayer.VOICES:
-        target_spk = _sync_voice_fx_chain_from_bus(bus.fx_chain, req.speaker)
+    eff_layer = req.layer or StemLayer.VOICES
+    if eff_layer == StemLayer.VOICES and str(req.target_type or "").upper() not in ("MASTER", "BUS", "CHARACTER", "LINE", "EVENT"):
+        _sync_voice_fx_chain_from_bus(chain, req.speaker)
 
     state.audio_engine.invalidate_mix_cache()
     spoken = (
-        f"Plugin '{removed_inst.name}' removido da cadeia ({len(bus.fx_chain)} restante(s))."
-        if bus.fx_chain
+        f"Plugin '{removed_inst.name}' removido da cadeia ({len(chain)} restante(s))."
+        if chain
         else f"Plugin '{removed_inst.name}' removido. Cadeia de efeitos vazia."
     )
     state.telemetry.record_event(
@@ -4324,66 +4593,56 @@ def remove_plugin_from_layer(req: VstRemovePluginRequest) -> Dict[str, Any]:
             "cursor_ms": state.project.cursor_ms,
             "summary": spoken,
             "details": {
-                "layer": req.layer.value,
+                "layer": eff_layer.value if hasattr(eff_layer, "value") else str(eff_layer),
                 "removed_instance_id": removed_inst.instance_id,
                 "removed_plugin_id": removed_inst.plugin_id,
                 "removed_name": removed_inst.name,
-                "remaining_count": len(bus.fx_chain),
-                "speaker": target_spk,
+                "remaining_count": len(chain),
+                "target_type": req.target_type,
             },
         }
     )
     state.auto_save()
-    return {
-        "ok": True,
-        "removed_instance_id": removed_inst.instance_id,
-        "remaining_count": len(bus.fx_chain),
-        "spoken": spoken,
-        "project": state.project.model_dump(),
-    }
+    return {"ok": True, "instance_id": removed_inst.instance_id, "spoken": spoken, "project": state.project.model_dump()}
 
 
 @app.post("/api/vst/reorder")
 def reorder_plugin_in_layer(req: VstReorderPluginRequest) -> Dict[str, Any]:
-    bus = state.project.stems.get(req.layer)
-    if not bus or len(bus.fx_chain) < 2:
-        return {"ok": False, "spoken": "A cadeia precisa de pelo menos 2 plugins para reordenar."}
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None or not chain:
+        return {"ok": False, "spoken": f"Nenhum plugin em {desc} para reordenar."}
 
-    idx = next((i for i, p in enumerate(bus.fx_chain) if p.instance_id == req.instance_id), -1)
+    idx = next((i for i, p in enumerate(chain) if p.instance_id == req.instance_id), -1)
     if idx < 0:
-        return {"ok": False, "spoken": "Plugin não encontrado na cadeia ativa."}
+        return {"ok": False, "spoken": "Plugin não encontrado na cadeia."}
 
-    step = -1 if int(req.direction) < 0 else 1
-    new_idx = idx + step
-    if new_idx < 0:
-        return {"ok": False, "spoken": f"'{bus.fx_chain[idx].name}' já é o primeiro plugin da cadeia (1 de {len(bus.fx_chain)})."}
-    if new_idx >= len(bus.fx_chain):
-        return {"ok": False, "spoken": f"'{bus.fx_chain[idx].name}' já é o último plugin da cadeia ({len(bus.fx_chain)} de {len(bus.fx_chain)})."}
+    new_idx = idx + req.direction
+    if new_idx < 0 or new_idx >= len(chain):
+        return {"ok": False, "spoken": "Não é possível mover o plugin além dos limites da cadeia."}
 
-    inst_name = bus.fx_chain[idx].name
-    state.push_undo(f"Reordenação do plugin '{inst_name}' na cadeia")
-    bus.fx_chain[idx], bus.fx_chain[new_idx] = bus.fx_chain[new_idx], bus.fx_chain[idx]
+    state.push_undo(f"Reordenação do plugin na cadeia {desc}")
+    inst = chain.pop(idx)
+    chain.insert(new_idx, inst)
 
-    target_spk = None
-    if req.layer == StemLayer.VOICES:
-        target_spk = _sync_voice_fx_chain_from_bus(bus.fx_chain, req.speaker)
+    eff_layer = req.layer or StemLayer.VOICES
+    if eff_layer == StemLayer.VOICES and str(req.target_type or "").upper() not in ("MASTER", "BUS", "CHARACTER", "LINE", "EVENT"):
+        _sync_voice_fx_chain_from_bus(chain, req.speaker)
 
     state.audio_engine.invalidate_mix_cache()
-    dir_label = "subiu" if step < 0 else "desceu"
-    spoken = f"Plugin '{inst_name}' {dir_label} para a posição {new_idx + 1} de {len(bus.fx_chain)} na cadeia."
+    spoken = f"Plugin '{inst.name}' movido para a posição {new_idx + 1} de {len(chain)}."
     state.telemetry.record_event(
         {
-            "category": "VST_PLUGIN_REORDERED",
+            "category": "VST_REORDERED",
             "source": "BACKEND",
             "active_panel": req.active_panel,
             "cursor_ms": state.project.cursor_ms,
             "summary": spoken,
             "details": {
-                "layer": req.layer.value,
+                "layer": eff_layer.value if hasattr(eff_layer, "value") else str(eff_layer),
                 "instance_id": req.instance_id,
                 "old_index": idx,
                 "new_index": new_idx,
-                "speaker": target_spk,
+                "target_type": req.target_type,
             },
         }
     )
@@ -4399,10 +4658,11 @@ def reorder_plugin_in_layer(req: VstReorderPluginRequest) -> Dict[str, Any]:
 
 @app.post("/api/vst/reset-param")
 def reset_plugin_param(req: VstResetParamRequest) -> Dict[str, Any]:
-    bus = state.project.stems.get(req.layer)
-    if not bus:
-        return {"ok": False, "spoken": "Camada não encontrada."}
-    target_inst = next((p for p in bus.fx_chain if p.instance_id == req.instance_id), None)
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None or not chain:
+        return {"ok": False, "spoken": f"Nenhum plugin em {desc}."}
+
+    target_inst = next((p for p in chain if p.instance_id == req.instance_id), None)
     if not target_inst:
         return {"ok": False, "spoken": "Plugin não encontrado na cadeia."}
 
@@ -4424,8 +4684,9 @@ def reset_plugin_param(req: VstResetParamRequest) -> Dict[str, Any]:
         target_param.value = def_val
         spoken = f"{target_param.name} restaurado para o padrão ({target_param.value} {target_param.unit}).".strip()
 
-    if req.layer == StemLayer.VOICES:
-        _sync_voice_fx_chain_from_bus(bus.fx_chain, req.speaker)
+    eff_layer = req.layer or StemLayer.VOICES
+    if eff_layer == StemLayer.VOICES and str(req.target_type or "").upper() not in ("MASTER", "BUS", "CHARACTER", "LINE", "EVENT"):
+        _sync_voice_fx_chain_from_bus(chain, req.speaker)
 
     state.audio_engine.invalidate_mix_cache()
     state.telemetry.record_event(
@@ -4436,10 +4697,11 @@ def reset_plugin_param(req: VstResetParamRequest) -> Dict[str, Any]:
             "cursor_ms": state.project.cursor_ms,
             "summary": spoken,
             "details": {
-                "layer": req.layer.value,
+                "layer": eff_layer.value if hasattr(eff_layer, "value") else str(eff_layer),
                 "instance_id": req.instance_id,
                 "param_id": req.param_id,
                 "reset_all": req.reset_all,
+                "target_type": req.target_type,
             },
         }
     )
@@ -4503,26 +4765,21 @@ def _load_all_fx_presets() -> List[Dict[str, Any]]:
         try:
             raw = json.loads(f_path.read_text(encoding="utf-8"))
             if isinstance(raw, list):
-                for item in raw:
-                    if isinstance(item, dict) and item.get("id") and item.get("name"):
-                        item["factory"] = False
-                        presets.append(item)
+                state.project_service.kv_repo.replace_user_fx_presets(raw)
+                f_path.unlink(missing_ok=True)
         except Exception:
             pass
+    for item in state.project_service.kv_repo.list_user_fx_presets():
+        item["factory"] = False
+        presets.append(item)
     return presets
 
 
 def _save_user_fx_presets(user_presets: List[Dict[str, Any]]) -> None:
     f_path = _get_fx_presets_file()
-    if not user_presets:
-        if f_path.exists():
-            try:
-                f_path.unlink()
-            except Exception:
-                pass
-        return
-    f_path.parent.mkdir(parents=True, exist_ok=True)
-    f_path.write_text(json.dumps(user_presets, ensure_ascii=False, indent=2), encoding="utf-8")
+    if f_path.exists():
+        f_path.unlink(missing_ok=True)
+    state.project_service.kv_repo.replace_user_fx_presets(user_presets)
 
 
 @app.get("/api/vst/presets")
@@ -4533,8 +4790,8 @@ def list_vst_chain_presets() -> Dict[str, Any]:
 
 @app.post("/api/vst/presets/save")
 def save_vst_chain_preset(req: VstPresetSaveRequest) -> Dict[str, Any]:
-    bus = state.project.stems.get(req.layer)
-    if not bus or not bus.fx_chain:
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None or not chain:
         return {"ok": False, "spoken": "A cadeia atual está vazia. Adicione pelo menos 1 plugin antes de salvar um preset."}
 
     clean_name = (req.name or "").strip()
@@ -4542,7 +4799,7 @@ def save_vst_chain_preset(req: VstPresetSaveRequest) -> Dict[str, Any]:
         return {"ok": False, "spoken": "Informe um nome para o preset de cadeia."}
 
     serialized_plugins: List[Dict[str, Any]] = []
-    for inst in bus.fx_chain:
+    for inst in chain:
         serialized_plugins.append(
             {
                 "plugin_id": inst.plugin_id,
@@ -4558,7 +4815,7 @@ def save_vst_chain_preset(req: VstPresetSaveRequest) -> Dict[str, Any]:
     new_entry = {
         "id": preset_id,
         "name": clean_name,
-        "description": (req.description or f"{len(serialized_plugins)} plugin(s) salvos de {bus.name}").strip(),
+        "description": (req.description or f"{len(serialized_plugins)} plugin(s) salvos de {desc}").strip(),
         "factory": False,
         "plugins": serialized_plugins,
     }
@@ -4581,8 +4838,8 @@ def save_vst_chain_preset(req: VstPresetSaveRequest) -> Dict[str, Any]:
 
 @app.post("/api/vst/presets/apply")
 def apply_vst_chain_preset(req: VstPresetApplyRequest) -> Dict[str, Any]:
-    bus = state.project.stems.get(req.layer)
-    if not bus:
+    chain, desc = _resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
+    if chain is None:
         return {"ok": False, "spoken": "Camada não encontrada."}
 
     presets = _load_all_fx_presets()
@@ -4606,13 +4863,15 @@ def apply_vst_chain_preset(req: VstPresetApplyRequest) -> Dict[str, Any]:
         new_instances.append(inst)
 
     if req.replace_existing:
-        bus.fx_chain = new_instances
+        chain.clear()
+        chain.extend(new_instances)
     else:
-        bus.fx_chain.extend(new_instances)
+        chain.extend(new_instances)
 
+    eff_layer = req.layer or StemLayer.VOICES
     target_spk = None
-    if req.layer == StemLayer.VOICES:
-        target_spk = _sync_voice_fx_chain_from_bus(bus.fx_chain, req.speaker)
+    if eff_layer == StemLayer.VOICES and str(req.target_type or "").strip().upper() not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "EVENT"):
+        target_spk = _sync_voice_fx_chain_from_bus(chain, req.speaker)
 
     state.audio_engine.invalidate_mix_cache()
     spoken = f"Preset '{target['name']}' aplicado ({len(new_instances)} plugins ativos)."
@@ -4626,7 +4885,8 @@ def apply_vst_chain_preset(req: VstPresetApplyRequest) -> Dict[str, Any]:
             "details": {
                 "preset_id": target["id"],
                 "preset_name": target["name"],
-                "layer": req.layer.value,
+                "layer": eff_layer.value if hasattr(eff_layer, "value") else str(eff_layer),
+                "target_type": req.target_type,
                 "plugin_count": len(new_instances),
                 "speaker": target_spk,
             },
@@ -4686,13 +4946,22 @@ def _recalculate_all_scene_timings(project: ProjectModel) -> None:
     state.audio_engine.invalidate_mix_cache()
 
 
+def _find_act_for_scene(project: ProjectModel, scene_id: Optional[str]) -> Tuple[Any, int]:
+    for act in project.acts:
+        for i, sc in enumerate(act.scenes):
+            if sc.id == scene_id:
+                return act, i
+    return (project.acts[0], -1) if project.acts else (None, -1)
+
+
 @app.post("/api/scenes/create")
 def api_create_scene(req: SceneCreateRequest) -> Dict[str, Any]:
     if not state.project.acts:
         return {"ok": False, "spoken": "Nenhum ato encontrado no projeto."}
-    act = state.project.acts[0]
     anchor_id = req.anchor_scene_id or state.project.selected_scene_id
-    anchor_idx = next((i for i, sc in enumerate(act.scenes) if sc.id == anchor_id), len(act.scenes) - 1)
+    act, anchor_idx = _find_act_for_scene(state.project, anchor_id)
+    if anchor_idx < 0:
+        anchor_idx = max(0, len(act.scenes) - 1)
     pos = "before" if str(req.position or "after").strip().lower() == "before" else "after"
     insert_idx = max(0, anchor_idx if pos == "before" else anchor_idx + 1)
 
@@ -4797,20 +5066,21 @@ def api_split_scene(req: SceneSplitRequest) -> Dict[str, Any]:
     target_line_id = req.line_id or state.project.selected_line_id
     if not state.project.acts:
         return {"ok": False, "spoken": "Nenhum ato disponível."}
-    act = state.project.acts[0]
-
+    act = None
     target_sc_idx = -1
     target_ln_idx = -1
-    for s_idx, sc in enumerate(act.scenes):
-        for l_idx, ln in enumerate(sc.lines):
-            if ln.id == target_line_id:
-                target_sc_idx = s_idx
-                target_ln_idx = l_idx
+    for a in state.project.acts:
+        for s_idx, sc in enumerate(a.scenes):
+            for l_idx, ln in enumerate(sc.lines):
+                if ln.id == target_line_id:
+                    act, target_sc_idx, target_ln_idx = a, s_idx, l_idx
+                    break
+            if target_sc_idx >= 0:
                 break
         if target_sc_idx >= 0:
             break
 
-    if target_sc_idx < 0:
+    if target_sc_idx < 0 or act is None:
         return {"ok": False, "spoken": "Fala atual não encontrada para dividir a cena."}
     src_scene = act.scenes[target_sc_idx]
     if target_ln_idx <= 0:
@@ -4823,6 +5093,8 @@ def api_split_scene(req: SceneSplitRequest) -> Dict[str, Any]:
     lines_stay = src_scene.lines[:target_ln_idx]
     lines_move = src_scene.lines[target_ln_idx:]
     moved_word_ids = {w.id for ln in lines_move for w in ln.words}
+    split_start_ms = lines_move[0].start_ms if lines_move else 0
+    src_scene_start_ms = src_scene.lines[0].start_ms if src_scene.lines else 0
 
     new_sc_id = f"scene-{uuid.uuid4().hex[:6]}"
     new_title = (req.new_scene_title or f"{src_scene.title} (Parte 2)").strip()
@@ -4830,6 +5102,10 @@ def api_split_scene(req: SceneSplitRequest) -> Dict[str, Any]:
     events_move: List[AnchoredEvent] = []
     for ev in src_scene.scene_events:
         if ev.anchor_word_id and ev.anchor_word_id in moved_word_ids:
+            ev.scene_id = new_sc_id
+            events_move.append(ev)
+        elif not ev.anchor_word_id and (src_scene_start_ms + ev.offset_ms) >= split_start_ms:
+            ev.offset_ms = max(0, (src_scene_start_ms + ev.offset_ms) - split_start_ms)
             ev.scene_id = new_sc_id
             events_move.append(ev)
         else:
@@ -4885,11 +5161,10 @@ def api_split_scene(req: SceneSplitRequest) -> Dict[str, Any]:
 
 @app.post("/api/scenes/merge")
 def api_merge_scenes(req: SceneMergeRequest) -> Dict[str, Any]:
-    if not state.project.acts or len(state.project.acts[0].scenes) < 2:
+    src_id = req.scene_id or state.project.selected_scene_id or (state.project.acts[0].scenes[0].id if state.project.acts and state.project.acts[0].scenes else None)
+    act, idx = _find_act_for_scene(state.project, src_id)
+    if act is None or len(act.scenes) < 2:
         return {"ok": False, "spoken": "O projeto precisa ter pelo menos 2 cenas para fundir."}
-    act = state.project.acts[0]
-    src_id = req.scene_id or state.project.selected_scene_id or act.scenes[0].id
-    idx = next((i for i, sc in enumerate(act.scenes) if sc.id == src_id), -1)
     if idx < 0:
         return {"ok": False, "spoken": "Cena não encontrada."}
 
@@ -4906,10 +5181,14 @@ def api_merge_scenes(req: SceneMergeRequest) -> Dict[str, Any]:
     sc_b = act.scenes[second_idx]
 
     state.push_undo(f"Fusão das cenas '{sc_a.title}' e '{sc_b.title}'")
+    sc_a_start = sc_a.lines[0].start_ms if sc_a.lines else 0
+    sc_b_start = sc_b.lines[0].start_ms if sc_b.lines else (sc_a.lines[-1].end_ms if sc_a.lines else sc_a_start)
     for ev in sc_b.scene_events:
         ev.scene_id = sc_a.id
-        if ev.anchor_word_id is None and sc_b.lines and sc_b.lines[0].words:
-            ev.anchor_word_id = sc_b.lines[0].words[0].id
+        if ev.anchor_word_id is None:
+            ev.offset_ms = max(0, (sc_b_start - sc_a_start) + int(ev.offset_ms or 0))
+            if sc_b.lines and sc_b.lines[0].words:
+                ev.anchor_word_id = sc_b.lines[0].words[0].id
         sc_a.scene_events.append(ev)
     sc_a.lines.extend(sc_b.lines)
     act.scenes.pop(second_idx)
@@ -4933,10 +5212,9 @@ def api_merge_scenes(req: SceneMergeRequest) -> Dict[str, Any]:
 
 @app.post("/api/scenes/reorder")
 def api_reorder_scene(req: SceneReorderRequest) -> Dict[str, Any]:
-    if not state.project.acts or len(state.project.acts[0].scenes) < 2:
+    act, idx = _find_act_for_scene(state.project, req.scene_id)
+    if act is None or len(act.scenes) < 2:
         return {"ok": False, "spoken": "O projeto precisa ter pelo menos 2 cenas para reordenar."}
-    act = state.project.acts[0]
-    idx = next((i for i, sc in enumerate(act.scenes) if sc.id == req.scene_id), -1)
     if idx < 0:
         return {"ok": False, "spoken": "Cena não encontrada."}
 
@@ -4970,10 +5248,9 @@ def api_reorder_scene(req: SceneReorderRequest) -> Dict[str, Any]:
 
 @app.post("/api/scenes/delete")
 def api_delete_scene(req: SceneDeleteRequest) -> Dict[str, Any]:
-    if not state.project.acts or len(state.project.acts[0].scenes) <= 1:
+    act, idx = _find_act_for_scene(state.project, req.scene_id)
+    if act is None or len(act.scenes) <= 1:
         return {"ok": False, "spoken": "Não é possível excluir a única cena do projeto."}
-    act = state.project.acts[0]
-    idx = next((i for i, sc in enumerate(act.scenes) if sc.id == req.scene_id), -1)
     if idx < 0:
         return {"ok": False, "spoken": "Cena não encontrada."}
 
@@ -5006,34 +5283,29 @@ def api_delete_scene(req: SceneDeleteRequest) -> Dict[str, Any]:
 
 @app.post("/api/command")
 def run_natural_command(req: CommandRequest) -> Dict[str, Any]:
-    state.push_undo(f"Comando da paleta: {req.command}")
+    cmd_norm = _strip_audio_tags_str(req.command).strip().lstrip("/").strip().lower()
+    readonly_or_self_undo_prefixes = (
+        "ajuda", "help", "versao", "version", "sobre", "projetos", "status", "inspecionar",
+        "telemetria", "marcar bug", "cena nova", "nova cena", "cena dividir", "dividir cena",
+        "cena fundir", "fundir cena", "biblioteca", "pasta sfx", "consolidar",
+        "limpar orfaos", "purgar orfaos", "abrir", "novo", "restaurar", "listar",
+    )
+    readonly_prefixes = (
+        "ajuda", "help", "versao", "version", "sobre", "projetos", "status",
+        "inspecionar", "telemetria", "marcar bug", "listar",
+    )
+    is_readonly = bool(cmd_norm and any(cmd_norm.startswith(p) for p in readonly_prefixes))
+    pushed_undo = False
+    if cmd_norm and not any(cmd_norm.startswith(p) for p in readonly_or_self_undo_prefixes):
+        state.push_undo(f"Comando da paleta: {req.command}")
+        pushed_undo = True
     res = state.cmd_parser.execute(req.command, state.project)
-    if res.get("action") in (
-        "SFX_ANCHORED",
-        "RIPPLE_CUT",
-        "SPATIAL_PRESET_APPLIED",
-        "DUCKING_UPDATED",
-        "NORMALIZE_LUFS",
-        "ELEVENLABS_CAST",
-        "ELEVENLABS_GENERATE",
-        "BATCH_CLEANUP",
-        "EQ_UPDATED",
-        "AMBIENCE_SET",
-        "MUSIC_SET",
-        "VOICE_LAYER_ADDED",
-        "VOICE_TAKE_GENERATED",
-        "OVERDUB_RECORD_START",
-        "OVERDUB_RECORD_STOP",
-        "VOICE_TRACK_REMOVED",
-        "CHORUS_ALIGNED",
-        "VOLUME_ADJUSTED",
-        "TIMING_ADJUSTED",
-        "SCENE_CREATED",
-        "SCENE_SPLIT",
-        "SCENE_MERGED",
-        "STEM_UPDATED",
-        "VST_PRESET_APPLIED",
-    ):
+    if not res.get("ok", True) and pushed_undo:
+        with state._lock:
+            if state.undo_stack:
+                state.undo_stack.pop()
+                state._sync_undo_redo_to_sqlite()
+    if res.get("ok", True) and not is_readonly and res.get("action") not in ("READONLY", "INFO", "HELP", None):
         state.auto_save()
     state.telemetry.record_event(
         {

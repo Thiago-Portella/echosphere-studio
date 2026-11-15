@@ -11,14 +11,10 @@ client = TestClient(app)
 
 
 def _cleanup_test_artifacts(slugs: list[str]) -> None:
-    projects_dir = BASE_DIR / "projects"
-    backups_dir = BASE_DIR / "data" / "autosave_backups"
     for slug in slugs:
-        for f in projects_dir.glob(f"{slug}*.echo.json"):
-            f.unlink(missing_ok=True)
-        b_dir = backups_dir / slug
-        if b_dir.exists():
-            shutil.rmtree(b_dir, ignore_errors=True)
+        loaded = state.project_service.project_repo.load_project(slug)
+        if loaded is not None:
+            state.project_service.project_repo.delete_project(loaded[0].id)
     client.post("/api/projects/open", json={"filename": "demo"})
     state.project_service._prune_orphan_backups()
 
@@ -28,12 +24,12 @@ def test_autosave_modes_cycling_status_and_silent_cursor_sync() -> None:
     _cleanup_test_artifacts([slug])
     client.post("/agent/diagnostic/toggle", json={"enabled": True, "reason": "Teste de Auto-Save e Backups"})
     try:
-        # 1. Cria novo projeto salvo em disco
+        # 1. Cria novo projeto salvo no banco SQLite
         res_new = client.post("/api/projects/new", json={"title": "Teste Autosave Ciclo Cursor"})
         assert res_new.status_code == 200
         assert res_new.json()["ok"] is True
-        proj_file = BASE_DIR / "projects" / f"{slug}.echo.json"
-        assert proj_file.exists()
+        loaded_initial = state.project_service.project_repo.load_project(slug)
+        assert loaded_initial is not None
 
         # 2. Consulta status inicial do auto-save (IMMEDIATE por padrão)
         st_res = client.get("/api/projects/autosave/status")
@@ -79,14 +75,16 @@ def test_autosave_modes_cycling_status_and_silent_cursor_sync() -> None:
         assert sync_data["spoken"] == ""
         assert len(state.undo_stack) == undo_before
 
-        # Verifica que o arquivo em disco reflete cursor_ms e preferências
-        disk_payload = json.loads(proj_file.read_text(encoding="utf-8"))
+        # Verifica que o registro no banco SQLite reflete cursor_ms e preferências
+        loaded_sync = state.project_service.project_repo.load_project(slug)
+        assert loaded_sync is not None
+        disk_payload = loaded_sync[0].model_dump()
         assert disk_payload["cursor_ms"] == 1450
         assert disk_payload["settings"]["smart_ducking_announcements"] is False
         assert disk_payload["settings"]["web_speech_fallback"] is True
         assert disk_payload["settings"]["earcons_enabled"] is False
 
-        # 5. Desativa auto-save (modo OFF) e verifica que mutações não sobrescrevem o disco automaticamente
+        # 5. Desativa auto-save (modo OFF) e verifica que mutações não sobrescrevem o banco automaticamente
         off_res = client.post("/api/projects/autosave/config", json={"mode": "OFF", "active_panel": "SETTINGS"})
         assert off_res.status_code == 200
         assert off_res.json()["enabled"] is False
@@ -96,7 +94,9 @@ def test_autosave_modes_cycling_status_and_silent_cursor_sync() -> None:
             json={"line_id": "line-1", "text": "Texto apenas em memória sem auto-save.", "synthesize_now": False},
         )
         assert upd_res.status_code == 200
-        disk_after_off = proj_file.read_text(encoding="utf-8")
+        loaded_off = state.project_service.project_repo.load_project(slug)
+        assert loaded_off is not None
+        disk_after_off = loaded_off[0].model_dump_json()
         assert "Texto apenas em memória sem auto-save." not in disk_after_off
 
         # E o autosave-state também respeita auto_save_enabled=False
@@ -104,11 +104,13 @@ def test_autosave_modes_cycling_status_and_silent_cursor_sync() -> None:
         assert sync_off.status_code == 200
         assert sync_off.json()["saved"] is False
 
-        # 6. Reativa auto-save contínuo: deve persistir imediatamente o estado atual em disco
+        # 6. Reativa auto-save contínuo: deve persistir imediatamente o estado atual no banco
         on_res = client.post("/api/projects/autosave/config", json={"mode": "IMMEDIATE", "active_panel": "SETTINGS"})
         assert on_res.status_code == 200
         assert on_res.json()["enabled"] is True
-        disk_after_on = proj_file.read_text(encoding="utf-8")
+        loaded_on = state.project_service.project_repo.load_project(slug)
+        assert loaded_on is not None
+        disk_after_on = loaded_on[0].model_dump_json()
         assert "Texto apenas em memória sem auto-save." in disk_after_on
     finally:
         client.post("/agent/diagnostic/toggle", json={"enabled": False, "reason": "Fim do teste"})

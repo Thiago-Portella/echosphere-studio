@@ -1,3 +1,4 @@
+# Role: policy
 """
 Migração de campos legados de projetos `.echo.json`.
 

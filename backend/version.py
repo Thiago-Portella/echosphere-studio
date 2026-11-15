@@ -1,3 +1,4 @@
+# Role: value
 """Fonte Única de Verdade de Versão e Resolução de Diretórios do Echosphere Studio.
 
 Regras de Versionamento Semântico (SemVer — MAJOR.MINOR.PATCH):
@@ -17,9 +18,9 @@ from pathlib import Path
 from typing import Any, Dict, Tuple
 
 APP_NAME: str = "Echosphere Studio"
-APP_VERSION: str = "1.0.1"
+APP_VERSION: str = "1.10.3"
 __version__: str = APP_VERSION
-BUILD_DATE: str = "2026-11-05"
+BUILD_DATE: str = "2026-11-15"
 
 
 def parse_semver(version_str: str = APP_VERSION) -> Tuple[int, int, int, int]:

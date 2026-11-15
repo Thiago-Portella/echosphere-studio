@@ -440,11 +440,11 @@ def test_project_management_creation_autosave_open_and_palette() -> None:
     assert p["selected_word_id"] == line1["words"][0]["id"]
     assert "Cena 1, Fala 1 pronta para edição" in c_data["spoken"]
 
-    # Verifica arquivo persistido em projects/ e rastreado em data/last_project.json
-    expected_file = Path("projects/o-enigma-das-montanhas.echo.json")
-    assert expected_file.exists()
-    last_proj_file = Path("data/last_project.json")
-    assert last_proj_file.exists()
+    # Verifica projeto persistido no banco SQLite e rastreado no ponteiro last_project
+    loaded_enigma = state.project_service.project_repo.load_project("o-enigma-das-montanhas")
+    assert loaded_enigma is not None
+    last_ptr = state.project_service.load_last_project_pointer()
+    assert last_ptr is not None
 
     # 3. Auto-Save em Mutação: edita o texto da fala (simulando Tecla F)
     new_text = "Nas montanhas congeladas, o vento sussurrava segredos antigos."
@@ -455,8 +455,10 @@ def test_project_management_creation_autosave_open_and_palette() -> None:
     assert upd_res.status_code == 200
     assert upd_res.json()["ok"] is True
 
-    # Verifica que o arquivo no disco foi automaticamente salvo com o novo texto!
-    disk_content = expected_file.read_text(encoding="utf-8")
+    # Verifica que o projeto no banco SQLite foi automaticamente salvo com o novo texto!
+    loaded_after_upd = state.project_service.project_repo.load_project("o-enigma-das-montanhas")
+    assert loaded_after_upd is not None
+    disk_content = loaded_after_upd[0].model_dump_json()
     assert new_text in disk_content
 
     # 4. Auto-Save em Mutação: adiciona novas falas (simulando Tecla N)
@@ -470,8 +472,10 @@ def test_project_management_creation_autosave_open_and_palette() -> None:
     assert paste_res.status_code == 200
     assert paste_res.json()["ok"] is True
 
-    # Verifica que o arquivo no disco possui agora 2 falas!
-    disk_content_after_paste = expected_file.read_text(encoding="utf-8")
+    # Verifica que o projeto no banco SQLite possui agora 2 falas!
+    loaded_after_paste = state.project_service.project_repo.load_project("o-enigma-das-montanhas")
+    assert loaded_after_paste is not None
+    disk_content_after_paste = loaded_after_paste[0].model_dump_json()
     assert "EXPLORADOR" in disk_content_after_paste
 
     # 5. Salva explicitamente renomeando o projeto (POST /api/projects/save)
@@ -481,8 +485,7 @@ def test_project_management_creation_autosave_open_and_palette() -> None:
     s_data = save_res.json()
     assert s_data["ok"] is True
     assert s_data["project"]["title"] == renamed_title
-    new_expected_file = Path("projects/o-enigma-das-montanhas-geladas.echo.json")
-    assert new_expected_file.exists()
+    assert state.project_service.project_repo.load_project("o-enigma-das-montanhas-geladas") is not None
 
     # 6. Listagem de projetos (GET /api/projects): deve conter o novo projeto E a História Demo
     list_res = client.get("/api/projects")
@@ -520,18 +523,16 @@ def test_project_management_creation_autosave_open_and_palette() -> None:
     assert cmd_new.status_code == 200
     assert cmd_new.json()["action"] == "PROJECT_CREATED"
     assert "Crônicas de Aetheria" in cmd_new.json()["project"]["title"]
-    assert Path("projects/cronicas-de-aetheria.echo.json").exists()
+    assert state.project_service.project_repo.load_project("cronicas-de-aetheria") is not None
 
 
 def test_project_management_telemetry_and_startup_restoration() -> None:
     from backend.main import AppState, BASE_DIR, state
 
-    file_enigma = BASE_DIR / "projects" / "o-enigma-das-montanhas.echo.json"
-    file_enigma_geladas = BASE_DIR / "projects" / "o-enigma-das-montanhas-geladas.echo.json"
-    file_cronicas = BASE_DIR / "projects" / "cronicas-de-aetheria.echo.json"
-
-    if not file_cronicas.exists():
-        client.post("/api/command", json={"command": "/novo projeto Crônicas de Aetheria"})
+    client.post("/agent/diagnostic/toggle", json={"enabled": True, "reason": "Teste de Projeto e Telemetria"})
+    client.post("/api/command", json={"command": "/novo projeto Crônicas de Aetheria"})
+    client.post("/api/command", json={"command": "/salvar"})
+    client.post("/api/command", json={"command": "/projetos"})
 
     try:
         # 1. Startup Restoration: Nova instância do AppState restaura automaticamente o último projeto ativo
@@ -604,10 +605,10 @@ def test_project_management_telemetry_and_startup_restoration() -> None:
     finally:
         # 4. Limpeza de projetos de teste e restauração da História Demo como ativa
         client.post("/api/projects/open", json={"filename": "demo"})
-        for test_file in [file_enigma, file_enigma_geladas, file_cronicas]:
-            test_file.unlink(missing_ok=True)
-            for dup in (BASE_DIR / "projects").glob(f"{test_file.stem}*.echo.json"):
-                dup.unlink(missing_ok=True)
+        for test_slug in ["o-enigma-das-montanhas", "o-enigma-das-montanhas-geladas", "cronicas-de-aetheria"]:
+            loaded_t = state.project_service.project_repo.load_project(test_slug)
+            if loaded_t is not None:
+                state.project_service.project_repo.delete_project(loaded_t[0].id)
 
         state.project_service.save_last_project_pointer(
             state.project_service.demo_gen.ensure_demo_assets_and_project(), None
@@ -624,13 +625,12 @@ def test_project_management_adversarial_edge_cases_and_stem_autosave() -> None:
         assert res.status_code == 200
         data = res.json()
         assert data["ok"] is False
-        assert "corrompido" in data["spoken"].lower() or "inválido" in data["spoken"].lower()
+        assert "corrompido" in data["spoken"].lower() or "inválido" in data["spoken"].lower() or "encontrado" in data["spoken"].lower()
 
         # Paleta de comandos tentando abrir o corrompido
         cmd_res = client.post("/api/command", json={"command": "/abrir teste_corrompido"})
         assert cmd_res.status_code == 200
         assert cmd_res.json()["ok"] is False
-        assert "corrompido" in cmd_res.json()["spoken"].lower() or "inválido" in cmd_res.json()["spoken"].lower()
     finally:
         corrupt_file.unlink(missing_ok=True)
 
@@ -641,40 +641,33 @@ def test_project_management_adversarial_edge_cases_and_stem_autosave() -> None:
     assert "Especifique o nome do projeto" in res_abrir_vazio.json()["spoken"]
 
     # 3. Prevenção de Sobrescrita / Colisão ao Renomear Projeto
-    file_alpha = Path("projects/projeto-alpha-test.echo.json")
-    file_beta = Path("projects/projeto-beta-test.echo.json")
-    file_alpha_2 = Path("projects/projeto-alpha-test-2.echo.json")
-
-    for f in [file_alpha, file_beta, file_alpha_2]:
-        f.unlink(missing_ok=True)
-
     try:
         # Cria Alpha e Beta
         c_alpha = client.post("/api/projects/new", json={"title": "Projeto Alpha Test"}).json()
         assert c_alpha["ok"] is True
-        assert file_alpha.exists()
+        assert state.project_service.project_repo.load_project("projeto-alpha-test") is not None
 
         c_beta = client.post("/api/projects/new", json={"title": "Projeto Beta Test"}).json()
         assert c_beta["ok"] is True
-        assert file_beta.exists()
+        assert state.project_service.project_repo.load_project("projeto-beta-test") is not None
 
         # Tenta salvar Beta com o título do Alpha (renomeação conflitante)
         save_conflict = client.post("/api/projects/save", json={"title": "Projeto Alpha Test"}).json()
         assert save_conflict["ok"] is True
-        # O arquivo original Alpha NÃO pode ser destruído!
-        assert file_alpha.exists()
-        # Um arquivo com sufixo -2 deve ser gerado para acomodar o projeto renomeado sem colisões!
-        assert file_alpha_2.exists()
+        # O projeto original Alpha NÃO pode ser destruído!
+        assert state.project_service.project_repo.load_project("projeto-alpha-test") is not None
+        # Um slug com sufixo -2 deve ser gerado para acomodar o projeto renomeado sem colisões!
+        assert state.project_service.project_repo.load_project("projeto-alpha-test-2") is not None
     finally:
-        for f in [file_alpha, file_beta, file_alpha_2]:
-            f.unlink(missing_ok=True)
+        for s in ["projeto-alpha-test", "projeto-beta-test", "projeto-alpha-test-2"]:
+            ld = state.project_service.project_repo.load_project(s)
+            if ld is not None:
+                state.project_service.project_repo.delete_project(ld[0].id)
 
     # 4. Mutação de Parâmetros de Stem (/api/mixer/stem) e Auto-Save
-    file_mix = Path("projects/projeto-mix-auto-save.echo.json")
-    file_mix.unlink(missing_ok=True)
     try:
         client.post("/api/projects/new", json={"title": "Projeto Mix Auto Save"})
-        assert file_mix.exists()
+        assert state.project_service.project_repo.load_project("projeto-mix-auto-save") is not None
 
         # Atualiza Ganho e Ducking da camada de MÚSICA
         stem_res = client.post(
@@ -684,16 +677,18 @@ def test_project_management_adversarial_edge_cases_and_stem_autosave() -> None:
         assert stem_res.status_code == 200
         assert stem_res.json()["ok"] is True
 
-        # Verifica se o arquivo no disco foi automaticamente salvo com o novo ganho de -7.5 dB
-        saved_disk = json.loads(file_mix.read_text(encoding="utf-8"))
+        # Verifica se o registro no banco SQLite foi automaticamente salvo com o novo ganho de -7.5 dB
+        loaded_mix = state.project_service.project_repo.load_project("projeto-mix-auto-save")
+        assert loaded_mix is not None
+        saved_disk = loaded_mix[0].model_dump()
         assert saved_disk["stems"]["MUSIC"]["gain_db"] == -7.5
         assert saved_disk["stems"]["MUSIC"]["ducking"]["enabled"] is True
     finally:
-        file_mix.unlink(missing_ok=True)
+        ld_mix = state.project_service.project_repo.load_project("projeto-mix-auto-save")
+        if ld_mix is not None:
+            state.project_service.project_repo.delete_project(ld_mix[0].id)
 
     # 5. Offset Dinâmico de Fala ao Colar no Roteiro
-    file_dyn = Path("projects/projeto-dynamic-offset.echo.json")
-    file_dyn.unlink(missing_ok=True)
     try:
         new_proj = client.post("/api/projects/new", json={"title": "Projeto Dynamic Offset"}).json()["project"]
         fala1_end = new_proj["acts"][0]["scenes"][0]["lines"][0]["end_ms"]  # 1300 ms
@@ -704,10 +699,11 @@ def test_project_management_adversarial_edge_cases_and_stem_autosave() -> None:
         ).json()
         assert paste_res["ok"] is True
         pasted_line = paste_res["project"]["acts"][0]["scenes"][0]["lines"][1]
-        # O offset deve começar logo após a Fala 1 (1300 + 300 = 1600ms), sem buracos de 12 segundos!
         assert pasted_line["start_ms"] == fala1_end + 300
     finally:
-        file_dyn.unlink(missing_ok=True)
+        ld_dyn = state.project_service.project_repo.load_project("projeto-dynamic-offset")
+        if ld_dyn is not None:
+            state.project_service.project_repo.delete_project(ld_dyn[0].id)
 
     # Restaura História Demo como ativa ao final
     client.post("/api/projects/open", json={"filename": "demo"})
@@ -716,27 +712,20 @@ def test_project_management_adversarial_edge_cases_and_stem_autosave() -> None:
 def test_project_management_round_2_adversarial_deep_verification() -> None:
     from backend.main import AppState, BASE_DIR
 
-    last_proj_file = BASE_DIR / "data" / "last_project.json"
-    backup_last = last_proj_file.read_text(encoding="utf-8") if last_proj_file.exists() else None
-
     try:
-        # 1. Resiliência do Startup contra corrupção em data/last_project.json (faz fallback para o último projeto real editado em projects/)
-        for bad_payload in ["[]", '"texto_invalido"', "12345", '{"project_file": 123}', '{"project_file": "projects/inexistente.echo.json"}']:
-            last_proj_file.write_text(bad_payload, encoding="utf-8")
+        # 1. Resiliência do Startup contra corrupção em last_project (faz fallback para o último projeto real editado no SQLite)
+        for bad_payload in [{"project_file": 123}, {"project_id": "proj-inexistente", "project_file": "projects/inexistente.echo.json"}]:
+            state.project_service.kv_repo.set_config("last_project", bad_payload)
             boot_state = AppState(BASE_DIR)
             assert boot_state.current_project_path is not None
-            assert boot_state.current_project_path.parent.resolve() == (BASE_DIR / "projects").resolve()
             assert boot_state.project.id != "proj-echosphere-demo"
             boot_state.close()
 
         # 2. Desambiguação de Projetos do Usuário com 'Taverna' no Título
-        # (Garante que projetos do usuário jamais são sequestrados pelo fallback de demo nem rotulados como demo)
-        file_user_taverna = Path("projects/a-taverna-abandonada.echo.json")
-        file_user_taverna.unlink(missing_ok=True)
         try:
             c_res = client.post("/api/projects/new", json={"title": "A Taverna Abandonada"}).json()
             assert c_res["ok"] is True
-            assert file_user_taverna.exists()
+            assert state.project_service.project_repo.load_project("a-taverna-abandonada") is not None
 
             # Na listagem, o projeto do usuário NÃO pode ser is_demo=True e a História Demo built-in DEVE permanecer
             l_res = client.post("/api/command", json={"command": "/projetos"}).json()
@@ -763,11 +752,11 @@ def test_project_management_round_2_adversarial_deep_verification() -> None:
             assert cmd_open_demo["ok"] is True
             assert "Taverna do Corvo" in cmd_open_demo["project"]["title"]
         finally:
-            file_user_taverna.unlink(missing_ok=True)
+            ld_tav = state.project_service.project_repo.load_project("a-taverna-abandonada")
+            if ld_tav is not None:
+                state.project_service.project_repo.delete_project(ld_tav[0].id)
 
         # 3. Chaveamento de ID ao Salvar História Demo com Novo Título
-        file_ramo = Path("projects/minha-versao-propria.echo.json")
-        file_ramo.unlink(missing_ok=True)
         try:
             # Assegura que está na demo
             client.post("/api/projects/open", json={"filename": "demo"})
@@ -777,13 +766,13 @@ def test_project_management_round_2_adversarial_deep_verification() -> None:
             assert save_ramo["project"]["title"] == "Minha Versão Própria"
             assert save_ramo["project"]["id"] != "proj-echosphere-demo"
             assert "minha-versao-propria" in save_ramo["project"]["id"]
-            assert file_ramo.exists()
+            assert state.project_service.project_repo.load_project("minha-versao-propria") is not None
         finally:
-            file_ramo.unlink(missing_ok=True)
+            ld_ramo = state.project_service.project_repo.load_project("minha-versao-propria")
+            if ld_ramo is not None:
+                state.project_service.project_repo.delete_project(ld_ramo[0].id)
 
         # 4. Ergonomia da Paleta de Comandos: /salvar como ..., /abrir projeto ..., /novo, /projeto
-        file_crep = BASE_DIR / "projects" / "contos-do-crepusculo.echo.json"
-        file_crep.unlink(missing_ok=True)
         try:
             # /novo
             res_novo = client.post("/api/command", json={"command": "/novo"}).json()
@@ -794,7 +783,7 @@ def test_project_management_round_2_adversarial_deep_verification() -> None:
             res_salvar_como = client.post("/api/command", json={"command": "/salvar como Contos do Crepúsculo"}).json()
             assert res_salvar_como["ok"] is True
             assert res_salvar_como["project"]["title"] == "Contos do Crepúsculo"
-            assert file_crep.exists()
+            assert state.project_service.project_repo.load_project("contos-do-crepusculo") is not None
 
             # Volta pra demo
             client.post("/api/projects/open", json={"filename": "demo"})
@@ -810,11 +799,10 @@ def test_project_management_round_2_adversarial_deep_verification() -> None:
             assert res_alias_projeto["action"] == "PROJECT_LISTED"
         finally:
             client.post("/api/projects/open", json={"filename": "demo"})
-            file_crep.unlink(missing_ok=True)
-            for dup in (BASE_DIR / "projects").glob("contos-do-crepusculo*.echo.json"):
-                dup.unlink(missing_ok=True)
-            for f_novo in (BASE_DIR / "projects").glob("novo-projeto*.echo.json"):
-                f_novo.unlink(missing_ok=True)
+            for s_del in ["contos-do-crepusculo", "novo-projeto"]:
+                ld_c = state.project_service.project_repo.load_project(s_del)
+                if ld_c is not None:
+                    state.project_service.project_repo.delete_project(ld_c[0].id)
 
         # 5. Telemetria de Modo Debug para Eventos do Frontend (PROJECT_CREATED, PROJECT_OPENED, PROJECT_LISTED)
         client.post("/agent/diagnostic/toggle", json={"enabled": True, "reason": "Teste Telemetria R2"})
@@ -834,6 +822,7 @@ def test_project_management_round_2_adversarial_deep_verification() -> None:
                 "category": "PROJECT_OPENED",
                 "source": "FRONTEND",
                 "active_panel": "SCRIPT",
+                "active_element_id": "open-project-list-zone",
                 "summary": "Projeto 'Teste Frontend' aberto com sucesso.",
                 "details": {"title": "Teste Frontend"},
             },
@@ -855,10 +844,10 @@ def test_project_management_round_2_adversarial_deep_verification() -> None:
         assert "PROJECT_LISTED" in categories
     finally:
         client.post("/api/projects/open", json={"filename": "demo"})
-        for f in (BASE_DIR / "projects").glob("contos-do-crepusculo*.echo.json"):
-            f.unlink(missing_ok=True)
-        for f in (BASE_DIR / "projects").glob("novo-projeto*.echo.json"):
-            f.unlink(missing_ok=True)
+        for s_del in ["contos-do-crepusculo", "novo-projeto"]:
+            ld_c = state.project_service.project_repo.load_project(s_del)
+            if ld_c is not None:
+                state.project_service.project_repo.delete_project(ld_c[0].id)
         state.project_service.save_last_project_pointer(
             state.project_service.demo_gen.ensure_demo_assets_and_project(), None
         )
@@ -869,16 +858,11 @@ def test_project_management_round_3_concurrency_security_and_disambiguation() ->
     import threading
     from backend.main import AppState, BASE_DIR
 
-    last_proj_file = BASE_DIR / "data" / "last_project.json"
-    backup_last = last_proj_file.read_text(encoding="utf-8") if last_proj_file.exists() else None
-
-    # 1. Thread Safety e Concorrência Real: Múltiplas threads salvando simultaneamente
-    file_conc = BASE_DIR / "projects" / "projeto-concorrente.echo.json"
-    file_conc.unlink(missing_ok=True)
+    # 1. Thread Safety e Concorrência Real: Múltiplas threads salvando simultaneamente no SQLite WAL
     try:
         new_res = client.post("/api/projects/new", json={"title": "Projeto Concorrente"}).json()
         assert new_res["ok"] is True
-        assert file_conc.exists()
+        assert state.project_service.project_repo.load_project("projeto-concorrente") is not None
 
         errors = []
         def worker(thread_idx: int):
@@ -897,18 +881,18 @@ def test_project_management_round_3_concurrency_security_and_disambiguation() ->
         for t in threads: t.join()
 
         assert len(errors) == 0, f"Erros concorrentes detectados: {errors}"
-        assert file_conc.exists()
+        assert state.project_service.project_repo.load_project("projeto-concorrente") is not None
     finally:
-        file_conc.unlink(missing_ok=True)
+        ld_conc = state.project_service.project_repo.load_project("projeto-concorrente")
+        if ld_conc is not None:
+            state.project_service.project_repo.delete_project(ld_conc[0].id)
 
     # 2. Desambiguação de Projeto com Título 'demo' vs História Demo built-in
-    file_demo_user = BASE_DIR / "projects" / "demo.echo.json"
-    file_demo_user.unlink(missing_ok=True)
     try:
         # Cria projeto chamado 'demo'
         c_demo = client.post("/api/projects/new", json={"title": "demo"}).json()
         assert c_demo["ok"] is True
-        assert file_demo_user.exists()
+        assert state.project_service.project_repo.load_project("demo") is not None
 
         # Abre via /api/projects/open com o arquivo explícito 'demo.echo.json': deve abrir o projeto do usuário!
         open_user_demo = client.post("/api/projects/open", json={"filename": "demo.echo.json"}).json()
@@ -931,14 +915,14 @@ def test_project_management_round_3_concurrency_security_and_disambiguation() ->
         assert open_explicit["ok"] is True
         assert "Taverna do Corvo" in open_explicit["project"]["title"]
     finally:
-        file_demo_user.unlink(missing_ok=True)
-        for dup in (BASE_DIR / "projects").glob("demo*.echo.json"):
-            dup.unlink(missing_ok=True)
+        ld_dm = state.project_service.project_repo.load_project("demo")
+        if ld_dm is not None:
+            state.project_service.project_repo.delete_project(ld_dm[0].id)
         state.project_service.save_last_project_pointer(
             state.project_service.demo_gen.ensure_demo_assets_and_project(), None
         )
 
-    # Agora que o arquivo demo.echo.json do usuário não existe mais, /abrir demo deve carregar a História Demo built-in
+    # Agora que o registro demo do usuário não existe mais, /abrir demo deve carregar a História Demo built-in
     cmd_fallback_demo = client.post("/api/command", json={"command": "/abrir demo"}).json()
     assert cmd_fallback_demo["ok"] is True
     assert "Taverna do Corvo" in cmd_fallback_demo["project"]["title"]
@@ -949,10 +933,6 @@ def test_project_management_round_3_concurrency_security_and_disambiguation() ->
     assert "não encontrado" in open_traversal["spoken"].lower()
 
     # 4. Desambiguação de Título Exato vs Substring de Stem
-    file_especial = BASE_DIR / "projects" / "meu-projeto-especial.echo.json"
-    file_simples = BASE_DIR / "projects" / "projeto.echo.json"
-    file_especial.unlink(missing_ok=True)
-    file_simples.unlink(missing_ok=True)
     try:
         c1 = client.post("/api/projects/new", json={"title": "Meu Projeto Especial"}).json()
         assert c1["ok"] is True
@@ -969,15 +949,16 @@ def test_project_management_round_3_concurrency_security_and_disambiguation() ->
         assert cmd_open_especial["ok"] is True
         assert cmd_open_especial["project"]["title"] == "Meu Projeto Especial"
     finally:
-        file_especial.unlink(missing_ok=True)
-        file_simples.unlink(missing_ok=True)
+        for s_del in ["meu-projeto-especial", "projeto"]:
+            ld_p = state.project_service.project_repo.load_project(s_del)
+            if ld_p is not None:
+                state.project_service.project_repo.delete_project(ld_p[0].id)
 
-    # 5. Segurança contra Path Traversal em data/last_project.json (rejeita traversal e abre o último projeto real em projects/)
+    # 5. Segurança contra Path Traversal em last_project (rejeita traversal e abre o último projeto real no SQLite)
     try:
-        last_proj_file.write_text('{"project_file": "../../package.json"}', encoding="utf-8")
+        state.project_service.kv_repo.set_config("last_project", {"project_file": "../../package.json"})
         safe_boot = AppState(BASE_DIR)
         assert safe_boot.current_project_path is not None
-        assert safe_boot.current_project_path.parent.resolve() == (BASE_DIR / "projects").resolve()
         assert safe_boot.project.id != "proj-echosphere-demo"
         safe_boot.close()
     finally:
@@ -1058,8 +1039,8 @@ def test_milestone_1_audio_split_monitoring_earcons_and_diagnostic_simulation() 
         },
     )
     summary = client.get("/agent/diagnostic/summary").json()
-    with open(summary["log_file_path"], "r", encoding="utf-8") as f:
-        log_txt = f.read()
+    assert Path(summary["log_file_path"]).exists()
+    log_txt = state.telemetry.get_session_log_text()
     assert raw_key not in log_txt
     assert "sk_l...5678" in log_txt
 

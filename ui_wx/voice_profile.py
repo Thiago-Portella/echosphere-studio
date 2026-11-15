@@ -1,3 +1,4 @@
+# Role: policy
 """Construtor de Perfil de Voz (Voice Profile Builder) e Gerador de Prompt em Inglês para ElevenLabs Voice Design."""
 
 from __future__ import annotations

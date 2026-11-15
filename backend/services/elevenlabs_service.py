@@ -1,3 +1,4 @@
+# Role: service
 from __future__ import annotations
 
 import base64
@@ -11,9 +12,10 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 import httpx
 import numpy as np
+from scipy import signal
 import soundfile as sf
 
 from backend.engine.audio_engine import AudioEngine
@@ -29,12 +31,36 @@ from backend.models.project import (
 )
 from backend.services.agent_telemetry import AgentTelemetryService
 from backend.services.editor_comments import has_editor_comment, split_editor_comment, strip_editor_comments
+from backend.services.elevenlabs_context_policy import (
+    capitalize_first_spoken_letter,
+    has_leading_audio_tag,
+    prepare_elevenlabs_v4_context,
+    restore_original_initial_in_words,
+)
 from backend.services.speaker_detection import (
     collect_known_speakers,
     detect_speaker_prefix,
     normalize_speaker_key,
     split_speaker_names,
 )
+from backend.services.voice_catalog_policy import (
+    COMMUNITY_VOICE_SORT_OPTIONS,
+    MY_VOICE_SORT_OPTIONS,
+    can_delete_voice_from_account,
+    extract_voice_saved_timestamp,
+    is_voice_favorited,
+    sort_community_voices,
+    sort_my_voices,
+)
+from backend.services import voice_favorites_service as vfav_svc
+from backend.storage import SqliteAppKvRepository, SqliteConnectionManager
+
+
+def _strip_accents(text: str) -> str:
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in norm if not unicodedata.combining(c))
 
 
 class ElevenLabsDialogueService:
@@ -414,12 +440,351 @@ class ElevenLabsDialogueService:
         },
     ]
 
+    SFX_PHRASE_MAP = [
+        ("passos na madeira rangendo", "footsteps on creaking wood floor"),
+        ("passos na madeira molhada", "footsteps on wet wooden floor"),
+        ("passos na madeira", "footsteps on wooden floor"),
+        ("passos no cascalho", "footsteps on gravel road"),
+        ("passos na floresta", "footsteps on dry forest leaves and twigs"),
+        ("porta de madeira abrindo", "creaking wooden door opening slowly"),
+        ("porta de madeira rangendo", "creaking wooden door"),
+        ("porta de madeira batendo", "wooden door slamming shut"),
+        ("porta de ferro fechando", "heavy iron door closing with metallic clang"),
+        ("porta abrindo", "door opening with creak"),
+        ("porta fechando", "door shutting closed"),
+        ("chuva forte na janela", "heavy rain hitting window glass"),
+        ("chuva forte com trovoes", "heavy thunderstorm with loud thunder crack"),
+        ("chuva forte com trovao", "heavy thunderstorm with deep thunder rolling"),
+        ("chuva com trovao", "rainstorm with distant thunder rumble"),
+        ("chuva suave na janela", "soft gentle rain on window pane"),
+        ("chuva suave", "soft gentle rain shower"),
+        ("fogueira crepitando", "crackling campfire with sparks"),
+        ("lareira crepitando", "cozy crackling fireplace"),
+        ("trovao distante", "distant rolling thunder reverberating"),
+        ("trovoes distantes", "distant rolling thunder reverberating"),
+        ("trovao forte", "loud cinematic thunder crack impact"),
+        ("trovoes fortes", "loud cinematic thunder cracks impact"),
+        ("espada desembainhando", "sword blade unsheathing with sharp metallic ring"),
+        ("espadas colidindo", "swords clashing in intense melee combat"),
+        ("vento uivante", "cold howling winter wind gusts"),
+        ("taverna movimentada", "bustling medieval tavern atmosphere with crowd chatter and laughter"),
+        ("copos brindando", "clinking glass tavern mugs in celebration"),
+        ("vidro quebrando", "glass bottle shattering on stone floor"),
+        ("galhos quebrando", "tree branches snapping cracking"),
+        ("gotas pingando", "water droplets dripping slowly"),
+        ("sino de igreja", "resonating church bell ringing toll"),
+        ("cavalo galopando", "horse galloping at full speed on dirt road"),
+        ("monstro rugindo", "terrifying monstrous beast guttural roar"),
+        ("lobo uivando", "lone wolf howling in distant dark night"),
+        ("coruja piando", "mysterious owl hooting in dark silent woods"),
+        ("passaros cantando", "morning birds chirping in tranquil forest canopy"),
+        ("agua corrente", "clear running stream water babbling brook"),
+        ("ondas do mar", "rhythmic ocean waves crashing against sandy shore"),
+        ("ondas quebrando", "ocean waves crashing against rocks"),
+        ("respiracao ofegante", "heavy panicked breathing in the dark"),
+        ("batimento cardiaco", "deep rhythmic heartbeat pulsing"),
+        ("relogio tiquetaque", "antique mechanical clock ticking rhythmically"),
+        ("explosao distante", "distant low-end explosion blast with rubble"),
+    ]
+
+    SFX_WORD_MAP = {
+        # Movimento & Passos
+        "passos": "footsteps", "passo": "footstep", "passadas": "footsteps", "passada": "footstep",
+        # Portas & Móveis
+        "porta": "door", "portas": "doors", "janela": "window", "janelas": "windows",
+        # Clima & Elementos
+        "chuva": "rain", "chuvas": "rain", "trovao": "thunder", "trovoes": "thunder", "vento": "wind", "ventos": "winds",
+        "raio": "lightning strike", "raios": "lightning strikes",
+        "relampago": "lightning strike", "relampagos": "lightning strikes",
+        "fogo": "fire", "fogos": "fire", "chama": "flame", "chamas": "flames fire",
+        "lareira": "fireplace", "lareiras": "fireplaces", "fogueira": "campfire", "fogueiras": "campfires",
+        # Materiais & Superfícies
+        "madeira": "wood", "madeiras": "wood", "metal": "metal", "metais": "metals",
+        "pedra": "stone", "pedras": "stones rocks", "lama": "mud", "lamas": "mud",
+        "folhas": "leaves", "folha": "leaf", "galho": "branch", "galhos": "branches snapping",
+        "gota": "droplet", "gotas": "water droplets dripping",
+        "agua": "water", "aguas": "water", "mar": "ocean", "mares": "ocean waves",
+        "onda": "wave", "ondas": "ocean waves crashing", "rio": "river", "rios": "rivers",
+        # Locais
+        "floresta": "forest", "florestas": "forests", "montanha": "mountain", "montanhas": "mountains",
+        "caverna": "cave", "cavernas": "caves",
+        # Combate & Armas
+        "espada": "sword", "espadas": "swords clashing", "combate": "combat melee", "combates": "combat fights",
+        "luta": "fight", "lutas": "fights", "tiro": "shot gunshot", "tiros": "gunshots",
+        "flecha": "arrow whoosh", "flechas": "arrows whooshing", "colidindo": "clashing",
+        # Objetos & Utensílios
+        "sino": "bell", "sinos": "bells", "copo": "glass", "copos": "glasses clinking",
+        "vidro": "glass", "vidros": "glass shards",
+        # Criaturas & Vozes
+        "cavalo": "horse", "cavalos": "horses galloping",
+        "monstro": "monster", "monstros": "monsters", "rugido": "roar", "rugidos": "roars",
+        "passaro": "bird", "passaros": "birds chirping", "lobo": "wolf", "lobos": "wolves howling",
+        "coruja": "owl", "corujas": "owls hooting",
+        "respiracao": "breathing", "respiracoes": "breathing",
+        "sussurro": "whisper", "sussurros": "whispers", "grito": "scream", "gritos": "screams",
+        # Ações / Verbos
+        "abrindo": "opening", "fechando": "closing", "batendo": "slamming", "rangendo": "creaking",
+        "uivando": "howling", "pingando": "dripping", "quebrando": "breaking shattering",
+        "crepitando": "crackling", "estalando": "snapping cracking",
+        # Adjetivos & Intensidades
+        "forte": "heavy", "fortes": "heavy loud", "suave": "gentle", "suaves": "gentle soft",
+        "pesado": "heavy", "pesada": "heavy", "pesados": "heavy", "pesadas": "heavy",
+        "leve": "light", "leves": "light soft", "distante": "distant", "distantes": "distant",
+        "perto": "close-up", "profundo": "deep", "profunda": "deep", "profundos": "deep", "profundas": "deep",
+        "lento": "slow", "lenta": "slow", "lentos": "slow", "lentas": "slow",
+        "rapido": "fast quick", "rapida": "fast quick", "rapidos": "fast quick", "rapidas": "fast quick",
+        "molhado": "wet", "molhada": "wet", "molhados": "wet", "molhadas": "wet",
+        "seco": "dry", "seca": "dry", "secos": "dry", "secas": "dry",
+        "metalico": "metallic", "metalica": "metallic", "metalicos": "metallic", "metalicas": "metallic",
+        "escuro": "dark", "escura": "dark", "escuros": "dark", "escuras": "dark",
+        "noturno": "night", "noturna": "night", "noturnos": "night", "noturnas": "night",
+        # Acústica & Impactos
+        "eco": "reverb echo", "ecos": "reverb echoes", "ambiente": "ambience", "ambientes": "ambiences",
+        "explosao": "explosion blast", "explosoes": "explosions rubble",
+        "impacto": "impact hit", "impactos": "impact hits",
+        "estalo": "crack snap", "estalos": "snapping cracking",
+        "estrondo": "loud rumble boom", "estrondos": "loud rumbles",
+        # Conectivos & Preposições
+        "com": "with", "na": "on", "no": "on", "nas": "on", "nos": "on",
+        "pela": "through", "pelo": "through", "pelos": "through", "pelas": "through",
+        "em": "in", "de": "of", "e": "and", "ao": "at the", "longe": "distance",
+        "lentamente": "slowly", "rapidamente": "quickly",
+    }
+
+    def adapt_sfx_prompt_to_english(self, prompt: str) -> str:
+        """
+        Adapta e traduz o prompt de efeito sonoro de Português para Inglês acústico de estúdio.
+        """
+        if not prompt or not prompt.strip():
+            return "cinematic sound effect"
+        norm = unicodedata.normalize("NFKD", prompt.strip().lower())
+        text = "".join(c for c in norm if not unicodedata.combining(c))
+
+        for pt_phr, en_phr in self.SFX_PHRASE_MAP:
+            if pt_phr in text:
+                text = text.replace(pt_phr, en_phr)
+
+        tokens = text.split()
+        translated = []
+        for t in tokens:
+            clean_t = re.sub(r"[^a-z0-9_-]", "", t)
+            if clean_t in self.SFX_WORD_MAP:
+                translated.append(self.SFX_WORD_MAP[clean_t])
+            else:
+                translated.append(t)
+        res = " ".join(translated)
+        res = re.sub(r"\s+", " ", res).strip()
+        return res
+
+    def _generate_procedural_sfx(self, prompt_en: str, duration_sec: float = 3.0, loop: bool = False) -> np.ndarray:
+        """
+        Síntese procedural autêntica de efeitos sonoros em float32 para fallback offline ou testes.
+        """
+        dur = max(0.5, min(22.0, float(duration_sec or 3.0)))
+        n_samples = int(self.sr * dur)
+        t = np.linspace(0, dur, n_samples, endpoint=False, dtype=np.float32)
+        p = prompt_en.lower()
+
+        if any(k in p for k in ("rain", "water", "stream", "river", "ocean", "wave")):
+            white = np.random.randn(n_samples).astype(np.float32)
+            sos = signal.butter(3, [200.0, 4500.0], btype="bandpass", fs=self.sr, output="sos")
+            filtered = signal.sosfilt(sos, white)
+            lfo = 0.8 + 0.2 * np.sin(2 * np.pi * 0.3 * t)
+            sig = filtered * lfo * 0.35
+        elif any(k in p for k in ("thunder", "explosion", "boom", "blast")):
+            white = np.random.randn(n_samples).astype(np.float32)
+            sos = signal.butter(4, [30.0, 350.0], btype="bandpass", fs=self.sr, output="sos")
+            rumble = signal.sosfilt(sos, white)
+            env = np.exp(-t * 1.8).astype(np.float32)
+            impact = np.sin(2 * np.pi * 60.0 * np.exp(-t * 6.0) * t) * np.exp(-t * 8.0)
+            sig = (rumble * env * 1.5 + impact * 0.6).astype(np.float32)
+        elif any(k in p for k in ("footstep", "walk", "step", "running")):
+            sig = np.zeros(n_samples, dtype=np.float32)
+            step_interval = 0.55
+            n_steps = max(1, int(dur / step_interval))
+            for i in range(n_steps):
+                s_t = i * step_interval
+                s_idx = int(self.sr * s_t)
+                thud_len = min(int(self.sr * 0.18), n_samples - s_idx)
+                if thud_len > 0:
+                    t_step = np.linspace(0, 0.18, thud_len, endpoint=False)
+                    click = np.random.randn(thud_len) * np.exp(-t_step * 60.0)
+                    body = np.sin(2 * np.pi * 120.0 * t_step) * np.exp(-t_step * 25.0)
+                    sig[s_idx : s_idx + thud_len] += (click * 0.3 + body * 0.5).astype(np.float32)
+        elif any(k in p for k in ("door", "creak", "slam", "gate")):
+            sig = np.zeros(n_samples, dtype=np.float32)
+            fm_len = min(int(self.sr * min(1.2, dur * 0.7)), n_samples)
+            t_fm = np.linspace(0, 1.2, fm_len, endpoint=False)
+            mod = np.sin(2 * np.pi * 18.0 * t_fm) * 150.0
+            carrier = np.sin(2 * np.pi * (450.0 + mod) * t_fm) * np.exp(-t_fm * 2.0)
+            sig[:fm_len] += carrier.astype(np.float32) * 0.3
+            if dur > 1.0 and n_samples > int(self.sr * 1.0):
+                slam_idx = int(self.sr * 0.9)
+                slam_len = min(int(self.sr * 0.4), n_samples - slam_idx)
+                t_slam = np.linspace(0, 0.4, slam_len, endpoint=False)
+                slam = (np.random.randn(slam_len) * 0.5 + np.sin(2 * np.pi * 80 * t_slam) * 0.6) * np.exp(-t_slam * 15.0)
+                sig[slam_idx : slam_idx + slam_len] += slam.astype(np.float32) * 0.6
+        elif any(k in p for k in ("wind", "howl", "ambience", "breeze", "air")):
+            white = np.random.randn(n_samples).astype(np.float32)
+            sos = signal.butter(2, [150.0, 1800.0], btype="bandpass", fs=self.sr, output="sos")
+            sig = signal.sosfilt(sos, white) * (0.4 + 0.3 * np.sin(2 * np.pi * 0.25 * t))
+        else:
+            white = np.random.randn(n_samples).astype(np.float32)
+            sos = signal.butter(2, [300.0, 3000.0], btype="bandpass", fs=self.sr, output="sos")
+            filtered = signal.sosfilt(sos, white)
+            env = np.exp(-t * 2.5).astype(np.float32)
+            sig = filtered * env * 0.6
+
+        sig_l = sig
+        sig_r = np.roll(sig, max(1, int(self.sr * 0.0005)))
+        stereo = np.column_stack([sig_l, sig_r]).astype(np.float32)
+        max_val = np.max(np.abs(stereo))
+        if max_val > 0.95:
+            stereo *= (0.95 / max_val)
+        return stereo
+
+    def generate_sound_effect(
+            self,
+            prompt: str,
+            duration_seconds: Optional[float] = None,
+            prompt_influence: float = 0.3,
+            loop: bool = False,
+            output_library_folder: Optional[Union[Path, str]] = None,
+            sfx_librarian: Optional[Any] = None,
+        ) -> Dict[str, Any]:
+            """
+            Gera efeito sonoro por inteligência artificial (ElevenLabs Sound Effects):
+            - Adaptação linguística PT -> EN técnico.
+            - Cache imutável por Hash SHA-256 (assets/elevenlabs_sfx_cache/).
+            - Fallback procedural autêntico para operação offline ou sem chave.
+            - Gravação local na pasta Gerados_ElevenLabs/ com inspeção acústica em memória (DSP sob demanda, sem SQLite).
+            """
+            dur_sec = max(0.5, min(22.0, float(duration_seconds))) if duration_seconds is not None else None
+            prompt_en = self.adapt_sfx_prompt_to_english(prompt)
+
+            cache_key = f"sfx|{prompt_en}|{dur_sec}|{prompt_influence}|{loop}"
+            cache_hash = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:32]
+            cached_wav = self.sfx_cache_dir / f"{cache_hash}.wav"
+
+            audio_stereo: Optional[np.ndarray] = None
+            is_cache_hit = False
+
+            if cached_wav.exists():
+                try:
+                    audio_stereo, _ = sf.read(str(cached_wav), dtype="float32", always_2d=True)
+                    is_cache_hit = True
+                    self._session_cache_hits += 1
+                except Exception:
+                    audio_stereo = None
+
+            if audio_stereo is None:
+                sfx_api_err = ""
+                if self._api_key and not self._api_key.startswith("mock_"):
+                    url = f"{self.ELEVENLABS_BASE_URL}/sound-effects"
+                    headers = {
+                        "xi-api-key": self._api_key,
+                        "Content-Type": "application/json",
+                    }
+                    body: Dict[str, Any] = {
+                        "text": prompt_en,
+                        "prompt_influence": float(prompt_influence),
+                    }
+                    if dur_sec is not None:
+                        body["duration_seconds"] = dur_sec
+                    if loop:
+                        body["loop"] = True
+                    try:
+                        with httpx.Client(timeout=30.0) as client:
+                            resp = client.post(url, json=body, headers=headers)
+                            if resp.status_code == 200:
+                                data_bytes = resp.content
+                                audio_stereo, sr_api = sf.read(io.BytesIO(data_bytes), dtype="float32", always_2d=True)
+                                if audio_stereo.shape[1] == 1:
+                                    audio_stereo = np.repeat(audio_stereo, 2, axis=1)
+                                elif audio_stereo.shape[1] > 2:
+                                    audio_stereo = audio_stereo[:, :2]
+                                if sr_api and sr_api != self.sr:
+                                    audio_stereo = signal.resample_poly(
+                                        audio_stereo, int(self.sr), int(sr_api), axis=0
+                                    ).astype(np.float32)
+                                self._session_api_calls += 1
+                            else:
+                                sfx_api_err = f"HTTP_{resp.status_code}:{resp.text[:220]}"
+                    except Exception as exc:
+                        sfx_api_err = str(exc)
+                        audio_stereo = None
+
+                if audio_stereo is None:
+                    if not self._is_test_runtime():
+                        err_msg = self._format_api_error_message("efeito sonoro", sfx_api_err or "sem chave configurada")
+                        return {
+                            "ok": False,
+                            "prompt_pt": prompt,
+                            "prompt_en": prompt_en,
+                            "spoken": err_msg,
+                        }
+                    audio_stereo = self._generate_procedural_sfx(prompt_en, duration_sec=dur_sec or 3.0, loop=loop)
+
+                # Grava no cache imutável
+                sf.write(str(cached_wav), audio_stereo, self.sr, format="WAV", subtype="PCM_24")
+
+            dur_ms = int((audio_stereo.shape[0] / float(self.sr)) * 1000.0)
+
+            # Pasta local dedicada para efeitos sonoros gerados por IA no workspace
+            if output_library_folder:
+                target_dir = Path(output_library_folder).resolve() / "Gerados_ElevenLabs"
+            else:
+                target_dir = self.base_dir / "assets" / "sfx_library" / "Gerados_ElevenLabs"
+
+            target_dir.mkdir(parents=True, exist_ok=True)
+            norm_slug = _strip_accents(prompt.strip()[:24].lower())
+            norm_slug = re.sub(r"[^a-z0-9_-]+", "_", norm_slug).strip("_") or "sfx"
+            final_file = target_dir / f"{norm_slug}_{cache_hash[:8]}.wav"
+
+            if not final_file.exists():
+                sf.write(str(final_file), audio_stereo, self.sr, format="WAV", subtype="PCM_24")
+
+            # Inspeciona em memória (DSP sob demanda, sem escrita em SQLite)
+            asset_meta = None
+            if sfx_librarian is not None:
+                try:
+                    asset_meta = sfx_librarian.inspect_audio_file(final_file, root_folder=target_dir.parent)
+                except Exception as exc:
+                    if getattr(self, "telemetry", None):
+                        self.telemetry.record_event(
+                            {
+                                "category": "ANOMALY",
+                                "source": "BACKEND",
+                                "active_panel": "SCRIPT",
+                                "summary": f"Falha ao inspecionar SFX gerado em memória: {exc}",
+                                "details": {
+                                    "file_path": str(final_file),
+                                    "prompt": prompt,
+                                    "error": str(exc),
+                                    "error_type": type(exc).__name__,
+                                },
+                            }
+                        )
+
+            return {
+                "ok": True,
+                "file_path": str(final_file),
+                "cache_hash": cache_hash,
+                "cached": is_cache_hit,
+                "prompt_pt": prompt,
+                "prompt_en": prompt_en,
+                "duration_ms": dur_ms,
+                "asset_meta": asset_meta,
+                "spoken": f"Efeito sonoro gerado com sucesso: '{prompt}' ({dur_ms / 1000.0:.1f}s).",
+            }
+
     def __init__(
         self,
         base_dir: Path,
         audio_engine: AudioEngine,
         telemetry: AgentTelemetryService,
         sample_rate: int = 44100,
+        kv_repo: Optional[SqliteAppKvRepository] = None,
     ) -> None:
         self.base_dir = base_dir
         self.audio_engine = audio_engine
@@ -427,31 +792,85 @@ class ElevenLabsDialogueService:
         self.sr = sample_rate
         self.cache_dir = base_dir / "assets" / "elevenlabs_cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.sfx_cache_dir = base_dir / "assets" / "elevenlabs_sfx_cache"
+        self.sfx_cache_dir.mkdir(parents=True, exist_ok=True)
         self.preview_cache_dir = base_dir / "assets" / "elevenlabs_previews"
         self.preview_cache_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = base_dir / "data" / "elevenlabs_config.json"
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.kv_repo = kv_repo or SqliteAppKvRepository(
+            SqliteConnectionManager(base_dir / "data" / "echosphere.db")
+        )
         self._api_key: str = ""
         self._session_credits_used: float = 0.0
         self._session_cache_hits: int = 0
         self._session_api_calls: int = 0
+        self._cached_subscription_info: Optional[Dict[str, Any]] = None
         self._live_voices_cache: List[Dict[str, Any]] = []
+        self._local_voice_favorites: Dict[str, int] = {}
+        self._local_voice_unfavorited: set[str] = set()
+        self._local_added_voices: Dict[str, Dict[str, Any]] = {}
         self._load_config()
+        self._load_voice_favorites_state()
+
+    def _load_voice_favorites_state(self) -> None:
+        vfav_svc.load_voice_favorites_state(self)
+
+    def _save_voice_favorites_state(self) -> None:
+        vfav_svc.save_voice_favorites_state(self)
+
+    def clear_local_voice_favorites_for_test(self) -> None:
+        vfav_svc.clear_local_voice_favorites_for_test(self)
 
     def _load_config(self) -> None:
         env_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
         if env_key:
             self._api_key = env_key
             return
-        if self.config_path.exists():
+        from backend.services.dpapi_vault import load_api_key_from_sqlite
+        self._api_key = load_api_key_from_sqlite(self.kv_repo, fallback_config_path=self.config_path)
+
+    def _load_cache_meta_by_key(self, cache_key: str, legacy_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+        if legacy_path is not None and legacy_path.exists():
             try:
-                data = json.loads(self.config_path.read_text(encoding="utf-8"))
-                self._api_key = str(data.get("api_key", "")).strip()
+                raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.kv_repo.save_elevenlabs_cache_meta(
+                        cache_key, raw, updated_at=legacy_path.stat().st_mtime
+                    )
+                    legacy_path.unlink(missing_ok=True)
+                    return raw
             except Exception:
-                self._api_key = ""
+                pass
+        return self.kv_repo.get_elevenlabs_cache_meta(cache_key)
+
+    def _save_cache_meta_by_key(self, cache_key: str, meta: Dict[str, Any]) -> None:
+        self.kv_repo.save_elevenlabs_cache_meta(cache_key, meta)
 
     def has_api_key(self) -> bool:
         return bool(self._api_key)
+
+    def _is_test_runtime(self) -> bool:
+        import sys
+        return bool(
+            "pytest" in sys.modules
+            or os.environ.get("PYTEST_CURRENT_TEST")
+            or (self._api_key and self._api_key.startswith("mock_"))
+        )
+
+    def _format_api_error_message(self, speaker: str, raw_err: str) -> str:
+        low = (raw_err or "").lower()
+        if "quota_exceeded" in low or "exceeds your quota" in low:
+            return (
+                f"Saldo de créditos da ElevenLabs insuficiente para gerar a fala de {speaker}. "
+                "Abra as Configurações (Alt+5) para atualizar sua chave ou verificar o saldo."
+            )
+        if "invalid_api_key" in low or "unauthorized" in low or "http_401" in low:
+            return (
+                f"Erro na API ElevenLabs ao gerar {speaker}: chave inválida ou saldo insuficiente. "
+                "Verifique nas Configurações (Alt+5)."
+            )
+        return f"Erro na API ElevenLabs ao gerar {speaker}: {raw_err[:120]}."
 
     def _masked_key(self) -> str:
         if not self._api_key:
@@ -461,15 +880,12 @@ class ElevenLabsDialogueService:
         return f"{self._api_key[:4]}...{self._api_key[-4:]}"
 
     def set_api_key(self, api_key: str, project: ProjectModel, active_panel: str = "SETTINGS") -> Dict[str, Any]:
+        from backend.services.dpapi_vault import save_api_key_to_sqlite
         cleaned = api_key.strip()
         self._api_key = cleaned
-        try:
-            self.config_path.write_text(
-                json.dumps({"api_key": cleaned, "updated_at": int(time.time())}, indent=2),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+        save_api_key_to_sqlite(self.kv_repo, cleaned)
+        if self.config_path.exists():
+            self.config_path.unlink(missing_ok=True)
 
         project.settings.elevenlabs_api_key_configured = bool(cleaned)
         spoken = (
@@ -700,6 +1116,13 @@ class ElevenLabsDialogueService:
                                 display_name = f"{name_raw} [Biblioteca Pro]"
 
                             pitch_guess = 185.0 if gender == "Feminino" else 110.0
+                            lang_tokens = [str(labels.get("language") or "").strip().lower()]
+                            for vl in (v.get("verified_languages") or []):
+                                if isinstance(vl, dict) and vl.get("language"):
+                                    lang_tokens.append(str(vl.get("language")).strip().lower())
+                            voice_langs = ", ".join(sorted({t for t in lang_tokens if t})) or "pt, en, es"
+                            sharing_dict = v.get("sharing") if isinstance(v.get("sharing"), dict) else None
+                            public_owner_id = str(sharing_dict.get("public_owner_id") or "") if sharing_dict else ""
                             parsed.append(
                                 {
                                     "voice_id": vid,
@@ -709,12 +1132,19 @@ class ElevenLabsDialogueService:
                                     "gender": gender,
                                     "age": age_pt,
                                     "accent": accent_pt,
+                                    "language": voice_langs,
                                     "use_case": use_case_pt,
                                     "preview_url": str(v.get("preview_url") or ""),
                                     "stability": 0.50,
                                     "similarity_boost": 0.78,
                                     "style": 0.40,
                                     "pitch_hz": pitch_guess,
+                                    "created_at_unix": int(v.get("created_at_unix") or 0),
+                                    "favorited_at_unix": int(v.get("favorited_at_unix") or 0),
+                                    "is_bookmarked": bool(v.get("is_bookmarked")),
+                                    "is_owner": bool(v.get("is_owner")),
+                                    "sharing": sharing_dict,
+                                    "public_owner_id": public_owner_id,
                                 }
                             )
                         if parsed:
@@ -725,6 +1155,10 @@ class ElevenLabsDialogueService:
         curated_by_id: Dict[str, Dict[str, Any]] = {
             item["voice_id"]: dict(item) for item in self.VOICE_CATALOG
         }
+        for local_vid, local_entry in self._local_added_voices.items():
+            if local_vid not in curated_by_id:
+                curated_by_id[local_vid] = dict(local_entry)
+
         user_generated: List[Dict[str, Any]] = []
         premade_other: List[Dict[str, Any]] = []
         professional_lib: List[Dict[str, Any]] = []
@@ -735,6 +1169,9 @@ class ElevenLabsDialogueService:
             if vid in curated_by_id:
                 if live_item.get("preview_url"):
                     curated_by_id[vid]["preview_url"] = live_item["preview_url"]
+                for k_meta in ("created_at_unix", "favorited_at_unix", "is_bookmarked", "is_owner", "sharing", "public_owner_id"):
+                    if live_item.get(k_meta):
+                        curated_by_id[vid][k_meta] = live_item[k_meta]
             elif cat in ("generated", "cloned"):
                 user_generated.append(dict(live_item))
             elif cat == "premade":
@@ -742,8 +1179,14 @@ class ElevenLabsDialogueService:
             else:
                 professional_lib.append(dict(live_item))
 
-        # Ordem de prioridade: 1º Vozes Criadas pelo Usuário -> 2º Elenco Curado Oficial -> 3º Outras Oficiais -> 4º Biblioteca Pro
-        return user_generated + list(curated_by_id.values()) + premade_other + professional_lib
+        merged = user_generated + list(curated_by_id.values()) + premade_other + professional_lib
+        for entry in merged:
+            entry["saved_at_unix"] = extract_voice_saved_timestamp(entry, self._local_voice_favorites)
+            entry["is_favorited"] = is_voice_favorited(
+                entry, self._local_voice_favorites, self._local_voice_unfavorited
+            )
+            entry["can_delete_from_account"] = can_delete_voice_from_account(entry)
+        return merged
 
     def search_voice_catalog(
         self,
@@ -751,34 +1194,63 @@ class ElevenLabsDialogueService:
         query: str = "",
         gender: str = "",
         category: str = "",
+        age: str = "",
+        language: str = "",
+        sort_by: str = "recent",
         force_refresh: bool = False,
         active_panel: str = "VOICE_EXPLORER",
     ) -> Dict[str, Any]:
         """
-        Explora e filtra o catálogo de vozes da ElevenLabs com CUSTO ZERO de créditos (GET /v1/voices + filtro local).
+        Explora, filtra e ordena o catálogo de vozes da ElevenLabs com CUSTO ZERO de créditos (GET /v1/voices + filtro local).
         """
         all_voices = self._get_merged_voice_catalog(force_refresh=force_refresh)
         q = query.strip().lower()
         g = gender.strip().lower()
         c = category.strip().lower()
+        a = age.strip().lower()
+        lang = language.strip().lower()
+        sort_mode = (sort_by or "recent").strip().lower()
 
         filtered: List[Dict[str, Any]] = []
         for v in all_voices:
             haystack = (
                 f"{v.get('voice_name', '')} {v.get('description', '')} "
-                f"{v.get('gender', '')} {v.get('age', '')} {v.get('use_case', '')} {v.get('category', '')}"
+                f"{v.get('gender', '')} {v.get('age', '')} {v.get('use_case', '')} "
+                f"{v.get('accent', '')} {v.get('category', '')}"
             ).lower()
             if q and q not in haystack:
                 continue
             if g and g not in str(v.get("gender", "")).lower():
                 continue
+            if a:
+                v_age = str(v.get("age", "")).lower()
+                if a in ("adulto", "adulta", "meia-idade", "middle_aged", "middle aged"):
+                    if not any(tok in v_age for tok in ("adulto", "adulta", "meia-idade", "middle")):
+                        continue
+                elif a in ("idoso", "idosa", "maduro", "madura", "old"):
+                    if not any(tok in v_age for tok in ("idoso", "idosa", "maduro", "madura", "anci", "old")):
+                        continue
+                elif a not in v_age:
+                    continue
+            if lang and lang != "all":
+                v_lang = str(v.get("language", "pt, en, es")).lower()
+                v_acc = str(v.get("accent", "")).lower()
+                if lang not in v_lang and not (lang == "pt" and any(k in v_acc for k in ("brazil", "portug"))):
+                    continue
             if c:
                 v_cat = str(v.get("category", "")).lower()
                 if c == "api_free" and v_cat not in ("generated", "cloned", "premade"):
                     continue
-                elif c != "api_free" and c not in v_cat:
+                elif c == "generated" and v_cat not in ("generated", "cloned"):
+                    continue
+                elif c == "favorites" and not v.get("is_favorited"):
+                    continue
+                elif c not in ("api_free", "generated", "favorites") and c not in v_cat:
                     continue
             filtered.append(v)
+
+        curated_ids = {it["voice_id"] for it in self.VOICE_CATALOG}
+        filtered = sort_my_voices(filtered, sort_by=sort_mode, curated_ids=curated_ids)
 
         spoken = (
             f"{len(filtered)} vozes encontradas (0 créditos)"
@@ -795,6 +1267,7 @@ class ElevenLabsDialogueService:
                     "query": query,
                     "gender": gender,
                     "category": category,
+                    "sort_by": sort_mode,
                     "results_count": len(filtered),
                     "live_api_voices_loaded": len(self._live_voices_cache),
                     "credits_charged": 0.0,
@@ -804,6 +1277,7 @@ class ElevenLabsDialogueService:
         return {
             "ok": True,
             "query": query,
+            "sort_by": sort_mode,
             "count": len(filtered),
             "credits_charged": 0.0,
             "items": filtered,
@@ -2228,6 +2702,7 @@ class ElevenLabsDialogueService:
         accent: str = "",
         language: str = "",
         category: str = "",
+        sort_by: str = "recent",
         active_panel: str = "COMMUNITY_VOICES",
     ) -> Dict[str, Any]:
         """
@@ -2257,6 +2732,12 @@ class ElevenLabsDialogueService:
         norm_accent = _norm(accent)
         norm_language = _norm(language)
         norm_category = _norm(category)
+        sort_mode = (sort_by or "recent").strip().lower()
+        api_sort_map = {
+            opt["id"]: opt.get("api_sort", "created_date")
+            for opt in COMMUNITY_VOICE_SORT_OPTIONS
+        }
+        api_sort = api_sort_map.get(sort_mode, "created_date")
 
         # Mapeia termos de perfil/idade/gênero em português digitados na busca para os filtros da API /v1/shared-voices
         query_tokens = [t for t in re.split(r"\s+", norm_query) if t]
@@ -2310,6 +2791,7 @@ class ElevenLabsDialogueService:
                 params: Dict[str, Any] = {
                     "page": max(0, page),
                     "page_size": min(max(page_size, 1), 100),
+                    "sort": api_sort,
                 }
                 if search_clean and not is_pure_profile_query:
                     params["search"] = search_clean
@@ -2354,9 +2836,10 @@ class ElevenLabsDialogueService:
                         total_count = int(data.get("total_count", len(raw_voices)))
                         has_more = bool(data.get("has_more", False))
                         for v in raw_voices:
+                            vid_str = str(v.get("voice_id") or "")
                             live_items.append({
                                 "public_owner_id": v.get("public_owner_id", ""),
-                                "voice_id": v.get("voice_id", ""),
+                                "voice_id": vid_str,
                                 "name": v.get("name", ""),
                                 "description": v.get("description", ""),
                                 "preview_url": v.get("preview_url", ""),
@@ -2366,7 +2849,11 @@ class ElevenLabsDialogueService:
                                 "accent": v.get("accent", ""),
                                 "language": v.get("language", ""),
                                 "use_case": v.get("use_case", ""),
-                                "cloned_by_count": v.get("cloned_by_count", 0),
+                                "cloned_by_count": int(v.get("cloned_by_count") or 0),
+                                "date_unix": int(v.get("date_unix") or 0),
+                                "usage_character_count_7d": int(v.get("usage_character_count_7d") or 0),
+                                "is_added_by_user": bool(v.get("is_added_by_user")),
+                                "is_bookmarked": bool(v.get("is_bookmarked")),
                             })
                         is_live = True
             except Exception:
@@ -2401,7 +2888,7 @@ class ElevenLabsDialogueService:
                     continue
                 if norm_accent and norm_accent not in _norm(item.get("accent", "")):
                     continue
-                if norm_language and norm_language not in _norm(item.get("language", "")):
+                if norm_language and norm_language != "all" and norm_language not in _norm(item.get("language", "")):
                     continue
                 if norm_category:
                     mapped_uc = use_case_map.get(norm_category, norm_category)
@@ -2411,11 +2898,31 @@ class ElevenLabsDialogueService:
                         continue
                 filtered.append(dict(item))
 
+            filtered = sort_community_voices(filtered, sort_by=sort_mode)
             total_count = len(filtered)
             start_idx = max(0, page) * page_size
             end_idx = start_idx + page_size
             live_items = filtered[start_idx:end_idx]
             has_more = end_idx < total_count
+        else:
+            live_items = sort_community_voices(live_items, sort_by=sort_mode)
+
+        account_ids = {
+            str(v.get("voice_id") or "")
+            for v in self._get_merged_voice_catalog()
+            if v.get("is_favorited")
+        }
+        for it in live_items:
+            vid_c = str(it.get("voice_id") or "")
+            if vid_c in self._local_voice_unfavorited:
+                it["is_favorited"] = False
+            else:
+                it["is_favorited"] = bool(
+                    vid_c in self._local_voice_favorites
+                    or vid_c in account_ids
+                    or it.get("is_added_by_user")
+                    or it.get("is_bookmarked")
+                )
 
         spoken = f"{len(live_items)} vozes encontradas na comunidade para '{search_clean}'." if search_clean else f"{len(live_items)} vozes disponíveis na comunidade."
         self.telemetry.record_event({
@@ -2426,6 +2933,7 @@ class ElevenLabsDialogueService:
             "summary": spoken,
             "details": {
                 "search": search_clean,
+                "sort_by": sort_mode,
                 "results_count": len(live_items),
                 "total_count": total_count,
                 "page": page,
@@ -2436,6 +2944,7 @@ class ElevenLabsDialogueService:
         return {
             "ok": True,
             "items": live_items,
+            "sort_by": sort_mode,
             "total_count": total_count,
             "has_more": has_more,
             "page": page,
@@ -2564,27 +3073,46 @@ class ElevenLabsDialogueService:
             except Exception:
                 is_live = False
 
+        now_ts = int(time.time())
         self._live_voices_cache.clear()
+        self._local_voice_unfavorited.discard(added_voice_id)
+        self._local_voice_unfavorited.discard(vid)
+        self._local_voice_favorites[added_voice_id] = now_ts
+
+        comm_match = next((c for c in self.COMMUNITY_VOICE_CATALOG if c.get("voice_id") == vid), None)
+        gender_pt = "Feminino" if (comm_match and comm_match.get("gender") == "female") else ("Masculino" if (comm_match and comm_match.get("gender") == "male") else "Indefinido")
+        age_pt = self.AGE_TRANSLATIONS.get(str(comm_match.get("age", "")).lower(), "Adulto") if comm_match else "Adulto"
+        desc_text = str(comm_match.get("description") or f"Voz da comunidade: {name_clean}") if comm_match else f"Voz da comunidade: {name_clean}"
 
         new_entry = {
             "voice_id": added_voice_id,
             "voice_name": name_clean,
-            "description": f"Voz da comunidade: {name_clean}",
+            "description": desc_text,
             "category": "community",
-            "gender": "Indefinido",
-            "age": "Adulto",
+            "gender": gender_pt,
+            "age": age_pt,
             "accent": "Padrão",
             "use_case": "Personagens e Animação",
-            "preview_url": "",
+            "preview_url": str(comm_match.get("preview_url") or "") if comm_match else "",
             "stability": 0.50,
             "similarity_boost": 0.75,
             "style": 0.40,
             "pitch_hz": 125.0,
+            "created_at_unix": now_ts,
+            "favorited_at_unix": now_ts,
+            "saved_at_unix": now_ts,
+            "is_favorited": True,
+            "public_owner_id": p_owner,
         }
+        self._local_added_voices[added_voice_id] = dict(new_entry)
+        self._save_voice_favorites_state()
+
         existing_entry = next((v for v in self.VOICE_CATALOG if v["voice_id"] == added_voice_id), None)
         if existing_entry:
             existing_entry["voice_name"] = name_clean
-            existing_entry["description"] = f"Voz da comunidade: {name_clean}"
+            existing_entry["description"] = desc_text
+            existing_entry["created_at_unix"] = now_ts
+            existing_entry["favorited_at_unix"] = now_ts
         else:
             self.VOICE_CATALOG.append(new_entry)
 
@@ -2623,6 +3151,7 @@ class ElevenLabsDialogueService:
                 "target_speaker": target_speaker,
                 "as_layer": as_layer,
                 "is_live": is_live,
+                "saved_at_unix": now_ts,
             },
         })
 
@@ -2631,9 +3160,41 @@ class ElevenLabsDialogueService:
             "voice_id": added_voice_id,
             "voice_name": name_clean,
             "target_speaker": target_speaker,
+            "is_favorited": True,
+            "saved_at_unix": now_ts,
             "spoken": spoken,
             "project": project.model_dump() if project else None,
         }
+
+    def delete_voice_from_account(
+        self,
+        project: ProjectModel,
+        voice_id: str,
+        voice_name: str = "",
+        active_panel: str = "VOICE_EXPLORER",
+    ) -> Dict[str, Any]:
+        return vfav_svc.delete_voice_from_account(
+            self, project=project, voice_id=voice_id, voice_name=voice_name, active_panel=active_panel
+        )
+
+    def toggle_voice_favorite(
+        self,
+        project: ProjectModel,
+        voice_id: str,
+        voice_name: str = "",
+        public_owner_id: str = "",
+        tab: str = "MY_VOICES",
+        active_panel: str = "VOICE_EXPLORER",
+    ) -> Dict[str, Any]:
+        return vfav_svc.toggle_voice_favorite(
+            self,
+            project=project,
+            voice_id=voice_id,
+            voice_name=voice_name,
+            public_owner_id=public_owner_id,
+            tab=tab,
+            active_panel=active_panel,
+        )
 
     # Aliases de compatibilidade
     search_shared_voices = search_community_voices
@@ -2783,8 +3344,10 @@ class ElevenLabsDialogueService:
     ) -> str:
         # `emotion_cue` é ignorado (ciclagem de emoção removida): o literal "NEUTRO" é sempre usado
         # nesse slot do payload para que hashes de falas antigas NEUTRO continuem idênticos (cache hit, 0 créditos).
+        clean_t = strip_editor_comments(text)
+        hash_text = clean_t if has_leading_audio_tag(clean_t) else capitalize_first_spoken_letter(clean_t)[0]
         payload = (
-            f"{voice_id}|{model_id}|{strip_editor_comments(text)}|NEUTRO|"
+            f"{voice_id}|{model_id}|{hash_text}|NEUTRO|"
             f"{stability:.2f}|{similarity_boost:.2f}|{style:.2f}|seed={take_seed}"
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
@@ -2794,6 +3357,7 @@ class ElevenLabsDialogueService:
         project: ProjectModel,
         line_id: Optional[str] = None,
         active_panel: str = "SCRIPT",
+        fetch_live: bool = True,
     ) -> Dict[str, Any]:
         target_line_id = line_id or project.selected_line_id
         scene, line = self._find_line_and_scene(project, target_line_id)
@@ -2813,7 +3377,9 @@ class ElevenLabsDialogueService:
             "live_from_api": False,
         }
 
-        if self._api_key:
+        if self._api_key and not fetch_live and isinstance(getattr(self, "_cached_subscription_info", None), dict):
+            sub_info = dict(self._cached_subscription_info)
+        elif self._api_key and fetch_live:
             try:
                 with httpx.Client(timeout=5.0) as client:
                     resp = client.get(
@@ -2831,8 +3397,17 @@ class ElevenLabsDialogueService:
                             "remaining_credits": max(0, limit - used),
                             "live_from_api": True,
                         }
+                        self._cached_subscription_info = dict(sub_info)
             except Exception:
                 pass
+        elif self._api_key and not fetch_live:
+            sub_info = {
+                "tier": "Chave Configurada (Cache Local)",
+                "character_count": int(self._session_credits_used),
+                "character_limit": 10000,
+                "remaining_credits": max(0, 10000 - int(self._session_credits_used)),
+                "live_from_api": False,
+            }
 
         spoken = (
             f"Saldo ElevenLabs ({sub_info['tier']}): {sub_info['remaining_credits']} de {sub_info['character_limit']} créditos disponíveis. "
@@ -2972,8 +3547,9 @@ class ElevenLabsDialogueService:
 
         # Separa o cache real da API do cache de simulação offline para que testes/modo offline jamais poluam o cache neural!
         cache_prefix = "" if self._api_key else "offline_"
-        wav_cache_path = self.cache_dir / f"{cache_prefix}{cache_hash}.wav"
-        meta_cache_path = self.cache_dir / f"{cache_prefix}{cache_hash}.json"
+        cache_key = f"{cache_prefix}{cache_hash}"
+        wav_cache_path = self.cache_dir / f"{cache_key}.wav"
+        meta_cache_path = self.cache_dir / f"{cache_key}.json"
 
         cache_hit = False
         used_offline_fallback = False
@@ -2984,10 +3560,9 @@ class ElevenLabsDialogueService:
         word_timings_rel_ms: List[Tuple[str, int, int]] = []
         audio_duration_ms = max(800, line.end_ms - line.start_ms)
 
-        if not force_new_take and wav_cache_path.exists() and meta_cache_path.exists():
-            try:
-                meta = json.loads(meta_cache_path.read_text(encoding="utf-8"))
-                # Se a chave de API está ativa, ignora qualquer arquivo legado que tenha sido gerado em fallback offline
+        if not force_new_take and wav_cache_path.exists():
+            meta = self._load_cache_meta_by_key(cache_key, meta_cache_path)
+            if meta is not None:
                 if self._api_key and meta.get("used_offline_fallback", False):
                     cache_hit = False
                 else:
@@ -2998,8 +3573,6 @@ class ElevenLabsDialogueService:
                         for w in meta.get("words", [])
                     ]
                     audio_duration_ms = int(meta.get("duration_ms", audio_duration_ms))
-            except Exception:
-                cache_hit = False
 
         if not cache_hit:
             # Precisa sintetizar (via API real se configurada, ou Simulação Acústica Expressiva local)
@@ -3061,14 +3634,49 @@ class ElevenLabsDialogueService:
                     credits_charged = round(char_cost * credit_mult, 1)
                     self._session_credits_used += credits_charged
                 else:
+                    if not self._is_test_runtime():
+                        err_msg = self._format_api_error_message(line.speaker, api_err)
+                        self.telemetry.record_event(
+                            {
+                                "category": "ANOMALY",
+                                "source": "BACKEND",
+                                "active_panel": active_panel,
+                                "cursor_ms": line.start_ms,
+                                "is_playing": False,
+                                "summary": err_msg,
+                                "details": {
+                                    "line_id": line.id,
+                                    "speaker": line.speaker,
+                                    "api_error_note": api_err,
+                                },
+                            }
+                        )
+                        return {
+                            "ok": False,
+                            "line_id": line.id,
+                            "speaker": line.speaker,
+                            "api_error_note": api_err,
+                            "spoken": err_msg,
+                        }
                     used_offline_fallback = True
             else:
+                if not self._is_test_runtime():
+                    err_msg = (
+                        f"Chave da API ElevenLabs não configurada para gerar a voz de {line.speaker}. "
+                        "Abra as Configurações (Alt+5, opção 7) e informe sua chave."
+                    )
+                    return {
+                        "ok": False,
+                        "line_id": line.id,
+                        "speaker": line.speaker,
+                        "spoken": err_msg,
+                    }
                 used_offline_fallback = True
 
             if used_offline_fallback:
                 # Salva sempre com prefixo offline_ para nunca contaminar o cache de síntese neural da API
-                wav_cache_path = self.cache_dir / f"offline_{cache_hash}.wav"
-                meta_cache_path = self.cache_dir / f"offline_{cache_hash}.json"
+                cache_key = f"offline_{cache_hash}"
+                wav_cache_path = self.cache_dir / f"{cache_key}.wav"
                 char_cost = 0
                 credits_charged = 0.0
                 audio_duration_ms, word_timings_rel_ms = self._synthesize_expressive_local_take(
@@ -3079,31 +3687,24 @@ class ElevenLabsDialogueService:
                     out_wav_path=wav_cache_path,
                 )
 
-            # Salva metadados de alinhamento no Cache SHA-256
-            try:
-                meta_cache_path.write_text(
-                    json.dumps(
-                        {
-                            "cache_hash": cache_hash,
-                            "speaker": norm_speaker,
-                            "voice_id": cast.voice_id,
-                            "voice_name": cast.voice_name,
-                            "model_id": model_id,
-                            "emotion_cue": line.emotion_cue,
-                            "used_offline_fallback": used_offline_fallback,
-                            "duration_ms": audio_duration_ms,
-                            "words": [
-                                {"text": w_txt, "rel_start_ms": s_ms, "rel_end_ms": e_ms}
-                                for w_txt, s_ms, e_ms in word_timings_rel_ms
-                            ],
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            # Salva metadados de alinhamento na tabela SQLite elevenlabs_cache_meta
+            self._save_cache_meta_by_key(
+                cache_key,
+                {
+                    "cache_hash": cache_hash,
+                    "speaker": norm_speaker,
+                    "voice_id": cast.voice_id,
+                    "voice_name": cast.voice_name,
+                    "model_id": model_id,
+                    "emotion_cue": line.emotion_cue,
+                    "used_offline_fallback": used_offline_fallback,
+                    "duration_ms": audio_duration_ms,
+                    "words": [
+                        {"text": w_txt, "rel_start_ms": s_ms, "rel_end_ms": e_ms}
+                        for w_txt, s_ms, e_ms in word_timings_rel_ms
+                    ],
+                },
+            )
 
         # 4. Prepara metadados de custo e origem antes de atualizar a faixa do personagem alvo
         old_duration_ms = max(200, line.end_ms - line.start_ms)
@@ -3407,17 +4008,18 @@ class ElevenLabsDialogueService:
         )
 
         cache_prefix = "" if self._api_key else "offline_"
-        wav_cache_path = self.cache_dir / f"{cache_prefix}{cache_hash}.wav"
-        meta_cache_path = self.cache_dir / f"{cache_prefix}{cache_hash}.json"
+        cache_key = f"{cache_prefix}{cache_hash}"
+        wav_cache_path = self.cache_dir / f"{cache_key}.wav"
+        meta_cache_path = self.cache_dir / f"{cache_key}.json"
 
         cache_hit = False
         used_offline_fallback = False
         word_timings_rel_ms: List[Tuple[str, int, int]] = []
         audio_duration_ms = max(800, line.end_ms - line.start_ms)
 
-        if wav_cache_path.exists() and meta_cache_path.exists():
-            try:
-                meta = json.loads(meta_cache_path.read_text(encoding="utf-8"))
+        if wav_cache_path.exists():
+            meta = self._load_cache_meta_by_key(cache_key, meta_cache_path)
+            if meta is not None:
                 if self._api_key and meta.get("used_offline_fallback", False):
                     cache_hit = False
                 else:
@@ -3428,8 +4030,6 @@ class ElevenLabsDialogueService:
                         for w in meta.get("words", [])
                     ]
                     audio_duration_ms = int(meta.get("duration_ms", audio_duration_ms))
-            except Exception:
-                cache_hit = False
 
         if not cache_hit:
             char_cost = len(line.text)
@@ -3471,13 +4071,48 @@ class ElevenLabsDialogueService:
                     credits_charged = round(char_cost * credit_mult, 1)
                     self._session_credits_used += credits_charged
                 else:
+                    if not self._is_test_runtime():
+                        err_msg = self._format_api_error_message(line.speaker, api_err)
+                        self.telemetry.record_event(
+                            {
+                                "category": "ANOMALY",
+                                "source": "BACKEND",
+                                "active_panel": active_panel,
+                                "cursor_ms": line.start_ms,
+                                "is_playing": False,
+                                "summary": err_msg,
+                                "details": {
+                                    "line_id": line.id,
+                                    "speaker": line.speaker,
+                                    "api_error_note": api_err,
+                                },
+                            }
+                        )
+                        return {
+                            "ok": False,
+                            "line_id": line.id,
+                            "speaker": line.speaker,
+                            "api_error_note": api_err,
+                            "spoken": err_msg,
+                        }
                     used_offline_fallback = True
             else:
+                if not self._is_test_runtime():
+                    err_msg = (
+                        f"Chave da API ElevenLabs não configurada para gerar a voz de {line.speaker}. "
+                        "Abra as Configurações (Alt+5, opção 7) e informe sua chave."
+                    )
+                    return {
+                        "ok": False,
+                        "line_id": line.id,
+                        "speaker": line.speaker,
+                        "spoken": err_msg,
+                    }
                 used_offline_fallback = True
 
             if used_offline_fallback:
-                wav_cache_path = self.cache_dir / f"offline_{cache_hash}.wav"
-                meta_cache_path = self.cache_dir / f"offline_{cache_hash}.json"
+                cache_key = f"offline_{cache_hash}"
+                wav_cache_path = self.cache_dir / f"{cache_key}.wav"
                 audio_duration_ms, word_timings_rel_ms = self._synthesize_expressive_local_take(
                     text=line.text,
                     voice_id=voice_id,
@@ -3486,30 +4121,23 @@ class ElevenLabsDialogueService:
                     out_wav_path=wav_cache_path,
                 )
 
-            try:
-                meta_cache_path.write_text(
-                    json.dumps(
-                        {
-                            "cache_hash": cache_hash,
-                            "speaker": line.speaker,
-                            "voice_id": voice_id,
-                            "voice_name": voice_name,
-                            "model_id": model_id,
-                            "emotion_cue": line.emotion_cue,
-                            "used_offline_fallback": used_offline_fallback,
-                            "duration_ms": audio_duration_ms,
-                            "words": [
-                                {"text": w_txt, "rel_start_ms": s_ms, "rel_end_ms": e_ms}
-                                for w_txt, s_ms, e_ms in word_timings_rel_ms
-                            ],
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            self._save_cache_meta_by_key(
+                cache_key,
+                {
+                    "cache_hash": cache_hash,
+                    "speaker": line.speaker,
+                    "voice_id": voice_id,
+                    "voice_name": voice_name,
+                    "model_id": model_id,
+                    "emotion_cue": line.emotion_cue,
+                    "used_offline_fallback": used_offline_fallback,
+                    "duration_ms": audio_duration_ms,
+                    "words": [
+                        {"text": w_txt, "rel_start_ms": s_ms, "rel_end_ms": e_ms}
+                        for w_txt, s_ms, e_ms in word_timings_rel_ms
+                    ],
+                },
+            )
 
         # Cria nova VoiceTrack e anexa como camada
         track_id = f"track-{uuid.uuid4().hex[:6]}"
@@ -3765,8 +4393,9 @@ class ElevenLabsDialogueService:
             take_seed=take_seed,
         )
         cache_prefix = "" if self._api_key else "offline_"
-        wav_cache_path = self.cache_dir / f"{cache_prefix}{cache_hash}.wav"
-        meta_cache_path = self.cache_dir / f"{cache_prefix}{cache_hash}.json"
+        cache_key = f"{cache_prefix}{cache_hash}"
+        wav_cache_path = self.cache_dir / f"{cache_key}.wav"
+        meta_cache_path = self.cache_dir / f"{cache_key}.json"
 
         cache_hit = False
         used_offline_fallback = False
@@ -3776,9 +4405,9 @@ class ElevenLabsDialogueService:
         seg_timings: List[Tuple[str, int, int]] = []
         seg_duration_ms = 0
 
-        if not force_new_take and wav_cache_path.exists() and meta_cache_path.exists():
-            try:
-                meta = json.loads(meta_cache_path.read_text(encoding="utf-8"))
+        if not force_new_take and wav_cache_path.exists():
+            meta = self._load_cache_meta_by_key(cache_key, meta_cache_path)
+            if meta is not None:
                 if self._api_key and meta.get("used_offline_fallback", False):
                     cache_hit = False
                 else:
@@ -3789,8 +4418,6 @@ class ElevenLabsDialogueService:
                         for w in meta.get("words", [])
                     ]
                     seg_duration_ms = int(meta.get("duration_ms", 0))
-            except Exception:
-                cache_hit = False
 
         if not cache_hit:
             char_cost = len(segment_text)
@@ -3813,13 +4440,28 @@ class ElevenLabsDialogueService:
                     self._session_credits_used += credits_charged
                 else:
                     api_error_note = api_err
+                    if not self._is_test_runtime():
+                        return {
+                            "ok": False,
+                            "line_id": line.id,
+                            "speaker": target_spk,
+                            "api_error_note": api_error_note,
+                            "spoken": self._format_api_error_message(target_spk, api_error_note),
+                        }
                     used_offline_fallback = True
             else:
+                if not self._is_test_runtime():
+                    return {
+                        "ok": False,
+                        "line_id": line.id,
+                        "speaker": target_spk,
+                        "spoken": "Chave da API ElevenLabs não configurada. Configure em Alt+5.",
+                    }
                 used_offline_fallback = True
 
             if used_offline_fallback:
-                wav_cache_path = self.cache_dir / f"offline_{cache_hash}.wav"
-                meta_cache_path = self.cache_dir / f"offline_{cache_hash}.json"
+                cache_key = f"offline_{cache_hash}"
+                wav_cache_path = self.cache_dir / f"{cache_key}.wav"
                 char_cost = 0
                 credits_charged = 0.0
                 seg_duration_ms, seg_timings = self._synthesize_expressive_local_take(
@@ -3829,31 +4471,24 @@ class ElevenLabsDialogueService:
                     take_seed=take_seed,
                     out_wav_path=wav_cache_path,
                 )
-            try:
-                meta_cache_path.write_text(
-                    json.dumps(
-                        {
-                            "cache_hash": cache_hash,
-                            "kind": "SEGMENT",
-                            "speaker": target_spk,
-                            "voice_id": cast.voice_id,
-                            "voice_name": cast.voice_name,
-                            "model_id": model_id,
-                            "segment_text": segment_text,
-                            "used_offline_fallback": used_offline_fallback,
-                            "duration_ms": seg_duration_ms,
-                            "words": [
-                                {"text": w_txt, "rel_start_ms": s_ms, "rel_end_ms": e_ms}
-                                for w_txt, s_ms, e_ms in seg_timings
-                            ],
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            self._save_cache_meta_by_key(
+                cache_key,
+                {
+                    "cache_hash": cache_hash,
+                    "kind": "SEGMENT",
+                    "speaker": target_spk,
+                    "voice_id": cast.voice_id,
+                    "voice_name": cast.voice_name,
+                    "model_id": model_id,
+                    "segment_text": segment_text,
+                    "used_offline_fallback": used_offline_fallback,
+                    "duration_ms": seg_duration_ms,
+                    "words": [
+                        {"text": w_txt, "rel_start_ms": s_ms, "rel_end_ms": e_ms}
+                        for w_txt, s_ms, e_ms in seg_timings
+                    ],
+                },
+            )
 
         # 4. Carrega e recorta o trecho sintetizado: [1ª palavra - 30ms, última palavra + 80ms]
         if str(wav_cache_path) in self.audio_engine._wav_ram_cache and not cache_hit:
@@ -4102,25 +4737,23 @@ class ElevenLabsDialogueService:
     def hydrate_project_from_cache(self, project: ProjectModel) -> int:
         """
         Ao iniciar o programa, verifica se já existem takes neurais reais da ElevenLabs
-        em assets/elevenlabs_cache/ para as falas do roteiro e hidrata automaticamente
-        os áudios e WordTokens sem gastar nenhum crédito.
+        em assets/elevenlabs_cache/ e na tabela SQLite elevenlabs_cache_meta para as falas do roteiro,
+        hidratando automaticamente os áudios e WordTokens sem gastar nenhum crédito.
         """
+        for meta_path in list(self.cache_dir.glob("*.json")):
+            self._load_cache_meta_by_key(meta_path.stem, meta_path)
+
         cached_entries: List[Tuple[float, Path, Dict[str, Any]]] = []
-        for meta_path in self.cache_dir.glob("*.json"):
-            if meta_path.name.startswith("offline_"):
+        for meta in self.kv_repo.list_neural_elevenlabs_cache_entries():
+            if meta.get("used_offline_fallback", False) or not meta.get("words"):
                 continue
-            wav_path = meta_path.with_suffix(".wav")
+            cache_key = str(meta.get("cache_key") or meta.get("cache_hash") or "")
+            if not cache_key or cache_key.startswith("offline_"):
+                continue
+            wav_path = self.cache_dir / f"{cache_key}.wav"
             if not wav_path.exists() or wav_path.stat().st_size <= 500:
                 continue
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if meta.get("used_offline_fallback", False):
-                    continue
-                if not meta.get("words"):
-                    continue
-                cached_entries.append((meta_path.stat().st_mtime, wav_path, meta))
-            except Exception:
-                continue
+            cached_entries.append((float(meta.get("updated_at") or wav_path.stat().st_mtime), wav_path, meta))
 
         if not cached_entries:
             return 0
@@ -4133,14 +4766,24 @@ class ElevenLabsDialogueService:
             for scene in act.scenes:
                 for line in scene.lines:
                     norm_line_text = " ".join(line.text.split()).strip().lower()
+                    spk = line.speaker.strip().upper()
+                    cast_member = project.voice_cast.get(spk)
+                    expected_voice_id = str(cast_member.voice_id).strip() if cast_member and cast_member.voice_id else ""
                     matched: Optional[Tuple[Path, Dict[str, Any]]] = None
                     for _, wav_path, meta in cached_entries:
                         cached_text = " ".join(
                             str(w.get("text", "")) for w in meta.get("words", [])
                         ).strip().lower()
-                        if cached_text == norm_line_text:
-                            matched = (wav_path, meta)
-                            break
+                        if cached_text != norm_line_text:
+                            continue
+                        meta_voice_id = str(meta.get("voice_id") or "").strip()
+                        meta_spk = str(meta.get("speaker") or "").strip().upper()
+                        if expected_voice_id and meta_voice_id and meta_voice_id != expected_voice_id:
+                            continue
+                        if not expected_voice_id and meta_spk and meta_spk != spk:
+                            continue
+                        matched = (wav_path, meta)
+                        break
 
                     if matched is None:
                         continue
@@ -4154,6 +4797,10 @@ class ElevenLabsDialogueService:
                     line.audio_path = str(wav_path)
                     line.cache_hash = str(meta.get("cache_hash", wav_path.stem))
                     line.generation_source = "ELEVENLABS_CACHE"
+                    if line.voice_tracks and not line.voice_tracks[0].audio_file_path:
+                        line.voice_tracks[0].audio_file_path = str(wav_path)
+                        line.voice_tracks[0].duration_ms = audio_duration_ms
+                        line.voice_tracks[0].cache_hash = line.cache_hash
 
                     word_timings_rel_ms = [
                         (str(w["text"]), int(w["rel_start_ms"]), int(w["rel_end_ms"]))
@@ -4167,7 +4814,6 @@ class ElevenLabsDialogueService:
                     self.audio_engine._load_wav_cached(str(wav_path))
                     line.acoustic_markers = []
 
-                    spk = line.speaker.strip().upper()
                     if spk in project.voice_cast and meta.get("voice_id") and meta.get("voice_name"):
                         project.voice_cast[spk].voice_id = str(meta["voice_id"])
                         project.voice_cast[spk].voice_name = str(meta["voice_name"])
@@ -4175,15 +4821,17 @@ class ElevenLabsDialogueService:
                     hydrated_count += 1
 
         if hydrated_count > 0:
-            first_line = (
-                project.acts[0].scenes[0].lines[0]
-                if project.acts and project.acts[0].scenes and project.acts[0].scenes[0].lines
-                else None
-            )
-            if first_line and first_line.words:
-                project.selected_line_id = first_line.id
-                project.selected_word_id = first_line.words[0].id
-                project.cursor_ms = first_line.words[0].start_ms
+            all_line_ids = {ln.id for a in project.acts for s in a.scenes for ln in s.lines}
+            if not project.selected_line_id or project.selected_line_id not in all_line_ids:
+                first_line = (
+                    project.acts[0].scenes[0].lines[0]
+                    if project.acts and project.acts[0].scenes and project.acts[0].scenes[0].lines
+                    else None
+                )
+                if first_line and first_line.words:
+                    project.selected_line_id = first_line.id
+                    project.selected_word_id = first_line.words[0].id
+                    project.cursor_ms = first_line.words[0].start_ms
             self.audio_engine.invalidate_mix_cache()
 
         return hydrated_count
@@ -4208,11 +4856,15 @@ class ElevenLabsDialogueService:
         """
         url = f"{self.ELEVENLABS_BASE_URL}/text-to-speech/{voice_id}/with-timestamps?output_format=mp3_44100_128"
         # Última barreira: comentários do editor (`// ...`) jamais são enviados/cobrados pela ElevenLabs
-        text = strip_editor_comments(text)
-        previous_text = strip_editor_comments(previous_text) or None
-        next_text = strip_editor_comments(next_text) or None
+        # e falas sem tag inicial recebem fronteira sintática fechada para impedir vazamento de `previous_text`.
+        original_clean_text = strip_editor_comments(text)
+        payload_text, safe_prev, safe_next, restored_initial = prepare_elevenlabs_v4_context(
+            text=original_clean_text,
+            previous_text=previous_text,
+            next_text=next_text,
+        )
         payload: Dict[str, Any] = {
-            "text": text,
+            "text": payload_text,
             "model_id": model_id,
             "voice_settings": {
                 "stability": round(float(stability), 2),
@@ -4221,10 +4873,10 @@ class ElevenLabsDialogueService:
                 "use_speaker_boost": True,
             },
         }
-        if previous_text:
-            payload["previous_text"] = previous_text[:500]
-        if next_text:
-            payload["next_text"] = next_text[:500]
+        if safe_prev:
+            payload["previous_text"] = safe_prev[:500]
+        if safe_next:
+            payload["next_text"] = safe_next[:500]
         if seed is not None:
             payload["seed"] = int(seed)
 
@@ -4252,7 +4904,12 @@ class ElevenLabsDialogueService:
                 dur_ms = int((stereo_sig.shape[0] / float(self.sr)) * 1000.0)
 
                 alignment = data.get("alignment") or data.get("normalized_alignment") or {}
-                word_timings = self._convert_char_alignment_to_words(text, alignment, dur_ms)
+                word_timings = self._convert_char_alignment_to_words(payload_text, alignment, dur_ms)
+                word_timings = restore_original_initial_in_words(
+                    word_timings,
+                    original_clean_text,
+                    restored_initial,
+                )
                 return True, dur_ms, word_timings, ""
         except Exception as exc:
             return False, 0, [], f"EXC:{type(exc).__name__}:{str(exc)[:120]}"

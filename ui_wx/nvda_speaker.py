@@ -1,3 +1,4 @@
+# Role: adapter
 """Motor Nativo de Fala e Silêncio Cirúrgico para o NVDA (nvdaControllerClient64.dll + UIA Fallback).
 
 Cumpre estritamente:

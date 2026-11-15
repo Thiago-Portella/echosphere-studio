@@ -247,53 +247,56 @@ class TestChallengerM4CommandParser:
         Verifies that adding a plugin, bypassing it, and removing it
         immediately trigger auto_save() and persist the exact state to disk.
         """
-        projects_dir = Path("t:/codigos/echosphere-studio/projects")
-        proj_path = projects_dir / "challenger-autosave-verification.echo.json"
+        slug = "challenger-autosave-verification"
         try:
-            # 1. Create a dedicated project on disk
+            # 1. Create a dedicated project in SQLite
             res_new = client.post("/api/projects/new", json={"title": "Challenger AutoSave Verification"})
             assert res_new.status_code == 200
-            assert proj_path.exists(), "New project file was not created on disk"
+            new_data = res_new.json()
+            slug = new_data.get("slug") or new_data.get("project", {}).get("slug") or slug
+            loaded_new = state.project_service.project_repo.load_project(slug)
+            assert loaded_new is not None, "New project was not created in SQLite"
 
             # 2. Add plugin via command palette
             res_add = client.post("/api/command", json={"command": "/plugin vozes gband"})
             assert res_add.status_code == 200
             assert res_add.json().get("ok") is True
 
-            # Verify persisted to disk immediately
-            with open(proj_path, "r", encoding="utf-8") as f:
-                disk_data = json.load(f)
+            # Verify persisted to SQLite immediately
+            loaded_1 = state.project_service.project_repo.load_project(slug)
+            assert loaded_1 is not None
+            disk_data = loaded_1[0].model_dump()
             v_chain = disk_data["stems"]["VOICES"]["fx_chain"]
-            assert any("gband" in p["plugin_id"] for p in v_chain), "Plugin not persisted on disk after /plugin"
+            assert any("gband" in p["plugin_id"] for p in v_chain), "Plugin not persisted in SQLite after /plugin"
 
             # 3. Toggle bypass via command palette
             res_byp = client.post("/api/command", json={"command": "/bypass vozes gband"})
             assert res_byp.status_code == 200
             assert res_byp.json().get("ok") is True
 
-            with open(proj_path, "r", encoding="utf-8") as f:
-                disk_data2 = json.load(f)
+            loaded_2 = state.project_service.project_repo.load_project(slug)
+            assert loaded_2 is not None
+            disk_data2 = loaded_2[0].model_dump()
             v_chain2 = disk_data2["stems"]["VOICES"]["fx_chain"]
             gband_inst = next(p for p in v_chain2 if "gband" in p["plugin_id"])
-            assert gband_inst["bypassed"] is True, "Bypass status not persisted on disk after /bypass"
+            assert gband_inst["bypassed"] is True, "Bypass status not persisted in SQLite after /bypass"
 
             # 4. Remove plugin via command palette
             res_rem = client.post("/api/command", json={"command": "/remover plugin vozes gband"})
             assert res_rem.status_code == 200
             assert res_rem.json().get("ok") is True
 
-            with open(proj_path, "r", encoding="utf-8") as f:
-                disk_data3 = json.load(f)
+            loaded_3 = state.project_service.project_repo.load_project(slug)
+            assert loaded_3 is not None
+            disk_data3 = loaded_3[0].model_dump()
             v_chain3 = disk_data3["stems"]["VOICES"]["fx_chain"]
-            assert not any("gband" in p["plugin_id"] for p in v_chain3), "Plugin still on disk after /remover plugin"
+            assert not any("gband" in p["plugin_id"] for p in v_chain3), "Plugin still in SQLite after /remover plugin"
 
         finally:
             client.post("/api/projects/open", json={"filename": "demo"})
-            if proj_path.exists():
-                try:
-                    proj_path.unlink()
-                except OSError:
-                    pass
+            loaded_clean = state.project_service.project_repo.load_project(slug)
+            if loaded_clean is not None:
+                state.project_service.project_repo.delete_project(loaded_clean[0].id)
 
     # =========================================================================
     # 7. UNKNOWN PLUGINS, MALFORMED ARGUMENTS & ERROR REPORTING
@@ -323,6 +326,35 @@ class TestChallengerM4CommandParser:
             assert "spoken" in data and len(data["spoken"]) > 0, f"No spoken message for '{cmd}'"
 
     # =========================================================================
+    # 9. LOTE 4 BUG-P1-07 E VALIDACOES DE COMANDOS REFINADOS
+    # =========================================================================
+
+    def test_lote4_decimal_comma_offset_and_cut_silence_ms(self) -> None:
+        """Valida que vírgula decimal em offset e corte de silêncio com ms funcionam perfeitamente."""
+        from backend.services.command_parser import _parse_offset_and_entry_mode
+
+        off, mode, cleaned = _parse_offset_and_entry_mode("sfx trovão -1,5s antes da palavra")
+        assert off == -1500
+        assert "trovão" in cleaned
+
+        # Testa corte de silencio com unidade em milissegundos
+        res = client.post("/api/command", json={"command": "/cortar silencio 150ms"})
+        assert res.status_code == 200
+        data = res.json()
+        assert data.get("ok") is True
+        assert data.get("action") == "BATCH_CLEANUP"
+
+        # Testa telemetria
+        res_tel = client.post("/api/command", json={"command": "/telemetria"})
+        assert res_tel.status_code == 200
+        assert res_tel.json().get("action") == "TELEMETRY_ON"
+
+        # Testa renomear cena diretamente
+        res_scene = client.post("/api/command", json={"command": "/renomear cena O Grande Castelo"})
+        assert res_scene.status_code == 200
+        assert res_scene.json().get("action") == "SCENE_UPDATED"
+
+    # =========================================================================
     # 8. DISK HYGIENE VERIFICATION
     # =========================================================================
 
@@ -334,9 +366,7 @@ class TestChallengerM4CommandParser:
         - a-ultima-frequencia-da-floresta.echo.json
         Zero temporary test projects or leaked test files.
         """
-        projects_dir = Path("t:/codigos/echosphere-studio/projects")
-        assert projects_dir.exists()
-        allowed = {"conto-do-vento.echo.json", "epopeia-das-sombras-final.echo.json", "a-ultima-frequencia-da-floresta.echo.json"}
-        actual = {p.name for p in projects_dir.glob("*.echo.json")}
-        leaked = actual - allowed
-        assert not leaked, f"DISK HYGIENE FAILURE: Leaked files in projects/: {leaked}"
+        from backend.tests.conftest import CANONICAL_SLUGS
+        actual_slugs = {str(r["slug"]) for r in state.project_service.project_repo.list_projects_metadata()}
+        leaked = actual_slugs - CANONICAL_SLUGS
+        assert not leaked, f"SQLITE HYGIENE FAILURE: Leaked projects in SQLite: {leaked}"

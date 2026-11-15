@@ -1,3 +1,4 @@
+# Role: controller
 """Ponto de Entrada Principal do Echosphere Studio (100% Python / wxPython Nativo e Executável Único).
 
 Inicia:
@@ -32,16 +33,55 @@ class _NullStream(io.TextIOBase):
         return False
 
 
-if sys.stdout is None:
-    sys.stdout = _NullStream()
-if sys.stderr is None:
-    sys.stderr = _NullStream()
+def _init_standard_streams() -> None:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import msvcrt
+            kernel32 = ctypes.windll.kernel32
+            if sys.stdout is None:
+                h_out = kernel32.GetStdHandle(-11)
+                ftype_out = kernel32.GetFileType(h_out) if h_out and h_out != -1 else 0
+                if ftype_out in (1, 2, 3):
+                    fd_out = msvcrt.open_osfhandle(h_out, 0)
+                    sys.stdout = io.TextIOWrapper(io.FileIO(fd_out, mode="w", closefd=False), encoding="utf-8", errors="replace")
+                elif kernel32.AttachConsole(-1):
+                    sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+                    sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+
+            if sys.stderr is None:
+                h_err = kernel32.GetStdHandle(-12)
+                ftype_err = kernel32.GetFileType(h_err) if h_err and h_err != -1 else 0
+                if ftype_err in (1, 2, 3):
+                    fd_err = msvcrt.open_osfhandle(h_err, 0)
+                    sys.stderr = io.TextIOWrapper(io.FileIO(fd_err, mode="w", closefd=False), encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    if sys.stdout is None:
+        sys.stdout = _NullStream()
+    if sys.stderr is None:
+        sys.stderr = _NullStream()
+
+
+_init_standard_streams()
+
+from backend.version import APP_NAME, APP_VERSION, get_version_info
+
+if any(arg in ("--version", "-v") for arg in sys.argv[1:]):
+    _vinfo = get_version_info()
+    try:
+        sys.stdout.write(f"{_vinfo['app_name']} {_vinfo['version']}\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    if __name__ == "__main__":
+        sys.exit(0)
 
 import uvicorn
 import wx
 
 import backend.main as bm
-from backend.version import APP_NAME, APP_VERSION, get_version_info
 from ui_wx.controller import StudioController
 from ui_wx.main_frame import EchosphereMainFrame
 
@@ -110,7 +150,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.version:
         vinfo = get_version_info()
-        msg = f"{vinfo['app_name']} v{vinfo['version']} ({vinfo['runtime_mode']}) - Build {vinfo['build_date']}"
+        msg = f"{vinfo['app_name']} {vinfo['version']}"
         try:
             sys.stdout.write(msg + "\n")
             sys.stdout.flush()

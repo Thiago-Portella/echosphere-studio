@@ -1,5 +1,7 @@
+# Role: service
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -11,18 +13,13 @@ import soundfile as sf
 from scipy import signal
 
 from backend.engine.dsp_analyzer import DspAnalyzer
+from backend.engine.lru_wav_cache import LruWavCache
+from backend.engine.room_tone_policy import extract_room_tone_footprint, generate_room_tone_fill, should_apply_room_tone
+from backend.engine.scene_mix_cache import SceneMixCache
 from backend.engine.spatial_painter import SpatialPainter
 from backend.engine.vst_host import VstHostEngine
 from backend.models.project import (
-    AcousticEventType,
-    AnchoredEvent,
-    DialogueLine,
-    ProjectModel,
-    Scene,
-    SpatialPreset,
-    StemLayer,
-    VoiceTrack,
-    WordToken,
+    AcousticEventType, AnchoredEvent, DialogueLine, ProjectModel, Scene, SpatialPreset, StemLayer, VoiceTrack, WordToken,
 )
 
 try:
@@ -53,8 +50,9 @@ class AudioEngine:
         self.vst_host = VstHostEngine(sample_rate=sample_rate)
         self.exports_dir = base_dir / "exports"
         self.exports_dir.mkdir(parents=True, exist_ok=True)
-        # Cache em RAM para resposta em < 2ms (Zero Disk I/O durante teclas!)
-        self._wav_ram_cache: Dict[str, np.ndarray] = {}
+        # Cache LRU em RAM (teto de 512 MB) e cache granular por Cena
+        self._wav_ram_cache = LruWavCache(target_sr=sample_rate)
+        self._scene_mix_cache = SceneMixCache()
         self._cached_mix_master: Optional[np.ndarray] = None
         self._cached_voice_bus: Optional[np.ndarray] = None
         self._cached_bg_bus: Optional[np.ndarray] = None
@@ -93,7 +91,7 @@ class AudioEngine:
         self._init_persistent_stream()
 
     def _init_persistent_stream(self) -> None:
-        if not HAS_SOUNDDEVICE:
+        if not HAS_SOUNDDEVICE or getattr(self, "_headless_test_stream_disabled", False):
             return
         # Fechar streams anteriores de forma segura
         if self._stream is not None:
@@ -165,22 +163,25 @@ class AudioEngine:
             try:
                 def _monitor_callback(outdata: np.ndarray, frames: int, _time: Any, _status: Any) -> None:
                     with self._pb_lock:
-                        if self._monitor_buffer is None:
+                        if self._monitor_buffer is None or self._monitor_buffer.shape[0] == 0:
                             outdata.fill(0.0)
                             return
-                        rem = self._monitor_buffer.shape[0] - self._monitor_pos
-                        if rem <= 0 and self._pb_loop and self._monitor_buffer.shape[0] > 0:
-                            self._monitor_pos = 0
-                            rem = self._monitor_buffer.shape[0]
-                        if rem <= 0:
-                            self._monitor_buffer = None
-                            outdata.fill(0.0)
-                            return
-                        n = min(frames, rem)
-                        outdata[:n] = self._monitor_buffer[self._monitor_pos : self._monitor_pos + n]
-                        if n < frames:
-                            outdata[n:].fill(0.0)
-                        self._monitor_pos += n
+                        written = 0
+                        while written < frames:
+                            rem = self._monitor_buffer.shape[0] - self._monitor_pos
+                            if rem <= 0:
+                                if self._pb_loop and self._monitor_buffer.shape[0] > 0:
+                                    self._monitor_pos = 0
+                                    rem = self._monitor_buffer.shape[0]
+                                else:
+                                    self._monitor_buffer = None
+                                    self._monitor_pos = 0
+                                    outdata[written:].fill(0.0)
+                                    return
+                            chunk = min(frames - written, rem)
+                            outdata[written : written + chunk] = self._monitor_buffer[self._monitor_pos : self._monitor_pos + chunk]
+                            self._monitor_pos += chunk
+                            written += chunk
 
                 self._monitor_stream = sd.OutputStream(
                     device=self.monitor_output_device_id,
@@ -258,8 +259,44 @@ class AudioEngine:
                 },
             ]
 
+        output_devices: List[Dict[str, Any]] = []
+        raw_outputs = [
+            d
+            for d in devices
+            if int(d.get("max_output_channels", 0)) > 0
+            and not str(d.get("name", "")).strip().startswith("@System")
+            and "mapeador de som" not in str(d.get("name", "")).lower()
+            and "driver de som prim" not in str(d.get("name", "")).lower()
+            and "sound mapper" not in str(d.get("name", "")).lower()
+            and "primary sound driver" not in str(d.get("name", "")).lower()
+        ]
+        # Prefere nomes completos (WASAPI / DirectSound) sobre nomes truncados em 31 caracteres do MME
+        sorted_candidates = sorted(
+            raw_outputs,
+            key=lambda x: (-len(str(x.get("name", "")).strip()), int(x.get("id", 0))),
+        )
+        seen_names: List[str] = []
+        for cand in sorted_candidates:
+            nm = " ".join(str(cand.get("name", "")).split()).strip()
+            if not nm:
+                continue
+            nm_low = nm.lower()
+            # Ignora se já vimos o mesmo nome completo ou se este for apenas prefixo truncado (MME 31 chars) de um já visto
+            if any(
+                existing == nm_low or (len(nm_low) >= 28 and existing.startswith(nm_low))
+                for existing in seen_names
+            ):
+                continue
+            seen_names.append(nm_low)
+            output_devices.append({**cand, "name": nm})
+
+        output_devices.sort(key=lambda x: int(x.get("id", 0)))
+        if not output_devices:
+            output_devices = [d for d in devices if int(d.get("max_output_channels", 0)) > 0] or list(devices)
+
         return {
             "devices": devices,
+            "output_devices": output_devices,
             "default_output": default_output,
             "default_input": default_input,
         }
@@ -310,13 +347,14 @@ class AudioEngine:
             self._recording_stream = None
 
     def invalidate_mix_cache(self) -> None:
-        self._mix_dirty = True
+        self._mix_dirty = True; self._scene_mix_cache.clear()
 
     def _load_wav_cached(self, path_str: str) -> Optional[np.ndarray]:
         if not path_str:
             return None
-        if path_str in self._wav_ram_cache:
-            return self._wav_ram_cache[path_str]
+        cached = self._wav_ram_cache.get(path_str)
+        if cached is not None:
+            return cached
         p = Path(path_str)
         if not p.is_absolute():
             p = self.base_dir / p
@@ -331,27 +369,25 @@ class AudioEngine:
                     p = mirror
             else:
                 return None
+        canonical_key = str(p.resolve())
+        cached = self._wav_ram_cache.get(canonical_key)
+        if cached is not None:
+            return cached
+        stereo = self._wav_ram_cache.load(canonical_key)
+        return stereo
+
+    def _invalidate_wav_cache(self, path_str: Optional[str]) -> None:
+        if not path_str:
+            return
         try:
-            sig, file_sr = sf.read(str(p), dtype="float32", always_2d=True)
-            if sig.shape[1] == 1:
-                stereo = np.column_stack([sig[:, 0], sig[:, 0]]).astype(np.float32)
-            else:
-                stereo = sig[:, :2].astype(np.float32)
-            if int(file_sr) != int(self.sr) and stereo.shape[0] > 0:
-                old_len = stereo.shape[0]
-                new_len = max(1, int(old_len * (float(self.sr) / float(file_sr))))
-                x_old = np.linspace(0.0, 1.0, old_len, dtype=np.float32)
-                x_new = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
-                stereo = np.column_stack(
-                    [
-                        np.interp(x_new, x_old, stereo[:, 0]),
-                        np.interp(x_new, x_old, stereo[:, 1]),
-                    ]
-                ).astype(np.float32)
-            self._wav_ram_cache[path_str] = stereo
-            return stereo
+            p = Path(path_str)
+            if not p.is_absolute():
+                p = self.base_dir / p
+            resolved = str(p.resolve())
+            self._wav_ram_cache.pop(resolved, None)
+            self._wav_ram_cache.pop(path_str, None)
         except Exception:
-            return None
+            self._wav_ram_cache.pop(path_str, None)
 
     def find_word_by_id(self, project: ProjectModel, word_id: Optional[str]) -> Tuple[Optional[Scene], Optional[DialogueLine], Optional[WordToken]]:
         if not word_id:
@@ -487,6 +523,11 @@ class AudioEngine:
                                     tw.start_ms = max(0, tw.start_ms + shift_ms)
                                     tw.end_ms = max(tw.start_ms + 40, tw.end_ms + shift_ms)
                                     seen_tokens.add(id(tw))
+                            for uw in getattr(trk, "unaligned_words", []) or []:
+                                if id(uw) not in seen_tokens:
+                                    uw.start_ms = max(0, uw.start_ms + shift_ms)
+                                    uw.end_ms = max(uw.start_ms + 40, uw.end_ms + shift_ms)
+                                    seen_tokens.add(id(uw))
                         for m in line.acoustic_markers:
                             m.start_ms = max(0, m.start_ms + shift_ms)
                             m.end_ms = max(m.start_ms + 20, m.end_ms + shift_ms)
@@ -501,24 +542,28 @@ class AudioEngine:
                             t_wav = self._load_wav_cached(trk.audio_file_path or getattr(trk, "audio_path", None) or "")
                             if t_wav is not None and t_wav.shape[0] > max_track_samples:
                                 max_track_samples = t_wav.shape[0]
-                        tw_list = getattr(trk, "words", None) or []
-                        if tw_list:
-                            t_off = int(getattr(trk, "time_offset_ms", 0) or 0)
-                            t_base = line.start_ms + t_off
-                            first_rel_ref = max(0, min(500, (line.words[0].start_ms - line.start_ms) if line.words else 80))
-                            if tw_list[0].start_ms < t_base or (tw_list[0].start_ms - t_base) > 1200:
-                                fix_shift = (t_base + first_rel_ref) - tw_list[0].start_ms
-                                for tw in tw_list:
-                                    tw.start_ms = max(t_base, tw.start_ms + fix_shift)
-                                    tw.end_ms = max(tw.start_ms + 40, tw.end_ms + fix_shift)
+                        for w_collection in (getattr(trk, "words", None) or [], getattr(trk, "unaligned_words", None) or []):
+                            if w_collection:
+                                t_off = int(getattr(trk, "time_offset_ms", 0) or 0)
+                                t_base = line.start_ms + t_off
+                                first_rel_ref = max(0, min(500, (line.words[0].start_ms - line.start_ms) if line.words else 80))
+                                if w_collection[0].start_ms < t_base or (w_collection[0].start_ms - t_base) > 1200:
+                                    fix_shift = (t_base + first_rel_ref) - w_collection[0].start_ms
+                                    for tw in w_collection:
+                                        tw.start_ms = max(t_base, tw.start_ms + fix_shift)
+                                        tw.end_ms = max(tw.start_ms + 40, tw.end_ms + fix_shift)
                     if max_track_samples > 0:
                         real_dur_ms = max(200, int((max_track_samples / float(self.sr)) * 1000.0))
                         line.end_ms = line.start_ms + real_dur_ms
                         if line.words:
                             max_w_end = max(w.end_ms for w in line.words)
                             min_w_start = min(w.start_ms for w in line.words)
-                            # Se os tokens de palavra ultrapassarem o fim da fala ou estiverem desalinhados, reescala proporcionalmente
-                            if max_w_end > line.end_ms or min_w_start < line.start_ms:
+                            # Se apenas a última palavra passar levemente de line.end_ms (<= 300ms), faz clamp sem destruir o offset inicial
+                            if min_w_start >= line.start_ms and max_w_end <= line.end_ms + 300:
+                                for w in line.words:
+                                    w.start_ms = min(line.end_ms - 40, max(line.start_ms, w.start_ms))
+                                    w.end_ms = min(line.end_ms, max(w.start_ms + 40, w.end_ms))
+                            elif max_w_end > line.end_ms or min_w_start < line.start_ms:
                                 old_span = max(100, max_w_end - min_w_start)
                                 usable_dur = max(150, real_dur_ms - 80)
                                 for w in line.words:
@@ -534,11 +579,55 @@ class AudioEngine:
     def resolve_event_timeline_window(self, project: ProjectModel, event: AnchoredEvent) -> Tuple[int, int]:
         """
         Calcula o início e fim real em milissegundos de um evento ancorado:
+        - Se tiver end_anchor_word_id: interrompe a reprodução exatamente na palavra designada com fade-out.
         - Se tiver anchor_word_id:
           - Para SFX pontual com offset_ms == 0, alinha o Sync Point (pico de impacto) no início da palavra.
           - Para AMBIENCE/MUSIC ou quando há offset_ms explícito (ex.: antecedência -3000ms), inicia em word.start_ms + offset_ms.
           - Se loop_scene=True (padrão de AMBIENCE e MUSIC), estende até o fim da cena atual (+ crossfade).
         """
+        # 1. Ponto de saída/parada customizado (end_anchor_word_id ou end_line_id)
+        end_target = getattr(event, "end_anchor_word_id", None)
+        end_line_target = getattr(event, "end_line_id", None)
+        eff_end = None
+
+        if end_target:
+            _, end_line, end_word = self.find_word_by_id(project, end_target)
+            if end_word:
+                eff_end = end_word.end_ms
+            elif end_line:
+                eff_end = end_line.end_ms
+            else:
+                # Fallback: o ID aponta diretamente para uma fala (DialogueLine)
+                _, end_line = self.find_line_by_id(project, end_target)
+                if end_line:
+                    eff_end = end_line.end_ms
+
+        if eff_end is None and end_line_target:
+            _, end_line = self.find_line_by_id(project, end_line_target)
+            if end_line:
+                eff_end = end_line.end_ms
+
+        if eff_end is not None:
+                if event.anchor_word_id:
+                    _, _, st_word = self.find_word_by_id(project, event.anchor_word_id)
+                    eff_sync = (
+                        event.sync_point_ms
+                        if (event.layer == StemLayer.SFX and int(event.offset_ms or 0) == 0)
+                        else 0
+                    )
+                    start_ms = max(0, (st_word.start_ms if st_word else 0) - eff_sync + int(event.offset_ms or 0))
+                elif event.scene_id:
+                    start_ms = max(0, int(event.offset_ms or 0))
+                    for act in project.acts:
+                        for sc in act.scenes:
+                            if sc.id == event.scene_id and sc.lines:
+                                start_ms = max(0, sc.lines[0].start_ms + int(event.offset_ms or 0))
+                                break
+                else:
+                    start_ms = max(0, int(event.offset_ms or 0))
+                return start_ms, max(start_ms + 10, eff_end)
+
+        # 2. Ponto de entrada por palavra (anchor_word_id)
         if event.anchor_word_id:
             sc, _, word = self.find_word_by_id(project, event.anchor_word_id)
             if word:
@@ -558,13 +647,12 @@ class AudioEngine:
                     return start_ms, start_ms + dur
                 return start_ms, start_ms + event.duration_ms
 
-        # Caso seja ambiência/música ancorada na cena inteira
+        # 3. Caso seja ambiência/música ancorada na cena inteira
         for act in project.acts:
             for idx, scene in enumerate(act.scenes):
                 if scene.id == event.scene_id and scene.lines:
                     scene_start = scene.lines[0].start_ms + int(event.offset_ms or 0)
                     scene_end = scene.lines[-1].end_ms
-                    # Se houver uma próxima cena, estende a duração pela janela de crossfade da cena
                     if idx + 1 < len(act.scenes):
                         scene_end += getattr(scene, "crossfade_ms", 1200)
                     eff_start = max(0, scene_start)
@@ -591,23 +679,17 @@ class AudioEngine:
         if has_range:
             cut_start_ms = int(sel_start)  # type: ignore
             cut_end_ms = int(sel_end)      # type: ignore
-            target_scene = None
-            target_line = None
-            for act in project.acts:
-                for sc in act.scenes:
-                    for ln in sc.lines:
-                        if not (ln.end_ms < cut_start_ms or ln.start_ms > cut_end_ms):
-                            target_line = ln
-                            target_scene = sc
-                            break
-                    if target_line:
-                        break
-                if target_line:
-                    break
-            if not target_line:
+            intersecting = [
+                (sc, ln) for act in project.acts for sc in act.scenes for ln in sc.lines
+                if not (ln.end_ms <= cut_start_ms or ln.start_ms >= cut_end_ms)
+            ]
+            if not intersecting:
                 target_scene, target_line = self.find_line_by_id(project, project.selected_line_id)
-            line = target_line
-            scene = target_scene
+                if target_line:
+                    intersecting = [(target_scene, target_line)]
+            if not intersecting:
+                return {"ok": False, "spoken": "Nenhuma fala encontrada para corte."}
+            scene, line = intersecting[0]
             word = None
             is_selection_cut = True
             removed_text = f"intervalo de {cut_start_ms}ms a {cut_end_ms}ms"
@@ -616,6 +698,7 @@ class AudioEngine:
             scene, line, word = self.find_word_by_id(project, target_id)
             if not line or not word:
                 return {"ok": False, "spoken": "Nenhuma palavra ou seleção válida para corte."}
+            intersecting = [(scene, line)]
             cut_start_ms = word.start_ms
             cut_end_ms = word.end_ms
             removed_text = word.text
@@ -718,10 +801,6 @@ class AudioEngine:
                 dest_track_path = audio_dir / f"take_{line.id}_{track.id}_{timestamp_ms}.wav"
                 try:
                     sf.write(str(dest_track_path), spliced_t, self.sr)
-                    if getattr(project, "id", "") not in ("demo", "proj-echosphere-demo"):
-                        mirror_dir = self.base_dir / "assets" / "elevenlabs_cache" / "takes"
-                        mirror_dir.mkdir(parents=True, exist_ok=True)
-                        sf.write(str(mirror_dir / dest_track_path.name), spliced_t, self.sr)
                 except Exception:
                     pass
                 self._wav_ram_cache[str(dest_track_path)] = spliced_t
@@ -838,28 +917,51 @@ class AudioEngine:
                         ev.anchor_word_id = best_w.id
                     else:
                         ev.anchor_word_id = None
+                if getattr(ev, "end_anchor_word_id", None) in deleted_word_ids:
+                    if surviving_words:
+                        best_end_w = min(surviving_words, key=lambda sw: abs(sw.end_ms - cut_end_ms))
+                        ev.end_anchor_word_id = best_end_w.id
+                    else:
+                        ev.end_anchor_word_id = None
 
         # 4. Desloca falas e palavras subsequentes em toda a história (Ripple Automático)
+        touched_ids = {ln.id for _, ln in intersecting}
+        extra_shift_ms = 0
+        for _, extra_ln in intersecting[1:]:
+            ev_s = max(extra_ln.start_ms, cut_start_ms)
+            ev_e = min(extra_ln.end_ms, cut_end_ms)
+            span = max(0, ev_e - ev_s)
+            if span > 0:
+                extra_ln.start_ms = max(0, extra_ln.start_ms - cut_duration_ms)
+                extra_ln.end_ms = max(extra_ln.start_ms + 50, extra_ln.end_ms - cut_duration_ms - span)
+                for ew in extra_ln.words:
+                    if ew.end_ms <= cut_end_ms and ew.start_ms >= cut_start_ms:
+                        deleted_word_ids.add(ew.id)
+                extra_ln.words = [ew for ew in extra_ln.words if ew.id not in deleted_word_ids]
+                extra_ln.text = " ".join(ew.text for ew in extra_ln.words)
+                extra_shift_ms += span
+        total_ripple_ms = cut_duration_ms + extra_shift_ms
         for act in project.acts:
             for sc in act.scenes:
                 for ln in sc.lines:
-                    if ln.id != line.id:
+                    if ln.id not in touched_ids:
                         if ln.start_ms > cut_start_ms:
-                            ln.start_ms = max(0, ln.start_ms - cut_duration_ms)
+                            ln.start_ms = max(0, ln.start_ms - total_ripple_ms)
                         if ln.end_ms > cut_start_ms:
-                            ln.end_ms = max(ln.start_ms + 50, ln.end_ms - cut_duration_ms)
+                            ln.end_ms = max(ln.start_ms + 50, ln.end_ms - total_ripple_ms)
                         seen_tokens: set[int] = set()
                         for w in ln.words:
                             if id(w) not in seen_tokens and w.start_ms > cut_start_ms:
-                                w.start_ms = max(0, w.start_ms - cut_duration_ms)
-                                w.end_ms = max(w.start_ms + 40, w.end_ms - cut_duration_ms)
+                                w.start_ms = max(0, w.start_ms - total_ripple_ms)
+                                w.end_ms = max(w.start_ms + 40, w.end_ms - total_ripple_ms)
                                 seen_tokens.add(id(w))
                         for trk in getattr(ln, "voice_tracks", []) or []:
                             for tw in getattr(trk, "words", []) or []:
                                 if id(tw) not in seen_tokens and tw.start_ms > cut_start_ms:
-                                    tw.start_ms = max(0, tw.start_ms - cut_duration_ms)
-                                    tw.end_ms = max(tw.start_ms + 40, tw.end_ms - cut_duration_ms)
+                                    tw.start_ms = max(0, tw.start_ms - total_ripple_ms)
+                                    tw.end_ms = max(tw.start_ms + 40, tw.end_ms - total_ripple_ms)
                                     seen_tokens.add(id(tw))
+        cut_duration_ms = total_ripple_ms
 
         # 5. Limpa limites de seleção após o corte
         project.selection_start_ms = None
@@ -1125,6 +1227,10 @@ class AudioEngine:
             if getattr(line, "voice_tracks", None)
             else []
         )
+        if getattr(line, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE") and tracks_to_render:
+            active_id = getattr(line, "active_track_id", None)
+            matched = [t for t in tracks_to_render if t.id == active_id]
+            tracks_to_render = matched[:1] if matched else tracks_to_render[:1]
         if not tracks_to_render and line.audio_path:
             raw_v = self._load_wav_cached(line.audio_path)
             if raw_v is not None and raw_v.shape[0] > 0:
@@ -1219,7 +1325,7 @@ class AudioEngine:
             self.recording_scene_id = scene.id if scene else "scene-1"
             self._recording_start_time = time.time()
 
-            if HAS_SOUNDDEVICE:
+            if HAS_SOUNDDEVICE and not getattr(self, "_headless_test_stream_disabled", False):
                 try:
                     def _rec_callback(indata: np.ndarray, frames: int, _time: Any, _status: Any) -> None:
                         with self._recording_lock:
@@ -1323,6 +1429,8 @@ class AudioEngine:
                 self._pb_pos = 0
                 self._pb_abs_start_ms = None
                 self._pb_loop = False
+            self._monitor_buffer = None
+            self._monitor_pos = 0
 
         project.is_recording = False
         project.recording_line_id = None
@@ -1330,13 +1438,17 @@ class AudioEngine:
         _, line = self.find_line_by_id(project, target_line_id)
 
         if frames:
-            audio_cat = np.concatenate(frames, axis=0)
-            if audio_cat.ndim == 1:
-                audio_stereo = np.column_stack([audio_cat, audio_cat]).astype(np.float32)
-            elif audio_cat.shape[1] == 1:
-                audio_stereo = np.column_stack([audio_cat[:, 0], audio_cat[:, 0]]).astype(np.float32)
-            else:
-                audio_stereo = audio_cat[:, :2].astype(np.float32)
+            norm_frames = []
+            for f in frames:
+                arr = np.asarray(f, dtype=np.float32)
+                if arr.ndim == 1:
+                    arr = np.column_stack([arr, arr])
+                elif arr.shape[1] == 1:
+                    arr = np.column_stack([arr[:, 0], arr[:, 0]])
+                else:
+                    arr = arr[:, :2]
+                norm_frames.append(arr)
+            audio_stereo = np.concatenate(norm_frames, axis=0).astype(np.float32)
         else:
             line_dur = float(line.end_ms - line.start_ms) / 1000.0 if line else 1.5
             dur_sec = max(1.2, line_dur if is_overdub else (time.time() - start_time))
@@ -1627,6 +1739,8 @@ class AudioEngine:
                 for ev in getattr(sc, "scene_events", []):
                     if getattr(ev, "anchor_word_id", None):
                         anchored_ids.add(ev.anchor_word_id)
+                    if getattr(ev, "end_anchor_word_id", None):
+                        anchored_ids.add(ev.end_anchor_word_id)
 
         old_words = list(line.words or [])
         res_words: List[WordToken] = []
@@ -1787,6 +1901,8 @@ class AudioEngine:
         delta_gain_db: Optional[float] = None,
         pan: Optional[float] = None,
         delta_pan: Optional[float] = None,
+        pan_end: Optional[float] = None,
+        delta_pan_end: Optional[float] = None,
         offset_ms: Optional[int] = None,
         delta_offset_ms: Optional[int] = None,
         entry_mode: Optional[str] = None,
@@ -1796,6 +1912,8 @@ class AudioEngine:
         fade_in_ms: Optional[int] = None,
         fade_out_ms: Optional[int] = None,
         muted: Optional[bool] = None,
+        end_anchor_word_id: Optional[str] = None,
+        clear_end_anchor: bool = False,
         auto_preview: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -1852,12 +1970,14 @@ class AudioEngine:
             target_evt.gain_db = round(raw_g, 1)
 
         if pan is not None or delta_pan is not None:
-            raw_p = (
-                float(pan)
-                if pan is not None
-                else float(getattr(target_evt, "pan", 0.0) or 0.0) + float(delta_pan or 0.0)
-            )
+            raw_p = float(pan) if pan is not None else float(getattr(target_evt, "pan", 0.0) or 0.0) + float(delta_pan or 0.0)
             target_evt.pan = round(max(-1.0, min(1.0, raw_p)), 2)
+        if pan_end is not None or delta_pan_end is not None:
+            base_pe = getattr(target_evt, "pan_end", None)
+            if base_pe is None:
+                base_pe = float(getattr(target_evt, "pan", 0.0) or 0.0)
+            raw_pe = float(pan_end) if pan_end is not None else float(base_pe) + float(delta_pan_end or 0.0)
+            target_evt.pan_end = round(max(-1.0, min(1.0, raw_pe)), 2)
 
         if spatial_preset is not None:
             target_evt.spatial_preset = spatial_preset
@@ -1890,6 +2010,16 @@ class AudioEngine:
             target_evt.fade_out_ms = max(0, int(fade_out_ms))
         if muted is not None:
             target_evt.muted = bool(muted)
+        if clear_end_anchor:
+            target_evt.end_anchor_word_id = None
+            target_evt.end_line_id = None
+        elif end_anchor_word_id is not None:
+            target_evt.end_anchor_word_id = end_anchor_word_id
+            _, eline, _ = self.find_word_by_id(project, end_anchor_word_id)
+            if not eline:
+                _, eline = self.find_line_by_id(project, end_anchor_word_id)
+            if eline:
+                target_evt.end_line_id = eline.id
 
         # Atualização dinâmica de offset_ms / entry_mode com compensação de Ripple (pushed_ripple_ms)
         old_pushed = int(getattr(target_evt, "pushed_ripple_ms", 0) or 0)
@@ -2355,7 +2485,7 @@ class AudioEngine:
             and self._cached_bg_bus is not None
             and self._cached_report is not None
         ):
-            return self._cached_voice_bus, self._cached_bg_bus, self._cached_report
+            return self._cached_voice_bus.copy(), self._cached_bg_bus.copy(), dict(self._cached_report)
 
         self._sync_line_durations_and_prevent_overlap(project)
 
@@ -2375,11 +2505,17 @@ class AudioEngine:
             for scene in act.scenes:
                 # 1. Vozes (via RAM Cache com suporte a 1:N faixas e fallback legado)
                 for line in scene.lines:
+                    if getattr(line, "muted", False):
+                        continue
                     tracks_to_render = (
                         [t for t in line.voice_tracks if t.enabled]
                         if getattr(line, "voice_tracks", None)
                         else []
                     )
+                    if getattr(line, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE") and tracks_to_render:
+                        active_id = getattr(line, "active_track_id", None)
+                        matched = [t for t in tracks_to_render if t.id == active_id]
+                        tracks_to_render = matched[:1] if matched else tracks_to_render[:1]
                     if not tracks_to_render:
                         raw_v = self._load_wav_cached(line.audio_path or "")
                         if raw_v is not None and raw_v.shape[0] > 0:
@@ -2390,6 +2526,11 @@ class AudioEngine:
                             if line_chain:
                                 res = self.vst_host.process_chain_with_auto_gain(raw_v, line_chain)
                                 raw_v = res[0] if isinstance(res, tuple) else res
+                            # Nível 2: Cadeia de Plugins do Personagem (VoiceCastMember.fx_chain)
+                            spk_v = (line.speaker or "").strip().upper()
+                            if spk_v and spk_v in project.voice_cast and project.voice_cast[spk_v].fx_chain:
+                                res_c = self.vst_host.process_chain_with_auto_gain(raw_v, project.voice_cast[spk_v].fx_chain)
+                                raw_v = res_c[0] if isinstance(res_c, tuple) else res_c
                             v_sig = self.painter.apply_spatial_preset(
                                 raw_v, line.spatial_preset, line.pan, line.gain_db
                             )
@@ -2413,6 +2554,11 @@ class AudioEngine:
                                 if track_chain:
                                     res = self.vst_host.process_chain_with_auto_gain(raw_t, track_chain)
                                     raw_t = res[0] if isinstance(res, tuple) else res
+                                # Nível 2: Cadeia de Plugins do Personagem (VoiceCastMember.fx_chain)
+                                spk_t = (getattr(track, "speaker", None) or line.speaker or "").strip().upper()
+                                if spk_t and spk_t in project.voice_cast and project.voice_cast[spk_t].fx_chain:
+                                    res_ct = self.vst_host.process_chain_with_auto_gain(raw_t, project.voice_cast[spk_t].fx_chain)
+                                    raw_t = res_ct[0] if isinstance(res_ct, tuple) else res_ct
                                 preset = track.spatial_preset or line.spatial_preset
                                 gain_db = track.gain_db
                                 pan = track.pan
@@ -2440,7 +2586,22 @@ class AudioEngine:
                         if evt.loop_scene and e_sig.shape[0] < target_len and e_sig.shape[0] > 0:
                             repeats = (target_len // e_sig.shape[0]) + 1
                             e_sig = np.tile(e_sig, (repeats, 1))[:target_len]
-                        e_sig = self.painter.apply_spatial_preset(e_sig, evt.spatial_preset, evt.pan, evt.gain_db)
+                        elif target_len > 0 and e_sig.shape[0] > target_len:
+                            # Clamping temporal cirúrgico pelo ponto de saída (end_anchor_word_id)
+                            e_sig = e_sig[:target_len]
+
+                        # Nível 1: Cadeia de Plugins do Evento Ancorado (AnchoredEvent.fx_chain)
+                        if getattr(evt, "fx_chain", None):
+                            res_ev = self.vst_host.process_chain_with_auto_gain(e_sig, evt.fx_chain)
+                            e_sig = res_ev[0] if isinstance(res_ev, tuple) else res_ev
+
+                        e_sig = self.painter.apply_spatial_preset(
+                            e_sig,
+                            evt.spatial_preset,
+                            evt.pan,
+                            evt.gain_db,
+                            pan_end=getattr(evt, "pan_end", None),
+                        )
 
                         # 2.1 Envelopes de Fade In e Fade Out no Evento Ancorado (suavização cosseno sem estalo)
                         e_len = e_sig.shape[0]
@@ -2545,11 +2706,20 @@ class AudioEngine:
                 music_bus, voice_bus_for_ducking, project.stems[StemLayer.MUSIC].ducking
             )
 
-        bg_bus = sfx_bus + amb_bus + music_bus
+        voice_bus = np.clip(np.nan_to_num(voice_bus, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
+        bg_bus = np.clip(np.nan_to_num(sfx_bus + amb_bus + music_bus, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
+        master_mix = voice_bus + bg_bus
+        if getattr(project, "master_fx_chain", None):
+            res_m = self.vst_host.process_chain_with_auto_gain(master_mix, project.master_fx_chain)
+            master_mix = res_m[0] if isinstance(res_m, tuple) else res_m
+
         report = self.dsp.measure_mix_health(voice_bus, bg_bus)
         self._cached_voice_bus = voice_bus
         self._cached_bg_bus = bg_bus
-        self._cached_mix_master = np.clip(voice_bus + bg_bus, -0.98, 0.98)
+        self._cached_sfx_bus = sfx_bus
+        self._cached_amb_bus = amb_bus
+        self._cached_music_bus = music_bus
+        self._cached_mix_master = np.clip(master_mix, -0.98, 0.98)
         self._cached_report = report
         self._mix_dirty = False
 
@@ -2622,7 +2792,15 @@ class AudioEngine:
             if evt.loop_scene and e_sig.shape[0] < target_len and e_sig.shape[0] > 0:
                 repeats = (target_len // e_sig.shape[0]) + 1
                 e_sig = np.tile(e_sig, (repeats, 1))[:target_len]
-            e_sig = self.painter.apply_spatial_preset(e_sig, evt.spatial_preset, evt.pan, evt.gain_db)
+            elif target_len > 0 and e_sig.shape[0] > target_len:
+                e_sig = e_sig[:target_len]
+
+            if getattr(evt, "fx_chain", None):
+                res_ev = self.vst_host.process_chain_with_auto_gain(e_sig, evt.fx_chain)
+                e_sig = res_ev[0] if isinstance(res_ev, tuple) else res_ev
+            e_sig = self.painter.apply_spatial_preset(
+                e_sig, evt.spatial_preset, evt.pan, evt.gain_db, pan_end=getattr(evt, "pan_end", None)
+            )
 
             e_len = e_sig.shape[0]
             fade_in_len = max(0, int(self.sr * (getattr(evt, "fade_in_ms", 20) / 1000.0)))
@@ -2811,11 +2989,15 @@ class AudioEngine:
 
         # 3. Modo LINE_ONLY (Espaço): isola exclusivamente o áudio da fala atual (zero vazamento e sem renderizar o resto do projeto!)
         if norm_mode == "LINE_ONLY" and line is not None:
-            tracks_to_render = (
-                [t for t in line.voice_tracks if t.enabled]
-                if getattr(line, "voice_tracks", None)
-                else []
-            )
+            if getattr(line, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE"):
+                active_tk = line.get_active_track() if hasattr(line, "get_active_track") else None
+                tracks_to_render = [active_tk] if active_tk is not None else []
+            else:
+                tracks_to_render = (
+                    [t for t in line.voice_tracks if t.enabled]
+                    if getattr(line, "voice_tracks", None)
+                    else []
+                )
             v_composite: Optional[np.ndarray] = None
             already_sliced_per_track = False
             if tracks_to_render:
@@ -2864,6 +3046,10 @@ class AudioEngine:
                         if track_chain:
                             res = self.vst_host.process_chain_with_auto_gain(raw_t, track_chain)
                             raw_t = res[0] if isinstance(res, tuple) else res
+                        spk_t = (getattr(track, "speaker", None) or line.speaker or "").strip().upper()
+                        if spk_t and spk_t in project.voice_cast and project.voice_cast[spk_t].fx_chain:
+                            res_ct = self.vst_host.process_chain_with_auto_gain(raw_t, project.voice_cast[spk_t].fx_chain)
+                            raw_t = res_ct[0] if isinstance(res_ct, tuple) else res_ct
                         preset = track.spatial_preset or line.spatial_preset
                         gain_db = track.gain_db
                         pan = track.pan
@@ -2938,6 +3124,10 @@ class AudioEngine:
                     if line_chain:
                         res = self.vst_host.process_chain_with_auto_gain(raw_v, line_chain)
                         raw_v = res[0] if isinstance(res, tuple) else res
+                    spk_v = (line.speaker or "").strip().upper()
+                    if spk_v and spk_v in project.voice_cast and project.voice_cast[spk_v].fx_chain:
+                        res_c = self.vst_host.process_chain_with_auto_gain(raw_v, project.voice_cast[spk_v].fx_chain)
+                        raw_v = res_c[0] if isinstance(res_c, tuple) else res_c
                     v_composite = self.painter.apply_spatial_preset(
                         raw_v, line.spatial_preset, line.pan, line.gain_db
                     )
@@ -2977,9 +3167,17 @@ class AudioEngine:
                 if voice_silenced_by_solo:
                     v_slice = np.zeros_like(v_slice)
                 play_buf = np.clip(v_slice + bg_slice, -0.98, 0.98)
+                if getattr(project, "master_fx_chain", None):
+                    res_pb = self.vst_host.process_chain_with_auto_gain(play_buf, project.master_fx_chain)
+                    play_buf = res_pb[0] if isinstance(res_pb, tuple) else res_pb
+                    play_buf = np.clip(play_buf, -0.98, 0.98)
             else:
                 voice_bus, bg_bus, _ = self.render_full_mix(project)
                 master = np.clip(voice_bus + bg_bus, -0.98, 0.98)
+                if getattr(project, "master_fx_chain", None):
+                    res_m = self.vst_host.process_chain_with_auto_gain(master, project.master_fx_chain)
+                    master = res_m[0] if isinstance(res_m, tuple) else res_m
+                    master = np.clip(master, -0.98, 0.98)
                 start_sample = min(master.shape[0], max(0, int(self.sr * (abs_start_ms / 1000.0))))
                 line_end_sample = min(master.shape[0], int(self.sr * (line.end_ms / 1000.0)))
                 if duration_ms is not None and duration_ms > 0:
@@ -3050,6 +3248,10 @@ class AudioEngine:
 
         voice_bus, bg_bus, _ = self.render_full_mix(project)
         master = np.clip(voice_bus + bg_bus, -0.98, 0.98)
+        if getattr(project, "master_fx_chain", None):
+            res_m = self.vst_host.process_chain_with_auto_gain(master, project.master_fx_chain)
+            master = res_m[0] if isinstance(res_m, tuple) else res_m
+            master = np.clip(master, -0.98, 0.98)
         start_sample = min(master.shape[0], max(0, int(self.sr * (abs_start_ms / 1000.0))))
         last_line_end_ms = max(
             (ln.end_ms for act in project.acts for sc in act.scenes for ln in sc.lines),
@@ -3124,8 +3326,9 @@ class AudioEngine:
         with self._pb_lock:
             return self._pb_buffer is not None and self._pb_abs_start_ms is not None
 
-    def stop_playback(self, project: ProjectModel) -> Dict[str, Any]:
-        project.is_playing = False
+    def stop_playback(self, project: Optional[ProjectModel] = None) -> Dict[str, Any]:
+        if project is not None:
+            project.is_playing = False
         with self._pb_lock:
             position_ms = self._compute_position_ms_unlocked()
             self._pb_buffer = None
@@ -3133,10 +3336,12 @@ class AudioEngine:
             self._pb_abs_start_ms = None
             self._pb_loop = False
             self._pb_context = None
+            self._monitor_buffer = None
+            self._monitor_pos = 0
 
         found_line: Optional[DialogueLine] = None
         found_word: Optional[WordToken] = None
-        if position_ms is not None:
+        if position_ms is not None and project is not None:
             project.cursor_ms = int(position_ms)
             found_scene: Optional[Scene] = None
             for act in project.acts:
@@ -3161,14 +3366,15 @@ class AudioEngine:
                 if found_word is not None:
                     project.selected_word_id = found_word.id
 
+        cur_val = project.cursor_ms if project is not None else 0
         return {
             "ok": True,
             "is_playing": False,
-            "cursor_ms": project.cursor_ms,
+            "cursor_ms": cur_val,
             "line_id": found_line.id if found_line else None,
             "word_id": found_word.id if found_word else None,
             "word_text": found_word.text if found_word else "",
-            "spoken": f"Pausado em {(project.cursor_ms / 1000.0):.1f}s.",
+            "spoken": f"Pausado em {(cur_val / 1000.0):.1f}s.",
         }
 
     def preview_sfx_isolated(self, candidate_sfx: Dict[str, Any]) -> Dict[str, Any]:
@@ -3515,10 +3721,6 @@ class AudioEngine:
                 processed_t = _apply_envelope_to_buffer(raw_t, rel_s_ms, rel_e_ms)
                 dest_track_path = audio_dir / f"take_{line.id}_{track.id}_clipgain_{ts_ms + ti}.wav"
                 sf.write(str(dest_track_path), processed_t, self.sr)
-                if getattr(project, "id", "") not in ("demo", "proj-echosphere-demo"):
-                    mirror_dir = self.base_dir / "assets" / "elevenlabs_cache" / "takes"
-                    mirror_dir.mkdir(parents=True, exist_ok=True)
-                    sf.write(str(mirror_dir / dest_track_path.name), processed_t, self.sr)
                 self._wav_ram_cache[str(dest_track_path)] = processed_t
                 track.audio_file_path = str(dest_track_path)
                 track.audio_path = str(dest_track_path)
@@ -3584,44 +3786,240 @@ class AudioEngine:
         return max(0, min(n, self.dsp.find_nearest_zero_crossing(sig, cand, search_window_ms=8)))
 
     @staticmethod
-    def _apply_fade_edges_stereo(seg: np.ndarray, sr: int, fade_ms: float = 6.0) -> np.ndarray:
+    def _apply_fade_edges_stereo(seg: np.ndarray, sr: int, fade_ms: float = 12.0) -> np.ndarray:
         n = seg.shape[0]
         f = min(n // 4, max(4, int(sr * fade_ms / 1000.0)))
         if f <= 0:
             return seg
         out = seg.copy()
-        ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)[:, None]
+        ramp = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, f, dtype=np.float32))))[:, None]
         out[:f] *= ramp
         out[-f:] *= ramp[::-1]
         return out
 
-    @staticmethod
+    _PROCLITIC_WORDS = {
+        "a", "o", "as", "os", "um", "uma", "uns", "umas",
+        "de", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos",
+        "por", "pelo", "pela", "para", "pra", "pro", "com", "sem",
+        "que", "se", "me", "te", "lhe", "ao", "aos", "à", "às", "e", "ou", "mas",
+    }
+
+    def _detect_segment_acoustic_onset_samp(self, seg: np.ndarray, expected_samp: int, max_search_ms: float = 220.0) -> int:
+        n = seg.shape[0]
+        if n <= 4:
+            return 0
+        mono = 0.5 * (seg[:, 0] + seg[:, 1]) if seg.ndim > 1 else seg
+        win = max(16, int(self.sr * 0.010))
+        if n <= win:
+            return max(0, min(n - 1, expected_samp))
+        rms_env = np.sqrt(np.convolve(mono * mono, np.ones(win, dtype=np.float32) / win, mode="valid"))
+        peak_rms = float(np.max(rms_env)) if rms_env.size > 0 else 0.0
+        if peak_rms < 1e-4:
+            return max(0, min(n - 1, expected_samp))
+        search_end = min(rms_env.size, max(expected_samp + int(self.sr * 0.16), int(self.sr * (max_search_ms / 1000.0))))
+        # Limiar de fonação real (evita falso disparo em inspiração suave de 100-300ms antes da fala)
+        thresh = max(0.028, min(0.065, peak_rms * 0.22))
+        sustain_samps = max(1, int(self.sr * 0.035))
+        above = np.where(rms_env[:search_end] >= thresh)[0]
+        for idx_cand in above:
+            end_chk = min(rms_env.size, int(idx_cand) + sustain_samps)
+            if float(np.mean(rms_env[int(idx_cand) : end_chk])) >= thresh * 0.85:
+                return max(0, int(idx_cand) - int(self.sr * 0.008))
+        if above.size > 0:
+            return int(above[0])
+        return max(0, min(n - 1, expected_samp))
+
+    def _calibrate_track_words_from_cache_and_audio(
+        self,
+        src_path: str,
+        sig: np.ndarray,
+        src_w: List[WordToken],
+        t_base: int,
+    ) -> List[WordToken]:
+        out_w = [w.model_copy(deep=True) for w in src_w]
+        if not out_w:
+            return out_w
+        p_obj = Path(src_path) if src_path else None
+        is_offline_synth = bool(p_obj and p_obj.name.startswith("offline_"))
+        has_valid_meta_json = False
+        # Se for um take neural do cache ElevenLabs com metadado .json intacto, restaura os tempos relativos originais
+        if p_obj and not is_offline_synth:
+            meta_json = p_obj.with_suffix(".json")
+            if meta_json.exists():
+                try:
+                    meta = json.loads(meta_json.read_text(encoding="utf-8"))
+                    m_words = meta.get("words") or []
+                    if len(m_words) == len(out_w):
+                        dur_wav_ms = max(200, int(round(sig.shape[0] * 1000.0 / self.sr)))
+                        for idx, mw in enumerate(m_words):
+                            rs = max(0, min(dur_wav_ms - 40, int(mw.get("rel_start_ms", 0))))
+                            re_ms = max(rs + 40, min(dur_wav_ms, int(mw.get("rel_end_ms", rs + 80))))
+                            out_w[idx].start_ms = t_base + rs
+                            out_w[idx].end_ms = t_base + re_ms
+                        has_valid_meta_json = True
+                except Exception:
+                    pass
+        # Corrige atraso de timestamp da 1ª palavra causado por tags iniciais ([warm, ...]) sem esmagar a duração em respiração prévia
+        if not is_offline_synth and sig.shape[0] > int(self.sr * 0.12):
+            w0_rel_s = max(0, out_w[0].start_ms - t_base)
+            w0_rel_e = max(w0_rel_s + 60, out_w[0].end_ms - t_base)
+            search_limit_ms = max(450.0, float(w0_rel_e))
+            first_onset_samp = self._detect_segment_acoustic_onset_samp(sig, int(self.sr * w0_rel_s / 1000.0), max_search_ms=search_limit_ms)
+            first_voice_ms = int(round(first_onset_samp * 1000.0 / self.sr))
+            if has_valid_meta_json:
+                # Quando o JSON da ElevenLabs existe, só antecipa/atrasa o início da 1ª palavra se a energia real da palavra divergir, preservando rel_end_ms
+                if first_voice_ms > w0_rel_s + 60 and first_voice_ms < w0_rel_e - 50:
+                    out_w[0].start_ms = t_base + first_voice_ms
+                elif first_voice_ms < w0_rel_s - 40 and (w0_rel_s - first_voice_ms) <= 350:
+                    out_w[0].start_ms = t_base + first_voice_ms
+            elif abs(w0_rel_s - first_voice_ms) > 25:
+                orig_dur = max(120, w0_rel_e - w0_rel_s)
+                out_w[0].start_ms = t_base + first_voice_ms
+                if len(out_w) >= 2:
+                    w1_rel_s = max(first_voice_ms + 120, out_w[1].start_ms - t_base)
+                    out_w[0].end_ms = t_base + min(w1_rel_s - 20, first_voice_ms + orig_dur)
+                else:
+                    out_w[0].end_ms = max(out_w[0].start_ms + 120, out_w[0].end_ms)
+        return out_w
+
+    def _has_clear_acoustic_valley_across_tracks(
+        self,
+        track_raws: List[np.ndarray],
+        track_words_list: List[List[WordToken]],
+        s0: int,
+        w_idx: int,
+    ) -> bool:
+        """
+        Verifica se existe um vale acústico genuíno (pausa/queda real de energia fonética)
+        entre a palavra w_idx e w_idx+1 em TODAS as faixas ativas.
+        Impede que o modo SUBBLOCKS corte no meio de palavras conectadas (legato).
+        """
+        if not track_raws or not track_words_list:
+            return True
+        win = max(16, int(self.sr * 0.010))
+        for ti, sig in enumerate(track_raws):
+            tw = track_words_list[ti]
+            if w_idx + 1 >= len(tw):
+                return True
+            prev_s_ms = max(0.0, float(tw[w_idx].start_ms - s0))
+            prev_e_ms = max(prev_s_ms + 30.0, float(tw[w_idx].end_ms - s0))
+            next_s_ms = max(prev_e_ms, float(tw[w_idx + 1].start_ms - s0))
+            next_e_ms = max(next_s_ms + 30.0, float(tw[w_idx + 1].end_ms - s0))
+            gap_ms = next_s_ms - prev_e_ms
+            # A ElevenLabs usa 80ms como passo padrão entre palavras coladas; se gap <= 85ms, exige vale acústico profundo no WAV
+            mono = 0.5 * (sig[:, 0] + sig[:, 1]) if sig.ndim > 1 else sig
+            n = mono.shape[0]
+            b_a = max(0, min(n - 1, int(self.sr * (prev_e_ms - 35.0) / 1000.0)))
+            b_b = max(b_a + 1, min(n, int(self.sr * (next_s_ms + 35.0) / 1000.0)))
+            w_a = max(0, min(n - 1, int(self.sr * prev_s_ms / 1000.0)))
+            w_b = max(w_a + 1, min(n, int(self.sr * next_e_ms / 1000.0)))
+            bnd_seg = mono[b_a:b_b]
+            w_seg = mono[w_a:w_b]
+            if bnd_seg.shape[0] > win and w_seg.shape[0] > win:
+                bnd_env = np.sqrt(np.convolve(bnd_seg * bnd_seg, np.ones(win, dtype=np.float32) / win, mode="valid"))
+                w_env = np.sqrt(np.convolve(w_seg * w_seg, np.ones(win, dtype=np.float32) / win, mode="valid"))
+                min_bnd_rms = float(np.min(bnd_env)) if bnd_env.size > 0 else 0.0
+                peak_w_rms = float(np.max(w_env)) if w_env.size > 0 else 1e-4
+                # Exige queda acústica real (silêncio ou oclusiva limpa <= 0.015 e <= 10% do pico das palavras adjacentes)
+                if min_bnd_rms > 0.015 or min_bnd_rms > peak_w_rms * 0.10:
+                    return False
+        return True
+
+    @classmethod
     def _build_chorus_word_groups(
-        words: List[WordToken], idx_a: int, idx_b: int, technique: str
+        cls,
+        words: List[WordToken],
+        idx_a: int,
+        idx_b: int,
+        technique: str,
+        track_raws: Optional[List[np.ndarray]] = None,
+        track_words_list: Optional[List[List[WordToken]]] = None,
+        s0: int = 0,
+        engine_self: Optional["AudioEngine"] = None,
     ) -> List[Tuple[int, int]]:
         punct_Tuple = (",", ".", "!", "?", ";", ":", "…", "—")
         groups: List[Tuple[int, int]] = []
         g_start = idx_a
-        max_len = 10 if technique == "PHRASES" else 3
-        for k in range(idx_a, idx_b + 1):
+        if technique == "PHRASES":
+            for k in range(idx_a, idx_b + 1):
+                w_txt = (words[k].text or "").rstrip()
+                has_punct = w_txt.endswith(punct_Tuple)
+                chunk_len = k - g_start + 1
+                if k == idx_b or has_punct or chunk_len >= 10:
+                    groups.append((g_start, k))
+                    g_start = k + 1
+            if len(groups) == 1 and (idx_b - idx_a + 1) >= 5:
+                mid = (idx_a + idx_b) // 2
+                w_mid_clean = (words[mid].text or "").strip().lower().rstrip(".,!?;:…—")
+                if w_mid_clean in cls._PROCLITIC_WORDS and mid > idx_a:
+                    mid -= 1
+                groups = [(idx_a, mid), (mid + 1, idx_b)]
+            return groups
+
+        # SUBBLOCKS: unidades fonológicas curtas de 2 a 3 palavras, cortando apenas onde há pontuação ou vale acústico genuíno em todas as vozes
+        k = idx_a
+        while k <= idx_b:
             w_txt = (words[k].text or "").rstrip()
+            w_clean = w_txt.lower().rstrip(".,!?;:…—")
             has_punct = w_txt.endswith(punct_Tuple)
             chunk_len = k - g_start + 1
-            if k == idx_b or has_punct or chunk_len >= max_len:
+            remaining_after = idx_b - k
+
+            gap_to_next_ms = 999.0
+            max_gap_to_next_ms = 999.0
+            if k + 1 <= idx_b:
+                if track_words_list:
+                    gaps = [
+                        max(0.0, float(tw[k + 1].start_ms - tw[k].end_ms))
+                        for tw in track_words_list
+                        if k + 1 < len(tw)
+                    ]
+                    gap_to_next_ms = float(np.min(gaps)) if gaps else 0.0
+                    max_gap_to_next_ms = float(np.max(gaps)) if gaps else 0.0
+                else:
+                    cur_end = getattr(words[k], "end_ms", 0) or 0
+                    nxt_start = getattr(words[k + 1], "start_ms", 0) or 0
+                    gap_to_next_ms = max(0.0, float(nxt_start - cur_end))
+                    max_gap_to_next_ms = gap_to_next_ms
+
+            has_valley = True
+            if k + 1 <= idx_b and engine_self is not None and track_raws and track_words_list:
+                has_valley = engine_self._has_clear_acoustic_valley_across_tracks(
+                    track_raws, track_words_list, s0, k
+                )
+
+            if k == idx_b or has_punct:
                 groups.append((g_start, k))
                 g_start = k + 1
-        # Evita deixar 1 única palavra isolada no fim em SUBBLOCKS se o grupo anterior não fechou por pontuação
-        if (
-            technique == "SUBBLOCKS"
-            and len(groups) >= 2
-            and groups[-1][0] == groups[-1][1]
-            and not (words[groups[-2][1]].text or "").rstrip().endswith(punct_Tuple)
-            and (groups[-2][1] - groups[-2][0] + 1) <= 3
-        ):
-            prev_a, _ = groups[-2]
-            _, last_b = groups[-1]
-            groups[-2] = (prev_a, last_b)
-            groups.pop()
+            elif w_clean in cls._PROCLITIC_WORDS:
+                # Palavra proclítica ("por", "de", "ou", "em") nunca termina um sub-bloco; cola sempre na palavra seguinte
+                pass
+            elif remaining_after == 1 and not has_punct and not has_valley:
+                # Impede deixar 1 palavra final isolada se ela está acusticamente ligada à palavra anterior
+                pass
+            elif (
+                chunk_len == 1
+                and has_valley
+                and max_gap_to_next_ms >= 140.0
+                and remaining_after >= 2
+                and ((words[k + 1].text or "").strip().lower().rstrip(".,!?;:…—") in cls._PROCLITIC_WORDS)
+            ):
+                # Palavra inicial seguida de pausa respiratória real antes de locução proclítica (ex.: "seja | por escolha sua...")
+                groups.append((g_start, k))
+                g_start = k + 1
+            elif chunk_len >= 4 and has_valley:
+                groups.append((g_start, k))
+                g_start = k + 1
+            elif chunk_len >= 2 and has_valley and (gap_to_next_ms >= 80.0 or max_gap_to_next_ms >= 120.0):
+                groups.append((g_start, k))
+                g_start = k + 1
+            elif k + 1 <= idx_b and chunk_len >= 2:
+                next_clean = (words[k + 1].text or "").strip().lower().rstrip(".,!?;:…—")
+                if next_clean in cls._PROCLITIC_WORDS and (k + 2 <= idx_b) and has_valley:
+                    groups.append((g_start, k))
+                    g_start = k + 1
+            k += 1
+
         return groups
 
     def align_multi_track_chorus(
@@ -3705,6 +4103,7 @@ class AudioEngine:
                 if trk.unaligned_audio_path and Path(trk.unaligned_audio_path).exists():
                     trk.audio_file_path = trk.unaligned_audio_path
                     trk.audio_path = trk.unaligned_audio_path
+                    raw_u = self._load_wav_cached(str(trk.unaligned_audio_path))
                     if trk.unaligned_words:
                         t_base = line.start_ms + int(getattr(trk, "time_offset_ms", 0) or 0)
                         u_words = [w.model_copy(deep=True) for w in trk.unaligned_words]
@@ -3714,6 +4113,11 @@ class AudioEngine:
                             for uw in u_words:
                                 uw.start_ms = max(t_base, uw.start_ms + shift_u)
                                 uw.end_ms = max(uw.start_ms + 40, uw.end_ms + shift_u)
+                        if raw_u is not None and raw_u.shape[0] > 0:
+                            u_words = self._calibrate_track_words_from_cache_and_audio(
+                                str(trk.unaligned_audio_path), raw_u, u_words, t_base
+                            )
+                            trk.unaligned_words = [w.model_copy(deep=True) for w in u_words]
                         trk.words = u_words
                     if trk.unaligned_duration_ms > 0:
                         trk.duration_ms = trk.unaligned_duration_ms
@@ -3744,14 +4148,15 @@ class AudioEngine:
                 "spoken": f"Alinhamento de coro removido em {line.speaker}: takes originais restaurados.",
             }
 
-        # Carrega áudio fonte e palavras de cada faixa (em fala inteira usa o backup limpo unaligned_*)
+        # Carrega sempre o áudio fonte e palavras do backup limpo unaligned_* quando disponível
         track_raws: List[np.ndarray] = []
         track_words_list: List[List[WordToken]] = []
+        track_is_offline: List[bool] = []
         valid_tracks: List[VoiceTrack] = []
         for trk in enabled_tracks:
             src_path = (
                 trk.unaligned_audio_path
-                if (is_full_line and trk.unaligned_audio_path and Path(trk.unaligned_audio_path).exists())
+                if (trk.unaligned_audio_path and Path(trk.unaligned_audio_path).exists())
                 else (trk.audio_file_path or getattr(trk, "audio_path", None) or "")
             )
             raw_t = self._load_wav_cached(str(src_path))
@@ -3762,7 +4167,7 @@ class AudioEngine:
                 raw_t = np.column_stack([raw_t, raw_t])
             src_w_orig = (
                 trk.unaligned_words
-                if (is_full_line and trk.unaligned_words and len(trk.unaligned_words) == len(words))
+                if (trk.unaligned_words and len(trk.unaligned_words) == len(words))
                 else (trk.words if (trk.words and len(trk.words) == len(words)) else words)
             )
             src_w = [w.model_copy(deep=True) for w in src_w_orig]
@@ -3773,30 +4178,88 @@ class AudioEngine:
                 for w in src_w:
                     w.start_ms = max(t_base, w.start_ms + shift_fix)
                     w.end_ms = max(w.start_ms + 40, w.end_ms + shift_fix)
+            src_w = self._calibrate_track_words_from_cache_and_audio(str(src_path), raw_t, src_w, t_base)
+            trk.unaligned_words = [w.model_copy(deep=True) for w in src_w]
             valid_tracks.append(trk)
             track_raws.append(raw_t)
             track_words_list.append(src_w)
+            track_is_offline.append(Path(str(src_path)).name.startswith("offline_"))
 
         if len(valid_tracks) < 2:
             return {"ok": False, "line_id": line.id, "spoken": "Não há áudios suficientes nas faixas para alinhar."}
 
         n_tracks = len(valid_tracks)
-        groups = self._build_chorus_word_groups(words, idx_a, idx_b, resolved_tech)
-        n_groups = len(groups)
         s0 = line.start_ms
+        groups = self._build_chorus_word_groups(
+            words,
+            idx_a,
+            idx_b,
+            resolved_tech,
+            track_raws=track_raws,
+            track_words_list=track_words_list,
+            s0=s0,
+            engine_self=self,
+        )
+        n_groups = len(groups)
+        punct_Tuple = (",", ".", "!", "?", ";", ":", "…", "—")
 
         # Fronteiras de corte antes de idx_a, entre os subgrupos e depois de idx_b em cada faixa
         split_samps = [[0] * (n_groups + 1) for _ in range(n_tracks)]
+        lead_breath_segs: List[Optional[np.ndarray]] = [None] * n_tracks
+        lead_breath_onsets: List[int] = [0] * n_tracks
         for ti in range(n_tracks):
             sig = track_raws[ti]
             tw = track_words_list[ti]
             if idx_a == 0:
-                split_samps[ti][0] = 0
+                # Separa o arco de respiração inicial (se existir antes da 1ª palavra) para alinhar a respiração E a 1ª palavra!
+                w0_s_ms = max(0.0, float(tw[0].start_ms - s0))
+                w0_e_ms = max(w0_s_ms + 80.0, float(tw[0].end_ms - s0))
+                mono_t = 0.5 * (sig[:, 0] + sig[:, 1]) if sig.ndim > 1 else sig
+                win_b = max(16, int(self.sr * 0.012))
+                if mono_t.shape[0] > win_b and w0_s_ms > 180.0:
+                    env_t = np.sqrt(np.convolve(mono_t * mono_t, np.ones(win_b, dtype=np.float32) / win_b, mode="valid"))
+                    search_lim = min(env_t.size, int(self.sr * (max(450.0, w0_e_ms) / 1000.0)))
+                    pk_t = float(np.max(env_t[:search_lim])) if search_lim > 0 else 0.0
+                    th_v = max(0.035, min(0.075, pk_t * 0.24))
+                    sust_v = max(1, int(self.sr * 0.035))
+                    vowel_s = int(self.sr * (w0_s_ms / 1000.0))
+                    for c_idx in np.where(env_t[:search_lim] >= th_v)[0]:
+                        if float(np.mean(env_t[int(c_idx) : min(env_t.size, int(c_idx) + sust_v)])) >= th_v * 0.85:
+                            vowel_s = int(c_idx)
+                            break
+                    # Recua da vogal até o vale silencioso para incluir a consoante inicial da 1ª palavra no bloco da palavra
+                    word_cut = min(env_t.size - 1, max(0, vowel_s))
+                    while word_cut > 0 and env_t[word_cut] > 0.0032:
+                        word_cut -= 1
+                    # Verifica se há um arco de respiração audível antes de word_cut
+                    pre_lim = max(0, word_cut - int(self.sr * 0.015))
+                    b_cands = np.where(env_t[:pre_lim] >= 0.0030)[0] if pre_lim > 0 else np.array([], dtype=int)
+                    if b_cands.size > 0 and word_cut > int(self.sr * 0.16):
+                        b_s = max(0, int(b_cands[0]) - int(self.sr * 0.025))
+                        b_e = min(word_cut, int(b_cands[-1]) + int(self.sr * 0.030))
+                        zc_cut = self.dsp.find_nearest_zero_crossing(sig, word_cut, search_window_ms=12)
+                        zc_bs = self.dsp.find_nearest_zero_crossing(sig, b_s, search_window_ms=12)
+                        zc_be = min(zc_cut, self.dsp.find_nearest_zero_crossing(sig, b_e, search_window_ms=12))
+                        if zc_be > zc_bs + int(self.sr * 0.06):
+                            b_seg = self._apply_fade_edges_stereo(sig[zc_bs:zc_be, :2], self.sr, fade_ms=12.0)
+                            lead_breath_segs[ti] = b_seg
+                            lead_breath_onsets[ti] = max(0, int(b_cands[0]) - zc_bs)
+                            split_samps[ti][0] = zc_cut
+                        else:
+                            split_samps[ti][0] = zc_cut
+                    elif w0_s_ms > 240.0:
+                        lead_min = max(0.0, w0_s_ms - 180.0)
+                        lead_max = max(lead_min + 20.0, w0_s_ms - 40.0)
+                        split_samps[ti][0] = self._find_quiet_zero_crossing(sig, lead_min, lead_max)
+                    else:
+                        split_samps[ti][0] = 0
+                else:
+                    split_samps[ti][0] = 0
             else:
                 prev_e_ms = max(0, tw[idx_a - 1].end_ms - s0)
                 curr_s_ms = max(0, tw[idx_a].start_ms - s0)
-                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms) - 100.0))
-                s_max = max(s_min + 10.0, float(curr_s_ms) - 10.0)
+                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms)) - 45.0)
+                s_max = max(s_min + 20.0, max(float(prev_e_ms), float(curr_s_ms)) + 35.0)
                 split_samps[ti][0] = self._find_quiet_zero_crossing(sig, s_min, s_max)
 
             if idx_b >= len(words) - 1:
@@ -3804,15 +4267,15 @@ class AudioEngine:
             else:
                 prev_e_ms = max(0, tw[idx_b].end_ms - s0)
                 curr_s_ms = max(0, tw[idx_b + 1].start_ms - s0)
-                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms) - 100.0))
-                s_max = max(s_min + 10.0, float(curr_s_ms) - 10.0)
+                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms)) - 45.0)
+                s_max = max(s_min + 20.0, max(float(prev_e_ms), float(curr_s_ms)) + 35.0)
                 split_samps[ti][n_groups] = self._find_quiet_zero_crossing(sig, s_min, s_max)
 
             for gi in range(1, n_groups):
                 prev_e_ms = max(0, tw[groups[gi - 1][1]].end_ms - s0)
                 curr_s_ms = max(0, tw[groups[gi][0]].start_ms - s0)
-                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms) - 100.0))
-                s_max = max(s_min + 10.0, float(curr_s_ms) - 10.0)
+                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms)) - 45.0)
+                s_max = max(s_min + 20.0, max(float(prev_e_ms), float(curr_s_ms)) + 35.0)
                 split_samps[ti][gi] = max(
                     split_samps[ti][gi - 1] + 1,
                     min(split_samps[ti][n_groups], self._find_quiet_zero_crossing(sig, s_min, s_max)),
@@ -3827,24 +4290,61 @@ class AudioEngine:
                 tw = track_words_list[ti]
                 sa = split_samps[ti][gi]
                 sb = max(sa + 1, split_samps[ti][gi + 1])
-                seg = self._apply_fade_edges_stereo(sig[sa:sb, :2], self.sr, fade_ms=6.0)
+                seg = self._apply_fade_edges_stereo(sig[sa:sb, :2], self.sr, fade_ms=12.0)
                 seg_list[ti][gi] = seg
                 w_start_samp = int(self.sr * max(0, tw[g_a].start_ms - s0) / 1000.0)
-                onset_samps[ti][gi] = max(0, min(seg.shape[0] // 2, w_start_samp - sa))
+                expected_rel = max(0, min(seg.shape[0] // 2, w_start_samp - sa))
+                if not track_is_offline[ti]:
+                    ac_rel = self._detect_segment_acoustic_onset_samp(seg, expected_rel, max_search_ms=180.0)
+                    onset_samps[ti][gi] = max(0, min(seg.shape[0] // 2, ac_rel))
+                else:
+                    onset_samps[ti][gi] = expected_rel
 
-        # Calcula posições sincronizadas de ataque fonético (em samples relativos ao início da fala)
-        first_onset_samp = int(
-            np.max([split_samps[ti][0] + onset_samps[ti][0] for ti in range(n_tracks)])
-        )
+        # Calcula posições sincronizadas de ataque (respiração inicial + grupos fonéticos)
+        breath_target_onset_samp = 0
+        breath_block_end_samp = 0
+        has_lead_breath = idx_a == 0 and any(b is not None and b.shape[0] > 0 for b in lead_breath_segs)
+        if has_lead_breath:
+            breath_target_onset_samp = int(self.sr * 0.035) + int(
+                np.max([lead_breath_onsets[ti] for ti in range(n_tracks) if lead_breath_segs[ti] is not None])
+            )
+            breath_block_end_samp = max(
+                breath_target_onset_samp - lead_breath_onsets[ti] + lead_breath_segs[ti].shape[0]
+                for ti in range(n_tracks)
+                if lead_breath_segs[ti] is not None
+            )
+            first_onset_samp = (
+                breath_block_end_samp
+                + int(self.sr * 0.045)
+                + int(np.max([onset_samps[ti][0] for ti in range(n_tracks)]))
+            )
+        elif idx_a == 0:
+            first_onset_samp = int(np.max([onset_samps[ti][0] for ti in range(n_tracks)]))
+        else:
+            first_onset_samp = int(
+                np.max([split_samps[ti][0] + onset_samps[ti][0] for ti in range(n_tracks)])
+            )
         group_onset_positions: List[int] = []
         cursor_onset_samp = first_onset_samp
         for gi in range(n_groups):
             group_onset_positions.append(cursor_onset_samp)
             post_lengths = [seg_list[ti][gi].shape[0] - onset_samps[ti][gi] for ti in range(n_tracks)]
-            step_samp = int(np.percentile(post_lengths, 80)) + int(self.sr * 0.045)
+            ends_with_punct = (words[groups[gi][1]].text or "").rstrip().endswith(punct_Tuple)
             if gi + 1 < n_groups:
+                raw_gaps_ms = [
+                    max(0.0, float(track_words_list[ti][groups[gi + 1][0]].start_ms - track_words_list[ti][groups[gi][1]].end_ms))
+                    for ti in range(n_tracks)
+                ]
+                min_gap_ms = float(np.min(raw_gaps_ms)) if raw_gaps_ms else 0.0
+                med_gap_ms = float(np.median(raw_gaps_ms)) if raw_gaps_ms else 0.0
+                # Em sub-blocos internos sem pontuação, usa transição enxuta (<= 35ms) pois o próprio segmento já contém a cauda acústica até o vale
+                if ends_with_punct:
+                    pause_samp = int(self.sr * min(480.0, med_gap_ms) / 1000.0)
+                else:
+                    pause_samp = int(self.sr * min(35.0, min_gap_ms * 0.25) / 1000.0)
                 next_max_lead = int(np.max([onset_samps[ti][gi + 1] for ti in range(n_tracks)]))
-                cursor_onset_samp += max(step_samp, next_max_lead + int(self.sr * 0.02))
+                min_no_overlap_step = int(np.max(post_lengths)) + next_max_lead + int(self.sr * 0.008)
+                cursor_onset_samp += max(min_no_overlap_step, int(np.max(post_lengths)) + pause_samp)
 
         # Fim comum do bloco alinhado
         aligned_region_end_samp = max(
@@ -3860,13 +4360,18 @@ class AudioEngine:
         for ti, trk in enumerate(valid_tracks):
             sig = track_raws[ti]
             tw = [w.model_copy(deep=True) for w in track_words_list[ti]]
-            pre_sig = sig[: split_samps[ti][0], :2]
+            pre_sig = sig[: split_samps[ti][0], :2] if idx_a > 0 else np.zeros((0, 2), dtype=np.float32)
             post_sig = sig[split_samps[ti][n_groups] :, :2]
             out_len = max(aligned_region_end_samp, pre_sig.shape[0]) + post_sig.shape[0]
             out_buf = np.zeros((out_len, 2), dtype=np.float32)
 
             if pre_sig.shape[0] > 0:
                 out_buf[: pre_sig.shape[0]] += self._apply_fade_edges_stereo(pre_sig, self.sr, fade_ms=4.0)
+            elif has_lead_breath and lead_breath_segs[ti] is not None:
+                b_seg = lead_breath_segs[ti]
+                b_pos = max(0, breath_target_onset_samp - lead_breath_onsets[ti])
+                if b_pos + b_seg.shape[0] <= out_buf.shape[0]:
+                    out_buf[b_pos : b_pos + b_seg.shape[0]] += b_seg
 
             for gi, (g_a, g_b) in enumerate(groups):
                 g_onset = group_onset_positions[gi]
@@ -3906,10 +4411,6 @@ class AudioEngine:
             )
             dest_path = audio_dir / f"take_{line.id}_{trk.id}_aligned_{ts_ms + ti}.wav"
             sf.write(str(dest_path), out_buf, self.sr, subtype="FLOAT")
-            if getattr(project, "id", "") not in ("demo", "proj-echosphere-demo"):
-                mirror_dir = self.base_dir / "assets" / "elevenlabs_cache" / "takes"
-                mirror_dir.mkdir(parents=True, exist_ok=True)
-                sf.write(str(mirror_dir / dest_path.name), out_buf, self.sr, subtype="FLOAT")
             self._wav_ram_cache[str(dest_path)] = out_buf
 
             trk.audio_file_path = str(dest_path)
@@ -3918,14 +4419,21 @@ class AudioEngine:
             trk.duration_ms = int(round(out_buf.shape[0] * 1000.0 / self.sr))
             trk.words = tw
 
-        # Atualiza line.words com a média sincronizada dos timestamps das faixas alinhadas
+        # Atualiza line.words com os tempos sincronizados das faixas alinhadas (usando max no end_ms para não cortar a voz mais longa em seleções)
         for w_idx in range(len(new_canonical_words)):
-            avg_s = int(round(np.median([t.words[w_idx].start_ms for t in valid_tracks])))
-            avg_e = int(round(np.median([t.words[w_idx].end_ms for t in valid_tracks])))
+            avg_s = int(round(np.min([t.words[w_idx].start_ms for t in valid_tracks])))
+            max_e = int(round(np.max([t.words[w_idx].end_ms for t in valid_tracks])))
+            if w_idx + 1 < len(new_canonical_words):
+                next_min_s = int(round(np.min([t.words[w_idx + 1].start_ms for t in valid_tracks])))
+                if max_e > next_min_s and next_min_s > avg_s + 40:
+                    max_e = next_min_s
             new_canonical_words[w_idx].start_ms = max(s0, avg_s)
-            new_canonical_words[w_idx].end_ms = max(new_canonical_words[w_idx].start_ms + 40, avg_e)
+            new_canonical_words[w_idx].end_ms = max(new_canonical_words[w_idx].start_ms + 40, max_e)
 
         line.words = new_canonical_words
+        if not is_full_line and getattr(project, "selection_start_ms", None) is not None and getattr(project, "selection_end_ms", None) is not None:
+            project.selection_start_ms = line.start_ms if idx_a == 0 else line.words[idx_a].start_ms
+            project.selection_end_ms = line.words[idx_b].end_ms
         active_trk = line.get_active_track() or valid_tracks[0]
         if active_trk:
             line.audio_path = active_trk.audio_file_path

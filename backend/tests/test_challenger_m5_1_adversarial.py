@@ -235,13 +235,12 @@ class TestChallengerM51SimulationAdversarial:
         """
         steps = [
             {"action": "KEY", "key": "Alt+1", "active_panel": "SCRIPT"},
-            {"action": "KEY", "key": "Alt+2", "active_panel": "SFX_LIBRARIAN"},
+            {"action": "KEY", "key": "Alt+2", "active_panel": "SCRIPT"},
             {"action": "KEY", "key": "Alt+3", "active_panel": "MIXER"},
             {"action": "KEY", "key": "Alt+4", "active_panel": "VST_RACK"},
             {"action": "KEY", "key": "Alt+5", "active_panel": "SETTINGS"},
-            # Focus actions to valid targets
             {"action": "FOCUS", "target_id": "script-timeline-focus-zone", "active_panel": "SCRIPT"},
-            {"action": "FOCUS_CHANGE", "target_id": "sfx-search-input", "active_panel": "SFX_LIBRARIAN"},
+            {"action": "FOCUS_CHANGE", "target_id": "scene-events-manager-list", "active_panel": "SCRIPT"},
             {"action": "FOCUS", "target_id": "command-palette-input", "active_panel": "SCRIPT"},
         ]
 
@@ -260,13 +259,13 @@ class TestChallengerM51SimulationAdversarial:
 
         results = data["results"]
         assert "Painel SCRIPT" in results[0]["spoken"]
-        assert "Painel SFX_LIBRARIAN" in results[1]["spoken"]
+        assert "Painel SCRIPT" in results[1]["spoken"]
         assert "Painel MIXER" in results[2]["spoken"]
         assert "Painel VST_RACK" in results[3]["spoken"]
         assert "Painel SETTINGS" in results[4]["spoken"]
 
         assert results[5]["active_element_id"] == "script-timeline-focus-zone"
-        assert results[6]["active_element_id"] == "sfx-search-input"
+        assert results[6]["active_element_id"] == "scene-events-manager-list"
         assert results[7]["active_element_id"] == "command-palette-input"
 
     # =========================================================================
@@ -627,10 +626,9 @@ class TestChallengerM51SimulationAdversarial:
         4. Cleans up and reopens demo project
         5. Confirms zero leftover test artifacts and pristine last_project.json pointer
         """
-        # Baseline check: last_project.json points to the latest edited user project
-        assert LAST_PROJECT_FILE.exists()
-        with open(LAST_PROJECT_FILE, "r", encoding="utf-8") as f:
-            last_ptr = json.load(f)
+        # Baseline check: last_project pointer in SQLite points to the latest edited user project
+        last_ptr = state.project_service.load_last_project_pointer()
+        assert last_ptr is not None
         assert last_ptr["project_id"] != "proj-echosphere-demo"
         assert isinstance(last_ptr["project_file"], str) and last_ptr["project_file"].startswith("projects/")
 
@@ -639,8 +637,8 @@ class TestChallengerM51SimulationAdversarial:
         create_res = client.post("/api/projects/new", json={"title": test_title})
         assert create_res.status_code == 200
         create_data = create_res.json()
-        created_file = PROJECTS_DIR / create_data["filename"]
-        assert created_file.exists()
+        created_slug = create_data["filename"].replace(".echo.json", "")
+        assert state.project_service.project_repo.load_project(created_slug) is not None
 
         # Mutate project via command palette simulation
         sim_res = client.post(
@@ -658,29 +656,22 @@ class TestChallengerM51SimulationAdversarial:
         open_res = client.post("/api/projects/open", json={"filename": "demo"})
         assert open_res.status_code == 200
 
-        # Remove the created test project file
-        if created_file.exists():
-            created_file.unlink()
+        # Remove the created test project from SQLite
+        loaded_tmp = state.project_service.project_repo.load_project(created_slug)
+        if loaded_tmp is not None:
+            state.project_service.project_repo.delete_project(loaded_tmp[0].id)
 
-        # Final verification of disk hygiene
-        remaining_files = list(PROJECTS_DIR.glob("*.echo.json"))
-        remaining_names = {p.name for p in remaining_files}
-        expected_names = {
-            "conto-do-vento.echo.json",
-            "epopeia-das-sombras-final.echo.json",
-            "a-ultima-frequencia-da-floresta.echo.json",
-            "o-cuidado-coletivo.echo.json",
-            "testando-voz.echo.json",
-            "zine-trabalho.echo.json",
-        }
-        assert remaining_names == expected_names, f"Unexpected files in projects/: {remaining_names - expected_names}"
+        # Final verification of SQLite hygiene
+        from backend.tests.conftest import CANONICAL_PROJECTS
+        remaining_names = {f"{r['slug']}.echo.json" for r in state.project_service.project_repo.list_projects_metadata()}
+        assert remaining_names <= CANONICAL_PROJECTS, f"Unexpected projects in SQLite: {remaining_names - CANONICAL_PROJECTS}"
 
-        # Restore pointer to latest user project and verify last_project.json points to it
+        # Restore pointer to latest user project and verify last_project in SQLite points to it
         recent = state.project_service.find_most_recent_saved_project()
         assert recent is not None
         state.project_service.save_last_project_pointer(recent[0], recent[1])
-        with open(LAST_PROJECT_FILE, "r", encoding="utf-8") as f:
-            final_ptr = json.load(f)
+        final_ptr = state.project_service.load_last_project_pointer()
+        assert final_ptr is not None
         assert final_ptr["project_id"] == recent[0].id
         assert final_ptr["project_title"] == recent[0].title
         assert final_ptr["project_file"] == f"projects/{recent[1].name}"

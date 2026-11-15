@@ -662,7 +662,7 @@ def test_adversarial_disk_save_and_open_roundtrip_with_project_service() -> None
     )
 
     try:
-        assert file_path.exists()
+        assert proj_service.project_repo.load_project(new_proj.id) is not None
 
         # Configura atributos acústicos no novo projeto
         custom_fx = [
@@ -681,9 +681,9 @@ def test_adversarial_disk_save_and_open_roundtrip_with_project_service() -> None
 
         # Salva o projeto
         saved_path, _ = proj_service.save_project(new_proj)
-        assert saved_path.exists()
+        assert proj_service.project_repo.load_project(new_proj.id) is not None
 
-        # Reabre o projeto a partir do disco
+        # Reabre o projeto a partir do banco SQLite
         loaded_proj, opened_path, _ = proj_service.open_project(test_title)
         assert opened_path == saved_path
         assert loaded_proj.title == test_title
@@ -697,12 +697,8 @@ def test_adversarial_disk_save_and_open_roundtrip_with_project_service() -> None
         assert len(member.fx_chain) == 1
         assert member.fx_chain[0].plugin_id == "reavocoder"
     finally:
-        # Higiene estrita de disco: remove o projeto de teste
-        if file_path and file_path.exists():
-            try:
-                file_path.unlink()
-            except OSError:
-                pass
+        # Higiene estrita: remove o projeto de teste do SQLite
+        proj_service.project_repo.delete_project(new_proj.id)
         proj_service.open_project("demo")
 
 

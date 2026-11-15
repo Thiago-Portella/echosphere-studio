@@ -1,13 +1,15 @@
+# Role: adapter
 from __future__ import annotations
 
 import re
 import uuid
 from pathlib import Path
-from typing import Iterable, List, Optional, Set
+from typing import Iterable, List, Optional, Set, Tuple
 import soundfile as sf
 
 from backend.models.project import DialogueLine, WordToken
-from backend.services.editor_comments import split_editor_comment
+from backend.services.acoustic_forced_aligner import AcousticForcedAligner
+from backend.services.editor_comments import split_editor_comment, strip_editor_comments
 from backend.services.speaker_detection import detect_speaker_prefix, split_speaker_names
 
 try:
@@ -16,6 +18,25 @@ try:
     HAS_FASTER_WHISPER = True
 except ImportError:
     HAS_FASTER_WHISPER = False
+
+_SCENE_HEADER_RE = re.compile(r"^#+\s*(.*?)\s*#*\s*$")
+
+
+def extract_scene_header(raw_line: str) -> Optional[str]:
+    """
+    Detecta se uma linha de roteiro é um demarcador de cena no formato Markdown
+    (ex.: '# Cena 3: O Confronto', '## Cena 1 - A Taverna').
+    Retorna o título limpo da cena ou None se não for cabeçalho de cena.
+    """
+    speech_part, _ = split_editor_comment(raw_line or "")
+    stripped = speech_part.strip()
+    if not stripped.startswith("#"):
+        return None
+    m = _SCENE_HEADER_RE.match(stripped)
+    if not m:
+        return None
+    title = m.group(1).strip()
+    return title if title else None
 
 
 class WhisperAlignmentService:
@@ -28,7 +49,43 @@ class WhisperAlignmentService:
     """
 
     def __init__(self) -> None:
-        self._model: Optional[ object ] = None
+        self._model: Optional[object] = None
+        self._forced_aligner = AcousticForcedAligner()
+
+    def split_script_into_scene_blocks(
+        self,
+        script_text: str,
+    ) -> List[Tuple[Optional[str], str]]:
+        """
+        Divide um roteiro em blocos de cena usando linhas iniciadas por '#'
+        (ex.: '# Cena 3: O Confronto').
+        Retorna uma lista de tuplas (scene_title, block_text):
+        - `scene_title` é None para o bloco de falas que antecede o primeiro cabeçalho `# ...`;
+        - `scene_title` é o título extraído do cabeçalho para cada cena demarcada com `# ...`.
+        """
+        blocks: List[Tuple[Optional[str], List[str]]] = []
+        current_title: Optional[str] = None
+        current_lines: List[str] = []
+
+        for raw_line in (script_text or "").splitlines():
+            speech_part, comment = split_editor_comment(raw_line)
+            stripped = speech_part.strip()
+            if stripped.startswith("#"):
+                header_title = extract_scene_header(raw_line)
+                if header_title:
+                    if current_title is not None or any(l.strip() for l in current_lines):
+                        blocks.append((current_title, current_lines))
+                    current_title = header_title
+                    current_lines = [f"// {comment}"] if comment else []
+                continue
+            current_lines.append(raw_line)
+
+        if current_title is not None or any(l.strip() for l in current_lines):
+            blocks.append((current_title, current_lines))
+
+        if not blocks:
+            return [(None, "")]
+        return [(title, "\n".join(lns)) for title, lns in blocks]
 
     def parse_raw_script_into_lines(
         self,
@@ -62,7 +119,9 @@ class WhisperAlignmentService:
                 pending_notes.append(comment)
                 continue
             stripped = speech_part.strip()
-            if not stripped:
+            if not stripped or stripped.startswith("#"):
+                if comment:
+                    pending_notes.append(comment)
                 continue
             line_notes = pending_notes + ([comment] if comment else [])
             pending_notes = []
@@ -139,10 +198,8 @@ class WhisperAlignmentService:
                     for w in getattr(seg, "words", []) or []:
                         words.append(
                             WordToken(
-                                id=f"{target_line_id}-w-{idx}",
-                                text=w.word.strip(),
-                                start_ms=start_ms + int(w.start * 1000),
-                                end_ms=start_ms + int(w.end * 1000),
+                                id=f"{target_line_id}-w-{idx}", text=w.word.strip(),
+                                start_ms=start_ms + int(w.start * 1000), end_ms=start_ms + int(w.end * 1000),
                                 confidence=round(float(getattr(w, "probability", 0.95)), 2),
                             )
                         )
@@ -150,56 +207,40 @@ class WhisperAlignmentService:
                 text_joined = " ".join(full_text_parts).strip() or "Áudio importado"
                 if words:
                     return DialogueLine(
-                        id=target_line_id,
-                        speaker=speaker,
-                        text=text_joined,
-                        audio_path=str(p),
-                        start_ms=start_ms,
-                        end_ms=start_ms + dur_ms,
-                        words=words,
+                        id=target_line_id, speaker=speaker, text=text_joined,
+                        audio_path=str(p), start_ms=start_ms, end_ms=start_ms + dur_ms, words=words,
                     )
             except Exception:
                 pass
 
         text = fallback_text.strip() or f"Gravação de {speaker} ({p.stem if p.exists() else 'nova'})"
-        words = self.align_text_to_words(target_line_id, text, start_ms=start_ms, total_duration_ms=dur_ms)
+        if p.exists():
+            try:
+                sig, file_sr = sf.read(str(p), dtype="float32", always_2d=True)
+                words = self._forced_aligner.align_waveform_to_text(sig, int(file_sr), text, line_start_ms=start_ms, line_id=target_line_id)
+            except Exception:
+                words = self.align_text_to_words(target_line_id, text, start_ms=start_ms, total_duration_ms=dur_ms)
+        else:
+            words = self.align_text_to_words(target_line_id, text, start_ms=start_ms, total_duration_ms=dur_ms)
         return DialogueLine(
-            id=target_line_id,
-            speaker=speaker,
-            text=text,
+            id=target_line_id, speaker=speaker, text=text,
             audio_path=str(p) if p.exists() else None,
-            start_ms=start_ms,
-            end_ms=start_ms + dur_ms,
-            words=words,
+            start_ms=start_ms, end_ms=start_ms + dur_ms, words=words,
         )
 
-    def align_text_to_words(
-        self,
-        line_id: str,
-        text: str,
-        start_ms: int,
-        total_duration_ms: Optional[int] = None,
-    ) -> List[WordToken]:
-        raw_tokens = [t for t in text.split() if t.strip()]
+    def align_text_to_words(self, line_id: str, text: str, start_ms: Any = 0, total_duration_ms: Optional[int] = None, *extra_args: Any) -> List[WordToken]:
+        curr = int(total_duration_ms or 0) if isinstance(start_ms, (str, Path)) else int(start_ms or 0)
+        dur_override = (int(extra_args[0]) if extra_args else None) if isinstance(start_ms, (str, Path)) else total_duration_ms
+        clean_text = re.sub(r"\[[^\]]*\]", " ", strip_editor_comments(text or ""))
+        raw_tokens = [t for t in clean_text.split() if t.strip()]
         if not raw_tokens:
             return []
-
         weights = [max(2, len(t)) for t in raw_tokens]
         total_weight = sum(weights)
-        if total_duration_ms is None:
-            total_duration_ms = sum(max(240, w * 55) for w in weights)
-
+        dur_override = dur_override if dur_override is not None else sum(max(240, w * 55) for w in weights)
         words: List[WordToken] = []
-        curr = start_ms
         for idx, (tok, w) in enumerate(zip(raw_tokens, weights), start=1):
-            dur = max(120, int(total_duration_ms * (w / float(total_weight))))
-            words.append(
-                WordToken(
-                    id=f"{line_id}-w-{idx}",
-                    text=tok,
-                    start_ms=curr,
-                    end_ms=curr + dur,
-                )
-            )
+            dur = max(120, int(dur_override * (w / float(total_weight))))
+            words.append(WordToken(id=f"{line_id}-w-{idx}", text=tok, start_ms=curr, end_ms=curr + dur))
             curr += dur
         return words

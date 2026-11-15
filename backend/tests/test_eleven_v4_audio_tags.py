@@ -18,6 +18,12 @@ from fastapi.testclient import TestClient
 
 from backend.main import app, state
 from backend.services import elevenlabs_service as el_mod
+from backend.services.elevenlabs_context_policy import (
+    close_open_sentence_ending,
+    has_leading_audio_tag,
+    prepare_elevenlabs_v4_context,
+    restore_original_initial_in_words,
+)
 
 client = TestClient(app)
 
@@ -103,6 +109,160 @@ class TestAudioTagsPayload:
         assert payload["text"].rstrip().endswith("[sighs]")
         assert payload["previous_text"].startswith("[thoughtful]")
         assert payload["next_text"].startswith("[sad]")
+
+    def test_untagged_lowercase_continuation_closes_previous_context_and_preserves_words(
+        self, tmp_path: Path
+    ) -> None:
+        """Reproduz o bug real da sessão `session_20261110_071554` (`roteiro-cuidado`, Fala 7 -> Fala 8):
+        Quando `text` não tem `[tag]` no início e começa em minúscula logo após `previous_text` aberto
+        com tags (`[sighs softly, content] Bom... [short pause]`), o payload enviado à ElevenLabs deve:
+        1) Limpar as tags `[...]` de `previous_text`/`next_text` e fechar `Bom...` em `Bom.`;
+        2) Capitalizar apenas o 1º caractere do payload (`Seja por escolha sua...`) sem alterar o custo
+           de caracteres (`len(payload['text']) == len(text)`);
+        3) Restaurar a grafia minúscula original (`seja`) nos `WordToken`s alinhados do roteiro.
+        """
+        import base64
+        import io
+        import numpy as np
+        import soundfile as sf
+
+        captured: Dict[str, Any] = {}
+        sr = 44100
+        silent_wav_buf = io.BytesIO()
+        sf.write(silent_wav_buf, np.zeros((sr, 2), dtype=np.float32), sr, format="WAV")
+        b64_audio = base64.b64encode(silent_wav_buf.getvalue()).decode("ascii")
+
+        class _FakeSuccessClient:
+            def __init__(self, *a: Any, **k: Any) -> None:
+                pass
+
+            def __enter__(self) -> "_FakeSuccessClient":
+                return self
+
+            def __exit__(self, *a: Any) -> None:
+                return None
+
+            def post(self, url: str, headers: Any = None, json: Any = None, **k: Any) -> Any:
+                captured["payload"] = json
+                sent_text = json["text"]
+
+                class _Resp:
+                    status_code = 200
+                    text = "OK"
+
+                    @staticmethod
+                    def json() -> Dict[str, Any]:
+                        return {
+                            "audio_base64": b64_audio,
+                            "alignment": _fake_alignment(sent_text),
+                        }
+
+                return _Resp()
+
+        raw_prev = "[sighs softly, content] Bom... [short pause]"
+        raw_text = (
+            "seja por escolha sua... ou por obrigação... [pause] "
+            "[gentle, deeply affectionate, trusting] você cuida de mim."
+        )
+        raw_next = "[warm] Obrigada por estar aqui..."
+
+        with patch.object(el_mod.httpx, "Client", _FakeSuccessClient):
+            ok, dur_ms, word_timings, err = state.elevenlabs._call_elevenlabs_with_timestamps(
+                voice_id="v",
+                model_id="eleven_v4",
+                text=raw_text,
+                previous_text=raw_prev,
+                next_text=raw_next,
+                stability=0.50,
+                similarity_boost=0.75,
+                style=0.35,
+                seed=None,
+                out_wav_path=tmp_path / "line8.wav",
+            )
+
+        assert ok is True and err == ""
+        assert dur_ms == 1000
+        payload = captured["payload"]
+        assert payload["previous_text"] == "Bom."
+        assert payload["next_text"] == "Obrigada por estar aqui..."
+        assert payload["text"].startswith("Seja por escolha sua...")
+        assert len(payload["text"]) == len(raw_text)
+        # O token alinhado salvo no roteiro preserva exatamente a caixa minúscula escrita pelo autor:
+        assert word_timings[0][0] == "seja"
+        assert "[pause]" not in _words(word_timings)
+
+    def test_context_policy_handles_tag_only_previous_line_and_punctuation_variants(self) -> None:
+        assert has_leading_audio_tag("  [accepting] seja por escolha") is True
+        assert has_leading_audio_tag("seja por escolha [pause] você cuida") is False
+        assert close_open_sentence_ending("Bom...") == "Bom."
+        assert close_open_sentence_ending("Bom…") == "Bom."
+        assert close_open_sentence_ending("Entendo,") == "Entendo."
+        assert close_open_sentence_ending("Espera;") == "Espera."
+        assert close_open_sentence_ending("Veja:") == "Veja."
+        assert close_open_sentence_ending("Bom") == "Bom."
+        assert close_open_sentence_ending("Tudo bem?") == "Tudo bem?"
+        assert close_open_sentence_ending("Sim!") == "Sim!"
+        assert close_open_sentence_ending('"Tudo bem?"') == '"Tudo bem?"'
+        assert close_open_sentence_ending('"Bom..."') == '"Bom."'
+
+        # Se a fala anterior tinha apenas tags de respiração/pausa, safe_prev vira None (não envia lixo vazio)
+        p_txt, safe_prev, safe_next, restored = prepare_elevenlabs_v4_context(
+            text="então vamos começar.",
+            previous_text="[sighs] [long pause]",
+            next_text=None,
+        )
+        assert p_txt == "Então vamos começar."
+        assert safe_prev is None
+        assert safe_next is None
+        restored_words = restore_original_initial_in_words(
+            [("Então", 0, 200), ("vamos", 220, 400)],
+            "então vamos começar.",
+            restored,
+        )
+        assert restored_words[0][0] == "então"
+
+        # Continuações iniciadas com reticências, travessão ou aspas antes da 1ª letra minúscula:
+        for raw_cont, expected_payload, fake_tokens, expected_first_tokens in [
+            ("...seja por escolha", "...Seja por escolha", [("...Seja", 0, 200), ("por", 210, 300)], ["...seja", "por"]),
+            ("— seja por escolha", "— Seja por escolha", [("—", 0, 80), ("Seja", 90, 250)], ["—", "seja"]),
+            ('"seja por escolha"', '"Seja por escolha"', [('"Seja', 0, 200), ("por", 210, 300)], ['"seja', "por"]),
+        ]:
+            p_c, _, _, rest_c = prepare_elevenlabs_v4_context(raw_cont, "Bom...", None)
+            assert p_c == expected_payload and len(p_c) == len(raw_cont)
+            restored_c = restore_original_initial_in_words(fake_tokens, raw_cont, rest_c)
+            assert [w for w, _, _ in restored_c] == expected_first_tokens
+
+    def test_cache_hash_invalidates_untagged_lowercase_bleed_while_preserving_uppercase_hashes(self) -> None:
+        import hashlib
+
+        svc = state.elevenlabs
+        # Falas iniciadas em maiúscula ou com [tag] mantêm hash SHA-256 canônico 100% idêntico (0 créditos extras):
+        h_upper = svc.compute_line_cache_hash("v1", "eleven_v4", "Olá mundo.", "NEUTRO", 0.50, 0.75, 0.30, 0)
+        expected_upper = hashlib.sha256(
+            "v1|eleven_v4|Olá mundo.|NEUTRO|0.50|0.75|0.30|seed=0".encode("utf-8")
+        ).hexdigest()[:20]
+        assert h_upper == expected_upper
+
+        h_tagged = svc.compute_line_cache_hash("v1", "eleven_v4", "[accepting] seja por escolha", "NEUTRO", 0.50, 0.75, 0.30, 0)
+        expected_tagged = hashlib.sha256(
+            "v1|eleven_v4|[accepting] seja por escolha|NEUTRO|0.50|0.75|0.30|seed=0".encode("utf-8")
+        ).hexdigest()[:20]
+        assert h_tagged == expected_tagged
+
+        # Falas sem tag iniciadas em minúscula (inclusive após reticências) invalidam o hash legado vazado:
+        legacy_bleed_hash = hashlib.sha256(
+            "v1|eleven_v4|seja por escolha sua...|NEUTRO|0.50|0.75|0.35|seed=0".encode("utf-8")
+        ).hexdigest()[:20]
+        h_lower_untagged = svc.compute_line_cache_hash("v1", "eleven_v4", "seja por escolha sua...", "NEUTRO", 0.50, 0.75, 0.35, 0)
+        h_upper_untagged = svc.compute_line_cache_hash("v1", "eleven_v4", "Seja por escolha sua...", "NEUTRO", 0.50, 0.75, 0.35, 0)
+        assert h_lower_untagged != legacy_bleed_hash
+        assert h_lower_untagged == h_upper_untagged
+
+        legacy_ellipsis_hash = hashlib.sha256(
+            "v1|eleven_v4|...seja por escolha|NEUTRO|0.50|0.75|0.35|seed=0".encode("utf-8")
+        ).hexdigest()[:20]
+        h_ellipsis_untagged = svc.compute_line_cache_hash("v1", "eleven_v4", "...seja por escolha", "NEUTRO", 0.50, 0.75, 0.35, 0)
+        assert h_ellipsis_untagged != legacy_ellipsis_hash
 
 
 class TestAudioTagsNeverBecomeWords:

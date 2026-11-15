@@ -1,3 +1,4 @@
+# Role: controller
 """Controlador In-Process do Echosphere Studio para wxPython.
 
 Conecta a interface wxPython diretamente em memória ao `backend.main.state` e às rotas de negócio,
@@ -15,21 +16,21 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import backend.main as bm
 from backend.models.project import SpatialPreset, StemLayer
+from ui_wx.focus_guard import wx_keycode_to_name
 from ui_wx.nvda_speaker import NvdaSpeaker
 from ui_wx.script_text import extract_audio_tags, format_seconds, get_line_speakers, strip_audio_tags
 
-PANEL_ORDER: List[str] = ["SCRIPT", "SFX_LIBRARIAN", "MIXER", "VST_RACK", "SETTINGS"]
+PANEL_ORDER: List[str] = ["SCRIPT", "MIXER", "VST_RACK", "SETTINGS"]
 
 PANEL_LABELS: Dict[str, str] = {
     "SCRIPT": "1. Roteiro Vivo & Direção de Diálogo",
-    "SFX_LIBRARIAN": "2. Bibliotecário de Efeitos Sonoros (SFX)",
-    "MIXER": "3. Mixer de 4 Camadas",
-    "VST_RACK": "4. Host Acessível de Plugins VST3",
-    "SETTINGS": "5. Configurações & Modo Debug",
+    "MIXER": "2. Mixer de 4 Camadas",
+    "VST_RACK": "3. Host Acessível de Plugins VST3",
+    "SETTINGS": "4. Configurações & Modo Debug",
 }
 
 PANEL_HELP: Dict[str, str] = {
@@ -52,15 +53,10 @@ PANEL_HELP: Dict[str, str] = {
         "Tecla F edita o texto e as tags de instrução entre colchetes, como sad ou whispers. Shift+F edita o nome do personagem. "
         "Tecla H lê os detalhes da fala: voz, volume, tags, tempo e fonte. "
         "Tecla V abre o Catálogo de Vozes a custo zero. Tecla Q alterna Rascunho e Estúdio. Tecla C consulta créditos. "
-        "Tecla E ancora efeito sonoro. Tab e Shift+Tab navegam pelos efeitos sonoros ancorados na cena; Ctrl+Tab ou Shift+E abre o Gerenciador de Efeitos da Cena (volume, pan, pre-roll, ripple/sobrepor, mute) e Shift+Delete remove o efeito ancorado da palavra atual. "
+        "Tecla E, Shift+E, Ctrl+Tab ou Alt+2 abre o Gerenciador Unificado de Efeitos Sonoros da Cena (adicionar arquivo, gerar SFX IA, plugins VST do efeito, volume, pan, pre-roll, ripple/sobrepor e mute); "
+        "Tab e Shift+Tab navegam pelos efeitos ancorados na cena e Shift+Delete remove o efeito ancorado da palavra atual. "
         "Tecla P ouve o Micro-Loop de Fronteira. Delete corta a palavra ou o trecho selecionado com Ripple. "
         "Tecla S muda a Pintura Acústica. Tecla Aplicações ou Shift+F10 abre o Menu de Contexto Nativo."
-    ),
-    "SFX_LIBRARIAN": (
-        "Ajuda do Bibliotecário de SFX: Digite termos na busca com Espaço natural. "
-        "Tab move o foco para a lista de resultados. Na lista, Espaço ouve o efeito isolado, "
-        "Tab faz Audition in Place (misturado na cena), Shift+Tab volta à busca e Enter ancora o efeito na palavra selecionada. "
-        "Escape volta ao Roteiro."
     ),
     "MIXER": (
         "Ajuda do Mixer de 4 Camadas: Setas Cima e Baixo escolhem entre Vozes, SFX, Ambiência e Música. "
@@ -212,19 +208,17 @@ class StudioController:
             if self._drafts_path.exists():
                 raw = json.loads(self._drafts_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    return {str(k): str(v) for k, v in raw.items()}
+                    for k, v in raw.items():
+                        if k and v is not None:
+                            self.state.project_service.kv_repo.set_draft(str(k), str(v))
+                self._drafts_path.unlink(missing_ok=True)
         except Exception:
             pass
-        return {}
+        return self.state.project_service.kv_repo.load_all_drafts()
 
     def _save_drafts_file(self) -> None:
-        try:
-            self._drafts_path.parent.mkdir(parents=True, exist_ok=True)
-            self._drafts_path.write_text(
-                json.dumps(self._drafts, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        except Exception:
-            pass
+        if self._drafts_path.exists():
+            self._drafts_path.unlink(missing_ok=True)
 
     def read_draft(self, key: str) -> Optional[str]:
         val = self._drafts.get(key)
@@ -233,14 +227,17 @@ class StudioController:
     def write_draft(self, key: str, value: str) -> None:
         if value and value.strip():
             self._drafts[key] = value
+            self.state.project_service.kv_repo.set_draft(key, value)
         else:
             self._drafts.pop(key, None)
+            self.state.project_service.kv_repo.delete_draft(key)
         self._save_drafts_file()
 
     def clear_draft(self, key: str) -> None:
         if key in self._drafts:
             self._drafts.pop(key, None)
-            self._save_drafts_file()
+        self.state.project_service.kv_repo.delete_draft(key)
+        self._save_drafts_file()
 
     # ---------- Fala e Silêncio Cirúrgico ----------
     def announce(
@@ -278,8 +275,8 @@ class StudioController:
     # ---------- Telemetria (Caixa-Preta JSONL) ----------
     def record_key_press(
         self,
-        key_name: str,
-        code: str = "",
+        key_name: Union[str, int],
+        code: Union[str, int] = "",
         ctrl: bool = False,
         alt: bool = False,
         shift: bool = False,
@@ -288,7 +285,9 @@ class StudioController:
         """Registra tecla pressionada ignorando modificadoras isoladas e auto-repeat (Regra 4)."""
         if is_repeat:
             return
-        if key_name in ("Control", "Shift", "Alt", "Meta", "WXR_CONTROL", "WXR_SHIFT", "WXR_ALT"):
+        resolved_name = wx_keycode_to_name(key_name) if isinstance(key_name, int) else str(key_name)
+        resolved_code = wx_keycode_to_name(code) if isinstance(code, int) else (str(code) or resolved_name)
+        if resolved_name in ("Control", "Shift", "Alt", "Meta", "WXR_CONTROL", "WXR_SHIFT", "WXR_ALT"):
             return
         mods: List[str] = []
         if ctrl:
@@ -297,7 +296,7 @@ class StudioController:
             mods.append("Alt")
         if shift:
             mods.append("Shift")
-        combo = f"{'+'.join(mods)}+{key_name}" if mods else key_name
+        combo = f"{'+'.join(mods)}+{resolved_name}" if mods else resolved_name
         self.state.telemetry.record_event(
             {
                 "category": "KEY_PRESS",
@@ -309,8 +308,8 @@ class StudioController:
                 "is_playing": self.project.is_playing,
                 "summary": f"Tecla pressionada: [{combo}] no painel {self.active_panel}",
                 "details": {
-                    "key": key_name,
-                    "code": code or key_name,
+                    "key": resolved_name,
+                    "code": resolved_code,
                     "combo": combo,
                     "is_playing": self.project.is_playing,
                     "active_element_id": self.active_element_id,
@@ -379,7 +378,6 @@ class StudioController:
         self.active_panel = panel_id
         zone_map = {
             "SCRIPT": "script-timeline-focus-zone",
-            "SFX_LIBRARIAN": "sfx-search-input",
             "MIXER": "mixer-focus-zone",
             "VST_RACK": "vst-rack-focus-zone",
             "SETTINGS": "settings-focus-zone",
@@ -865,24 +863,67 @@ class StudioController:
             self.last_autosave_time_str = time.strftime("%H:%M:%S")
         return res
 
-    def get_sfx_library_config(self) -> Dict[str, Any]:
-        return bm.get_sfx_library_config(active_panel=self.active_panel)
-
-    def update_sfx_library_folder(
+    def anchor_sfx_file(
         self,
-        folder_path: Optional[str] = None,
-        force_reindex: bool = False,
-        reset_default: bool = False,
+        file_path: str,
+        word_id: Optional[str] = None,
+        layer: StemLayer = StemLayer.SFX,
+        offset_ms: int = 0,
+        entry_mode: str = "RIPPLE",
+        custom_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        res = bm.update_sfx_library_config(
-            bm.SfxLibraryConfigRequest(
-                folder_path=folder_path,
-                force_reindex=force_reindex,
-                reset_default=reset_default,
+        res = bm.anchor_sfx(
+            bm.AnchorSfxRequest(
+                file_path=file_path,
+                custom_name=custom_name,
+                word_id=word_id or self.project.selected_word_id,
+                layer=layer,
+                offset_ms=offset_ms,
+                entry_mode=entry_mode,
+                loop_scene=(layer in (StemLayer.AMBIENCE, StemLayer.MUSIC)),
                 active_panel=self.active_panel,
             )
         )
         if res.get("spoken"):
             self.announce(res["spoken"])
+        self._notify_state_change()
+        return res
+
+    def export_project(self, options: Dict[str, Any]) -> Dict[str, Any]:
+        req = bm.ExportProjectRequest(
+            scope=str(options.get("scope", "ENTIRE_STORY")),
+            delivery=str(options.get("delivery", "MASTER_STEREO")),
+            format=str(options.get("format", "WAV_24")),
+            sample_rate=int(options.get("sample_rate", 44100)),
+            lufs_preset=str(options.get("lufs_preset", "-16_PODCAST")),
+            export_subtitles=bool(options.get("export_subtitles", True)),
+            subtitles_srt=bool(options.get("subtitles_srt", True)),
+            subtitles_vtt=bool(options.get("subtitles_vtt", False)),
+            subtitles_txt=bool(options.get("subtitles_txt", True)),
+            output_dir=options.get("output_dir"),
+            scene_id=options.get("scene_id") or self.project.selected_scene_id,
+            active_panel=str(options.get("active_panel") or self.active_panel),
+        )
+        res = bm.export_project_endpoint(req)
+        self._notify_state_change()
+        return res
+
+    def generate_sfx(self, options: Dict[str, Any]) -> Dict[str, Any]:
+        raw_layer = options.get("layer", StemLayer.SFX)
+        layer_enum = StemLayer.SFX
+        for sl in StemLayer:
+            if sl == raw_layer or sl.value.upper() == str(raw_layer).strip().upper() or sl.name.upper() == str(raw_layer).strip().upper():
+                layer_enum = sl
+                break
+        req = bm.SfxGenerateRequest(
+            prompt=str(options.get("prompt", "")).strip(),
+            duration_seconds=options.get("duration_seconds"),
+            prompt_influence=float(options.get("prompt_influence", 0.3)),
+            loop=bool(options.get("loop", False)),
+            layer=layer_enum,
+            anchor_at_cursor=bool(options.get("anchor_at_cursor", False)),
+            active_panel=str(options.get("active_panel") or self.active_panel),
+        )
+        res = bm.generate_sfx_endpoint(req)
         self._notify_state_change()
         return res

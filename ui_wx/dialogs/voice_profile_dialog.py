@@ -1,9 +1,5 @@
-"""Construtor Estruturado de Perfil de Voz (`VoiceProfileBuilderDialog`) em wxPython.
-
-Usa controles Win32 nativos (`wx.Notebook`, `wx.Slider`, `wx.Choice`, `wx.CheckListBox`, `wx.TextCtrl`)
-navegáveis por `Tab` / `Shift+Tab` e setas, gerando automaticamente o prompt em inglês otimizado
-para o ElevenLabs Voice Design e salvando o perfil no elenco do projeto.
-"""
+# Role: controller
+"""Construtor Estruturado de Perfil de Voz em wxPython."""
 
 from __future__ import annotations
 
@@ -13,6 +9,7 @@ import wx
 
 import backend.main as bm
 from ui_wx.controller import StudioController
+from ui_wx.focus_guard import safe_focus, schedule_safe_focus
 from ui_wx.voice_profile import (
     VOICE_PROFILE_SECTIONS,
     build_default_voice_profile,
@@ -31,11 +28,8 @@ class VoiceProfileBuilderDialog(wx.Dialog):
     """Diálogo Nativo do Construtor de Perfil de Voz (5 Seções + Prompt Automático)."""
 
     def __init__(
-        self,
-        parent: wx.Window,
-        controller: StudioController,
-        target_speaker: str = "NARRADOR",
-        initial_profile: Optional[Dict[str, Any]] = None,
+        self, parent: wx.Window, controller: StudioController,
+        target_speaker: str = "NARRADOR", initial_profile: Optional[Dict[str, Any]] = None,
         origin_control: Optional[wx.Window] = None,
         on_apply: Optional[Callable[[Dict[str, Any], str, str, str], None]] = None,
     ) -> None:
@@ -66,7 +60,7 @@ class VoiceProfileBuilderDialog(wx.Dialog):
             "Use Tab para navegar pelos controles nativos, Espaço para marcar itens nas listas, "
             "Ctrl+Enter para aplicar no Voice Design ou Escape para fechar."
         )
-        wx.CallLater(30, self.search_input.SetFocus)
+        schedule_safe_focus(self.search_input)
 
     def _load_initial_state(self, initial_profile: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if initial_profile and isinstance(initial_profile, dict) and len(initial_profile) > 0:
@@ -271,9 +265,6 @@ class VoiceProfileBuilderDialog(wx.Dialog):
             cur_list.remove(opt)
         self.profile_state[fid] = cur_list
         self._save_draft_state()
-        self.controller.announce(
-            f"{opt} {'marcado' if checked else 'desmarcado'} em {flabel} ({len(cur_list)} selecionadas)."
-        )
 
     def _on_checklistbox_key(self, fid: str, flabel: str, event: wx.KeyEvent) -> None:
         ctrl: wx.CheckListBox = self._field_controls[fid]
@@ -291,9 +282,7 @@ class VoiceProfileBuilderDialog(wx.Dialog):
                     cur_list.remove(opt)
                 self.profile_state[fid] = cur_list
                 self._save_draft_state()
-                self.controller.announce(
-                    f"{opt} {'marcado' if new_state else 'desmarcado'} em {flabel} ({len(cur_list)} selecionadas)."
-                )
+                self.controller.announce(f"{opt}: {'marcado' if new_state else 'desmarcado'}.")
             return
         event.Skip()
 
@@ -338,12 +327,21 @@ class VoiceProfileBuilderDialog(wx.Dialog):
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        try:
+            self.controller.record_key_press(code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown())
+        except Exception:
+            pass
         if code == wx.WXK_ESCAPE:
             self._cancel()
             return
-        if event.ControlDown() and code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self.apply_profile_and_close()
-            return
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            focused = wx.Window.FindFocus()
+            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_apply", None):
+                event.Skip()
+                return
+            if event.ControlDown():
+                self.apply_profile_and_close()
+                return
         event.Skip()
 
     def apply_profile_and_close(self) -> None:
@@ -355,9 +353,6 @@ class VoiceProfileBuilderDialog(wx.Dialog):
                 active_panel="VOICE_EXPLORER",
             )
         )
-        self.controller.announce(
-            f"Perfil de voz aplicado para {self.target_speaker}. Prompt em inglês preenchido ({len(res['prompt'])} caracteres)."
-        )
         if self.on_apply:
             self.on_apply(
                 self.profile_state,
@@ -365,18 +360,21 @@ class VoiceProfileBuilderDialog(wx.Dialog):
                 res["inferredGender"],
                 res["inferredAge"],
             )
-        if self.origin_control:
-            wx.CallLater(30, self.origin_control.SetFocus)
+        self.controller.record_focus_change("voice-catalog-dialog", "VOICE_DESIGN")
         if self.IsModal():
             self.EndModal(wx.ID_OK)
         else:
             self.Close()
+        safe_focus(self.origin_control)
+        self.controller.announce(
+            f"Perfil de voz aplicado para {self.target_speaker}. Prompt em inglês preenchido ({len(res['prompt'])} caracteres)."
+        )
 
     def _cancel(self) -> None:
-        self.controller.announce("Construtor de Perfil de Voz fechado.")
-        if self.origin_control:
-            wx.CallLater(30, self.origin_control.SetFocus)
+        self.controller.record_focus_change("voice-catalog-dialog", "VOICE_DESIGN")
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
         else:
             self.Close()
+        safe_focus(self.origin_control)
+        self.controller.announce("Construtor de Perfil de Voz fechado.")

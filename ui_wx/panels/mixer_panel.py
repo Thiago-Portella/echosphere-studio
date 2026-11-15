@@ -1,3 +1,4 @@
+# Role: controller
 """Painel 3: Mixer Inteligente de 4 Camadas (SceneMixerPanel — Alt+3) em wxPython."""
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ class SceneMixerPanel(wx.Panel):
 
         self.list_ctrl = wx.ListCtrl(
             self,
-            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN,
+            style=wx.LC_REPORT | wx.LC_SINGLE_SEL | wx.BORDER_SUNKEN | wx.WANTS_CHARS,
         )
         self.list_ctrl.SetName("Busses do Mixer de 4 Camadas")
         self.list_ctrl.InsertColumn(0, "Camada (Stem Bus)", width=250)
@@ -135,7 +136,9 @@ class SceneMixerPanel(wx.Panel):
             if cur_bus:
                 self.chk_ducking.SetValue(bool(cur_bus.ducking.enabled))
 
-            self.list_ctrl.DeleteAllItems()
+            reuse_rows = self.list_ctrl.GetItemCount() == len(STEM_ORDER)
+            if not reuse_rows:
+                self.list_ctrl.DeleteAllItems()
             for idx, layer in enumerate(STEM_ORDER):
                 bus = proj.stems.get(layer)
                 name = bus.name if bus else layer.value
@@ -160,7 +163,11 @@ class SceneMixerPanel(wx.Panel):
                 active_plugins = [p.name for p in chain if not p.bypassed]
                 plugin_str = ", ".join(active_plugins) if active_plugins else "Nenhum plugin ativo"
 
-                row = self.list_ctrl.InsertItem(idx, name)
+                if reuse_rows:
+                    row = idx
+                    self.list_ctrl.SetItem(row, 0, name)
+                else:
+                    row = self.list_ctrl.InsertItem(idx, name)
                 self.list_ctrl.SetItem(row, 1, state_str)
                 self.list_ctrl.SetItem(row, 2, f"{gain:+.1f} dB")
                 self.list_ctrl.SetItem(row, 3, self._format_pan(pan))
@@ -168,8 +175,9 @@ class SceneMixerPanel(wx.Panel):
                 self.list_ctrl.SetItem(row, 5, STEM_ROLES[layer])
                 self.list_ctrl.SetItem(row, 6, plugin_str)
 
-            self.list_ctrl.Select(self.selected_idx)
-            self.list_ctrl.Focus(self.selected_idx)
+            if self.list_ctrl.GetFirstSelected() != self.selected_idx:
+                self.list_ctrl.Select(self.selected_idx)
+                self.list_ctrl.Focus(self.selected_idx)
         finally:
             self._updating_ui = False
 
@@ -215,9 +223,20 @@ class SceneMixerPanel(wx.Panel):
         bus = self.controller.project.stems.get(layer)
         cur_gain = float(bus.gain_db) if bus else 0.0
         new_gain = max(-48.0, min(12.0, round(cur_gain + delta_db, 1)))
+        hit_floor = (new_gain <= -48.0 and cur_gain <= -48.0 and delta_db < 0) or (new_gain <= -48.0 and cur_gain > -48.0)
+        hit_ceiling = (new_gain >= 12.0 and cur_gain >= 12.0 and delta_db > 0) or (new_gain >= 12.0 and cur_gain < 12.0)
+
+        self.controller.silence_announcer()
         resp = bm.update_stem_parameters(bm.StemUpdateRequest(layer=layer, gain_db=new_gain))
         self.sync_from_project()
-        self.controller.announce(resp.get("spoken") or f"{layer.value}: {new_gain:+.1f} dB")
+
+        if not self.controller.project.is_playing:
+            cursor_ms = self.controller.project.cursor_ms
+            self.controller.start_playback(cursor_ms=cursor_ms, mode="CONTINUOUS")
+
+        if hit_floor or hit_ceiling:
+            bus_name = bus.name if bus else layer.value
+            self.controller.announce(f"Limite de volume atingido em {bus_name}: {new_gain:+.1f} dB.")
 
     def adjust_selected_pan(self, delta_pan: float) -> None:
         layer = self.selected_layer

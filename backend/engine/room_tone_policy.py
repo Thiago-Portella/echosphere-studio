@@ -1,0 +1,114 @@
+# Role: policy
+"""Política de Extração e Preenchimento de Room Tone Contínuo (`room_tone_policy.py`).
+
+Evita buracos de silêncio digital absoluto (`0.0`) ao cortar palavras ou abrir pausas dramáticas
+em gravações humanas (`mic` / `file`), preservando `0.0` em vozes sintéticas da ElevenLabs.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+import numpy as np
+
+
+def should_apply_room_tone(line: Any, auto_room_tone_enabled: bool = True) -> bool:
+    """Retorna True somente se Room Tone automático estiver ativo e a fala vier de microfone/arquivo."""
+    if not auto_room_tone_enabled or line is None:
+        return False
+    gen_source = str(getattr(line, "generation_source", "") or "").upper()
+    if gen_source in ("MIC_RECORDING", "IMPORTED_FILE", "FILE", "AUDIO_IMPORT"):
+        return True
+    if bool(getattr(line, "is_recorded", False)):
+        return True
+    tracks = getattr(line, "voice_tracks", None) or []
+    for t in tracks:
+        st = str(getattr(t, "source_type", "")).lower()
+        if getattr(t, "enabled", True) and (st in ("mic", "file", "imported") or "import" in st):
+            return True
+    return False
+
+
+def extract_room_tone_footprint(audio: np.ndarray, sr: int = 44100, window_ms: int = 120) -> np.ndarray:
+    """
+    Localiza a janela de menor energia RMS não-nula (piso de sala real) dentro de um take gravado.
+    Se o take for curto ou 100% digitalmente mudo, gera um piso térmico ultra-suave (-64 dBFS).
+    """
+    if audio.ndim == 1:
+        stereo = np.column_stack([audio, audio]).astype(np.float32)
+    else:
+        stereo = audio[:, :2].astype(np.float32)
+
+    win_len = max(256, int(sr * (window_ms / 1000.0)))
+    n = stereo.shape[0]
+    if n < win_len * 2:
+        # Áudio curto demais: usa a cauda mais silenciosa com atenuação segura
+        base = stereo[-min(n, win_len) :].copy() * 0.05
+        return base.astype(np.float32)
+
+    hop = max(128, win_len // 2)
+    best_slice = None
+    best_rms = float("inf")
+
+    for start in range(0, n - win_len, hop):
+        chunk = stereo[start : start + win_len]
+        rms = float(np.sqrt(np.mean(chunk ** 2)))
+        # Ignora zeros digitais puros (< 1e-6) e picos de fala (> 0.06)
+        if 1e-6 < rms < best_rms:
+            best_rms = rms
+            best_slice = chunk
+
+    if best_slice is None or best_rms > 0.05:
+        # Se o ator falou sem parar do sample 0 ao fim, atenua a janela mais baixa ao piso de -56 dBFS
+        fallback = best_slice if best_slice is not None else stereo[:win_len]
+        cur_rms = float(np.sqrt(np.mean(fallback ** 2))) + 1e-7
+        scale = min(0.02, 0.0015 / cur_rms)
+        return (fallback * scale).astype(np.float32)
+
+    return best_slice.copy().astype(np.float32)
+
+
+def generate_room_tone_fill(
+    footprint: np.ndarray,
+    target_samples: int,
+    sr: int = 44100,
+) -> np.ndarray:
+    """Sintetiza um preenchimento contínuo de Room Tone em loop com crossfade cosseno sem costura."""
+    if target_samples <= 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    if footprint.size == 0:
+        return np.zeros((target_samples, 2), dtype=np.float32)
+
+    fp = footprint if footprint.ndim == 2 else np.column_stack([footprint, footprint])
+    fp = fp[:, :2].astype(np.float32)
+    fp_len = fp.shape[0]
+    if fp_len >= target_samples:
+        out = fp[:target_samples].copy()
+    else:
+        xfade = max(16, min(fp_len // 4, int(sr * 0.015)))
+        step = max(1, fp_len - xfade)
+        out = np.zeros((target_samples + fp_len, 2), dtype=np.float32)
+        fade_in = (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xfade, dtype=np.float32))))[:, None]
+        fade_out = 1.0 - fade_in
+
+        pos = 0
+        idx = 0
+        while pos < target_samples:
+            tile = fp if (idx % 2 == 0) else fp[::-1]
+            if pos == 0:
+                out[:fp_len] = tile
+                pos += step
+            else:
+                out[pos : pos + xfade] = out[pos : pos + xfade] * fade_out + tile[:xfade] * fade_in
+                rem = fp_len - xfade
+                out[pos + xfade : pos + xfade + rem] = tile[xfade:]
+                pos += step
+            idx += 1
+        out = out[:target_samples]
+
+    # Suaviza extremidades de entrada/saída (5ms) para zero-crossing limpo nas emendas
+    edge = min(target_samples // 4, max(8, int(sr * 0.005)))
+    if edge > 1:
+        ramp = (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, edge, dtype=np.float32))))[:, None]
+        out[:edge] *= ramp
+        out[-edge:] *= ramp[::-1]
+    return out.astype(np.float32)
