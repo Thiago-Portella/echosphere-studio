@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.storage.sqlite_connection import SqliteConnectionManager
+
+logger = logging.getLogger(__name__)
 
 
 class SqliteAppKvRepository:
@@ -28,7 +31,8 @@ class SqliteAppKvRepository:
         try:
             data = json.loads(row["config_value_json"])
             return data if isinstance(data, dict) else {"value": data}
-        except Exception:
+        except Exception as exc:
+            logger.warning("JSON inválido em app_config '%s': %s", key, exc)
             return default
 
     def set_config(self, key: str, value: Dict[str, Any]) -> None:
@@ -64,7 +68,8 @@ class SqliteAppKvRepository:
         for r in rows:
             try:
                 plugins = json.loads(r["plugins_json"] or "[]")
-            except Exception:
+            except Exception as exc:
+                logger.warning("JSON inválido em fx_chain_presets '%s': %s", r["id"], exc)
                 plugins = []
             result.append(
                 {
@@ -79,19 +84,23 @@ class SqliteAppKvRepository:
 
     def replace_user_fx_presets(self, presets: List[Dict[str, Any]]) -> None:
         now = time.time()
+        dedup: Dict[str, Tuple[str, str, str, str, float]] = {}
+        for idx, p in enumerate(presets):
+            if not isinstance(p, dict) or not p.get("id") or not p.get("name"):
+                continue
+            pid = str(p["id"]).strip()
+            if not pid:
+                continue
+            dedup[pid] = (
+                pid,
+                str(p["name"]),
+                str(p.get("description") or ""),
+                json.dumps(p.get("plugins") or [], ensure_ascii=False),
+                now + idx * 0.001,
+            )
+        rows = list(dedup.values())
         with self.conn_mgr.connection() as conn:
             conn.execute("DELETE FROM fx_chain_presets")
-            rows = [
-                (
-                    str(p["id"]),
-                    str(p["name"]),
-                    str(p.get("description") or ""),
-                    json.dumps(p.get("plugins") or [], ensure_ascii=False),
-                    now + idx * 0.001,
-                )
-                for idx, p in enumerate(presets)
-                if isinstance(p, dict) and p.get("id") and p.get("name")
-            ]
             if rows:
                 conn.executemany(
                     """

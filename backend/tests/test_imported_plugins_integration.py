@@ -129,3 +129,52 @@ def test_api_vst_endpoints_with_imported_plugins() -> None:
         added = add_res.json()["instance"]
         assert added["plugin_id"] == pid
         assert len(added["parameters"]) >= 2
+
+
+def test_all_factory_fx_chain_presets_apply_and_process_cleanly() -> None:
+    """Valida que todos os presets de fábrica aplicam parâmetros reais e processam áudio sem NaN/Inf."""
+    from backend.main import FACTORY_FX_CHAIN_PRESETS, VstPresetApplyRequest, apply_vst_chain_preset, list_vst_chain_presets
+    from backend.models.project import StemLayer
+
+    host = state.audio_engine.vst_host
+    catalog_ids = {item["plugin_id"] for item in host.scan_available_plugins()}
+    listed = list_vst_chain_presets()
+    assert listed["ok"] is True
+    assert len(FACTORY_FX_CHAIN_PRESETS) >= 24
+
+    seen_ids = set()
+    sr = 44100
+    t = np.linspace(0.0, 0.25, int(sr * 0.25), dtype=np.float32)
+    sig_l = (0.4 * np.sin(2 * np.pi * 220 * t) + 0.25 * np.sin(2 * np.pi * 1200 * t)).astype(np.float32)
+    sig_r = (0.35 * np.cos(2 * np.pi * 220 * t) + 0.25 * np.sin(2 * np.pi * 1200 * t)).astype(np.float32)
+    stereo_in = np.column_stack([sig_l, sig_r]).astype(np.float32)
+
+    for preset in FACTORY_FX_CHAIN_PRESETS:
+        pid_preset = preset["id"]
+        assert pid_preset not in seen_ids, f"Duplicate preset id: {pid_preset}"
+        seen_ids.add(pid_preset)
+        assert preset.get("factory") is True
+        assert len(preset.get("plugins", [])) >= 2
+
+        for p_spec in preset["plugins"]:
+            plugin_id = p_spec["plugin_id"]
+            assert plugin_id in catalog_ids, f"Unknown plugin {plugin_id} in preset {pid_preset}"
+            inst = host.create_plugin_instance(plugin_id)
+            valid_param_ids = {p.id for p in inst.parameters}
+            for param_key, param_val in p_spec.get("params", {}).items():
+                assert param_key in valid_param_ids, f"Unknown param {param_key} on {plugin_id} in {pid_preset}"
+                target_param = next(p for p in inst.parameters if p.id == param_key)
+                assert target_param.min_value <= float(param_val) <= target_param.max_value, (
+                    f"Out-of-range param {param_key}={param_val} on {plugin_id} in {pid_preset}"
+                )
+
+        res = apply_vst_chain_preset(
+            VstPresetApplyRequest(layer=StemLayer.SFX, preset_id=pid_preset, replace_existing=True)
+        )
+        assert res["ok"] is True
+        chain = state.project.stems[StemLayer.SFX].fx_chain
+        assert len(chain) == len(preset["plugins"])
+        out, _ = host.process_chain_with_auto_gain(stereo_in, chain)
+        assert out.shape == stereo_in.shape
+        assert out.dtype == np.float32
+        assert np.all(np.isfinite(out)), f"NaN/Inf detected while processing preset {pid_preset}"

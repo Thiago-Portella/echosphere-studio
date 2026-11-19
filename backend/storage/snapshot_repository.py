@@ -36,10 +36,10 @@ class SqliteSnapshotRepository:
                 last_row = conn.execute(
                     """
                     SELECT structural_hash FROM project_snapshots
-                    WHERE slug = ? AND kind = 'BACKUP'
+                    WHERE project_id = ? AND kind = 'BACKUP'
                     ORDER BY created_at_ms DESC, seq_order DESC LIMIT 1
                     """,
-                    (clean_slug,),
+                    (project.id,),
                 ).fetchone()
                 if last_row and str(last_row["structural_hash"]) == struct_hash:
                     return None
@@ -64,8 +64,8 @@ class SqliteSnapshotRepository:
             )
             keep_limit = max(1, min(50, int(max_keep or 10)))
             rows = conn.execute(
-                "SELECT snapshot_id FROM project_snapshots WHERE slug = ? AND kind = 'BACKUP' ORDER BY created_at_ms DESC, snapshot_id DESC",
-                (clean_slug,),
+                "SELECT snapshot_id FROM project_snapshots WHERE project_id = ? AND kind = 'BACKUP' ORDER BY created_at_ms DESC, seq_order DESC, snapshot_id DESC",
+                (project.id,),
             ).fetchall()
             for old_row in rows[keep_limit:]:
                 conn.execute("DELETE FROM project_snapshots WHERE snapshot_id = ?", (old_row["snapshot_id"],))
@@ -112,7 +112,9 @@ class SqliteSnapshotRepository:
 
     def prune_orphan_backups(self, valid_slugs: set[str], valid_project_ids: Optional[set[str]] = None) -> None:
         with self.conn_mgr.connection() as conn:
-            rows = conn.execute("SELECT snapshot_id, slug, project_id FROM project_snapshots").fetchall()
+            rows = conn.execute(
+                "SELECT snapshot_id, slug, project_id FROM project_snapshots WHERE kind = 'BACKUP'"
+            ).fetchall()
             for r in rows:
                 slug_val = str(r["slug"])
                 pid_val = str(r["project_id"])

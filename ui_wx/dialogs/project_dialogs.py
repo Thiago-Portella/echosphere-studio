@@ -18,8 +18,8 @@ import wx
 
 import backend.main as bm
 from ui_wx.controller import StudioController
-from ui_wx.focus_guard import is_window_alive, safe_focus, schedule_safe_focus
-from ui_wx.script_text import get_line_speakers
+from ui_wx.focus_guard import allow_tab_in_char, bind_dialog_safe_close, is_auto_repeat, is_window_alive, safe_focus, schedule_safe_focus
+from ui_wx.script_text import format_speaker_group_short, get_line_speakers
 from ui_wx.voice_profile import normalize_nfkd
 
 
@@ -71,25 +71,28 @@ class NewProjectDialog(wx.Dialog):
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
         btn_ok.Bind(wx.EVT_BUTTON, lambda _e: self._confirm())
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
+        self._restore_focus_fn = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id="script-timeline-focus-zone",
+            controller=self.controller, origin_panel="SCRIPT",
+        )
         schedule_safe_focus(self.title_input)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused.GetId() != wx.ID_OK:
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused.GetId() != wx.ID_OK):
                 event.Skip()
                 return
-            self._confirm()
+            if not is_rep: self._confirm()
             return
         event.Skip()
 
     def _restore_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change("script-timeline-focus-zone", "SCRIPT")
+        self._restore_focus_fn()
 
     def _confirm(self) -> None:
         title = self.title_input.GetValue().strip() or "Novo Projeto"
@@ -183,12 +186,16 @@ class OpenProjectDialog(wx.Dialog):
         self.search_input.Bind(wx.EVT_TEXT, self._on_search)
         self.search_input.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
         self.listbox.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
-        self.listbox.Bind(wx.EVT_CHAR, lambda evt: evt.Skip() if evt.GetKeyCode() == wx.WXK_TAB else None)
+        self.listbox.Bind(wx.EVT_CHAR, allow_tab_in_char)
         self.listbox.Bind(wx.EVT_LISTBOX, self._on_list_select)
         self.listbox.Bind(wx.EVT_LISTBOX_DCLICK, lambda _e: self._confirm())
         btn_ok.Bind(wx.EVT_BUTTON, lambda _e: self._confirm())
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self._restore_focus_fn = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id="script-timeline-focus-zone",
+            controller=self.controller, origin_panel="SCRIPT",
+        )
         schedule_safe_focus(self.search_input)
 
     def _populate_list(self) -> None:
@@ -250,22 +257,21 @@ class OpenProjectDialog(wx.Dialog):
         event.Skip()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused.GetId() != wx.ID_OK:
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused.GetId() != wx.ID_OK):
                 event.Skip()
                 return
-            self._confirm()
+            if not is_rep: self._confirm()
             return
         event.Skip()
 
     def _restore_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change("script-timeline-focus-zone", "SCRIPT")
+        self._restore_focus_fn()
 
     def _confirm(self) -> None:
         if not self.filtered_projects:
@@ -360,10 +366,9 @@ class LineEditDialog(wx.Dialog):
             )
         notes_msg = ", com comentário do editor após barras duplas" if notes else ""
         draft_msg = " (rascunho anterior restaurado)" if has_draft else ""
+        spk_short = format_speaker_group_short(line)
         self.controller.announce(
-            f"Editando fala de {line.speaker} ({len(line.text)} caracteres){notes_msg}{draft_msg}. "
-            "Digite o texto com tags de instrução como [sad] ou [whispers] (use // para comentários do editor que não serão falados) "
-            "e pressione Enter para salvar, Ctrl+Enter para salvar e gerar voz, ou Escape para cancelar."
+            f"Editando fala de {spk_short} ({len(line.text)} caracteres){notes_msg}{draft_msg}."
         )
         self.controller.record_focus_change("edit-line-text-input", "SCRIPT")
 
@@ -372,32 +377,36 @@ class LineEditDialog(wx.Dialog):
         btn_synth.Bind(wx.EVT_BUTTON, lambda _e: self._submit(True))
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self._restore_focus_fn = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id="script-timeline-focus-zone",
+            controller=self.controller, origin_panel="SCRIPT",
+        )
         wx.CallLater(30, self._focus_input)
 
     def _focus_input(self) -> None:
         if is_window_alive(self) and is_window_alive(self.text_input):
-            self.text_input.SetFocus()
+            safe_focus(self.text_input)
             self.text_input.SetInsertionPointEnd()
 
     def _on_text_change(self, _event: wx.CommandEvent) -> None:
         self.controller.write_draft(self.draft_key, self.text_input.GetValue())
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            if isinstance(wx.Window.FindFocus(), wx.Button):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.AltDown():
+            focused = wx.Window.FindFocus()
+            if isinstance(focused, (wx.Button, wx.Choice)):
                 event.Skip()
                 return
-            self._submit(bool(event.ControlDown()))
+            if not is_rep: self._submit(bool(event.ControlDown()))
             return
         event.Skip()
 
     def _restore_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change("script-timeline-focus-zone", "SCRIPT")
+        self._restore_focus_fn()
 
     def _submit(self, synthesize_now: bool) -> None:
         new_text = self.text_input.GetValue().strip()
@@ -467,34 +476,37 @@ class SpeakerEditDialog(wx.Dialog):
         self.SetSizer(sizer)
         self.CentreOnParent()
 
+        spk_short = format_speaker_group_short(line)
         self.controller.announce(
-            f"Editando nome do personagem da fala (atual: {line.speaker}). "
-            "Digite o novo nome do personagem e pressione Enter para salvar, ou Escape para cancelar."
+            f"Editando personagem (atual: {spk_short})."
         )
         self.controller.record_focus_change("edit-speaker-name-input", "SCRIPT")
 
         btn_ok.Bind(wx.EVT_BUTTON, lambda _e: self._submit())
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self._restore_focus_fn = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id="script-timeline-focus-zone",
+            controller=self.controller, origin_panel="SCRIPT",
+        )
         schedule_safe_focus(self.speaker_input, select_all=True)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused.GetId() != wx.ID_OK:
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused.GetId() != wx.ID_OK):
                 event.Skip()
                 return
-            self._submit()
+            if not is_rep: self._submit()
             return
         event.Skip()
 
     def _restore_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change("script-timeline-focus-zone", "SCRIPT")
+        self._restore_focus_fn()
 
     def _submit(self) -> None:
         new_spk = self.speaker_input.GetValue().strip().upper()
@@ -531,6 +543,7 @@ class InsertLinesDialog(wx.Dialog):
         position: str = "after",  # 'after' | 'before'
         origin_control: Optional[wx.Window] = None,
         on_done: Optional[Callable[[str, str, bool], None]] = None,
+        initial_text: Optional[str] = None,
     ) -> None:
         pos_word = "depois" if position == "after" else "antes"
         super().__init__(
@@ -547,7 +560,8 @@ class InsertLinesDialog(wx.Dialog):
 
         self.draft_key = f"echosphere_draft_insert_{controller.project.id}_{anchor_line.id}_{position}"
         saved_draft = controller.read_draft(self.draft_key)
-        has_draft = bool(saved_draft and saved_draft.strip())
+        has_draft = bool(saved_draft and saved_draft.strip()) and not bool(initial_text)
+        init_val = initial_text if initial_text else (saved_draft if has_draft else "")
 
         sizer = wx.BoxSizer(wx.VERTICAL)
         spk = get_line_speakers(anchor_line)[0] or anchor_line.speaker
@@ -563,7 +577,7 @@ class InsertLinesDialog(wx.Dialog):
 
         self.textarea = wx.TextCtrl(
             self,
-            value=saved_draft if (has_draft and saved_draft) else "",
+            value=init_val or "",
             style=wx.TE_MULTILINE,
             name="Inserir Falas",
         )
@@ -589,10 +603,9 @@ class InsertLinesDialog(wx.Dialog):
                 {"field": "insert-lines-textarea", "line_id": anchor_line.id, "position": position},
             )
         draft_note = " (rascunho anterior restaurado)" if has_draft else ""
+        anchor_short = format_speaker_group_short(anchor_line)
         self.controller.announce(
-            f"Inserir falas {pos_word} da fala de {anchor_line.speaker} ({line_idx_in_scene + 1} de {total_in_scene}){draft_note}. "
-            f"Escreva uma fala por linha no formato PERSONAGEM: Texto; sem personagem, usa {spk}. "
-            "Enter quebra linha, Ctrl+S insere, Ctrl+Enter insere e gera as vozes, Escape cancela."
+            f"Inserir falas {pos_word} de {anchor_short} ({line_idx_in_scene + 1} de {total_in_scene}){draft_note}."
         )
         self.controller.record_focus_change("insert-lines-textarea", "SCRIPT")
 
@@ -601,28 +614,31 @@ class InsertLinesDialog(wx.Dialog):
         btn_gen.Bind(wx.EVT_BUTTON, lambda _e: self._submit(True))
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self._restore_focus_fn = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id="script-timeline-focus-zone",
+            controller=self.controller, origin_panel="SCRIPT",
+        )
         schedule_safe_focus(self.textarea)
 
     def _on_text_change(self, _event: wx.CommandEvent) -> None:
         self.controller.write_draft(self.draft_key, self.textarea.GetValue())
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
         if event.ControlDown() and not event.AltDown():
             if code in (ord("S"), ord("s")):
-                self._submit(False)
+                if not is_rep: self._submit(False)
                 return
             if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-                self._submit(True)
+                if not is_rep: self._submit(True)
                 return
         event.Skip()
 
     def _restore_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change("script-timeline-focus-zone", "SCRIPT")
+        self._restore_focus_fn()
 
     def _submit(self, generate_now: bool) -> None:
         txt = self.textarea.GetValue().strip()
@@ -707,9 +723,7 @@ class PasteScriptDialog(wx.Dialog):
 
         draft_note = " (rascunho anterior restaurado)" if has_draft else ""
         self.controller.announce(
-            f"Editor de Roteiro aberto{draft_note}. Digite ou cole falas no formato PERSONAGEM: Fala "
-            "(ou use cardinal, como # Cena 3: O Confronto, para demarcar novas cenas) "
-            "e pressione Ctrl+Enter para alinhar, ou Escape para cancelar."
+            f"Colar roteiro em {scene_title}{draft_note}."
         )
         self.controller.record_focus_change("paste-script-textarea", "SCRIPT")
 
@@ -717,24 +731,27 @@ class PasteScriptDialog(wx.Dialog):
         btn_ok.Bind(wx.EVT_BUTTON, lambda _e: self._submit())
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self._restore_focus_fn = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id="script-timeline-focus-zone",
+            controller=self.controller, origin_panel="SCRIPT",
+        )
         schedule_safe_focus(self.textarea)
 
     def _on_text_change(self, _event: wx.CommandEvent) -> None:
         self.controller.write_draft(self.draft_key, self.textarea.GetValue())
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
         if event.ControlDown() and code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, ord("S"), ord("s")):
-            self._submit()
+            if not is_rep: self._submit()
             return
         event.Skip()
 
     def _restore_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change("script-timeline-focus-zone", "SCRIPT")
+        self._restore_focus_fn()
 
     def _submit(self) -> None:
         txt = self.textarea.GetValue().strip()
@@ -810,16 +827,18 @@ class ImportAudioDialog(wx.Dialog):
         self.SetSizer(sizer)
         self.CentreOnParent()
 
-        self.controller.announce(
-            f"Importar áudio para a fala de {line.speaker}. Digite o caminho do arquivo de áudio "
-            "ou pressione Tab para o botão Procurar Arquivo, Enter para alinhar, ou Escape para cancelar."
-        )
+        spk_short = format_speaker_group_short(line)
+        self.controller.announce(f"Importar áudio para a fala de {spk_short}.")
         self.controller.record_focus_change("import-audio-input", "SCRIPT")
 
         btn_browse.Bind(wx.EVT_BUTTON, self._on_browse)
         btn_ok.Bind(wx.EVT_BUTTON, lambda _e: self._submit())
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self._restore_focus_fn = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id="script-timeline-focus-zone",
+            controller=self.controller, origin_panel="SCRIPT",
+        )
         schedule_safe_focus(self.path_input)
 
     def _on_browse(self, _event: wx.CommandEvent) -> None:
@@ -831,21 +850,20 @@ class ImportAudioDialog(wx.Dialog):
         ) as dlg:
             if dlg.ShowModal() == wx.ID_OK:
                 self.path_input.SetValue(dlg.GetPath())
-                self.path_input.SetFocus()
+        schedule_safe_focus(self.path_input)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and self.FindFocus() == self.path_input:
-            self._submit()
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown() and self.FindFocus() == self.path_input:
+            if not is_rep: self._submit()
             return
         event.Skip()
 
     def _restore_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change("script-timeline-focus-zone", "SCRIPT")
+        self._restore_focus_fn()
 
     def _submit(self) -> None:
         path_val = self.path_input.GetValue().strip()

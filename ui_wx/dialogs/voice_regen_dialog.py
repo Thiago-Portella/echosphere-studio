@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 import wx
 
 from ui_wx.controller import StudioController
-from ui_wx.focus_guard import schedule_safe_focus
+from ui_wx.focus_guard import allow_tab_in_char, is_auto_repeat, schedule_safe_focus
 
 
 class VoiceChangeRegenDialog(wx.Dialog):
@@ -30,6 +30,9 @@ class VoiceChangeRegenDialog(wx.Dialog):
         )
         self.controller = controller
         self.origin_control: Optional[wx.Window] = origin_control
+        self._origin_panel: str = getattr(controller, "active_panel", "VOICE_EXPLORER") or "VOICE_EXPLORER"
+        self._origin_element_id: str = getattr(controller, "active_element_id", "voice-catalog-list") or "voice-catalog-list"
+        self._closed_handled: bool = False
         self.speaker = speaker
         self.voice_name = voice_name
         self.speaker_lines_count = max(1, speaker_lines_count)
@@ -94,54 +97,52 @@ class VoiceChangeRegenDialog(wx.Dialog):
         self.CentreOnParent()
 
         self.listbox.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
-        self.listbox.Bind(wx.EVT_CHAR, lambda evt: evt.Skip() if evt.GetKeyCode() == wx.WXK_TAB else None)
+        self.listbox.Bind(wx.EVT_CHAR, allow_tab_in_char)
         btn_ok.Bind(wx.EVT_BUTTON, lambda _e: self._confirm_selection())
         btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         cur = max(0, self.listbox.GetSelection())
         count = len(self.options)
-        if code == wx.WXK_DOWN:
-            nxt = min(count - 1, cur + 1)
+        nav_map = {
+            wx.WXK_DOWN: min(count - 1, cur + 1),
+            wx.WXK_UP: max(0, cur - 1),
+            wx.WXK_HOME: 0,
+            wx.WXK_END: count - 1,
+            wx.WXK_PAGEDOWN: min(count - 1, cur + 2),
+            wx.WXK_PAGEUP: max(0, cur - 2),
+        }
+        if code in nav_map and not event.ControlDown() and not event.AltDown():
+            nxt = nav_map[code]
             self.listbox.SetSelection(nxt)
             self.controller.announce(self.options[nxt]["label"])
             return
-        if code == wx.WXK_UP:
-            nxt = max(0, cur - 1)
-            self.listbox.SetSelection(nxt)
-            self.controller.announce(self.options[nxt]["label"])
-            return
-        if code in (ord("1"), wx.WXK_NUMPAD1):
-            self.listbox.SetSelection(0)
-            self._confirm_selection()
-            return
-        if code in (ord("2"), wx.WXK_NUMPAD2):
-            self.listbox.SetSelection(1)
-            self._confirm_selection()
-            return
-        if code in (ord("3"), wx.WXK_NUMPAD3):
-            self.listbox.SetSelection(2)
-            self._confirm_selection()
+        rep = is_auto_repeat(event)
+        num_map = {
+            ord("1"): 0, wx.WXK_NUMPAD1: 0,
+            ord("2"): 1, wx.WXK_NUMPAD2: 1,
+            ord("3"): 2, wx.WXK_NUMPAD3: 2,
+        }
+        if code in num_map and not event.ControlDown() and not event.AltDown():
+            if not rep:
+                self.listbox.SetSelection(num_map[code])
+                self._confirm_selection()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE):
-            self._confirm_selection()
+            if not rep:
+                self._confirm_selection()
             return
         event.Skip()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
-        is_repeat = bool(hasattr(event, "IsAutoRepeat") and event.IsAutoRepeat())
-        if not is_repeat and code not in (wx.WXK_CONTROL, wx.WXK_SHIFT, wx.WXK_ALT, wx.WXK_RAW_CONTROL):
-            try:
-                self.controller.record_key_press(
-                    code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown()
-                )
-            except Exception:
-                pass
+        rep = is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not rep:
+                self._cancel()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             focused = wx.Window.FindFocus()
@@ -150,10 +151,21 @@ class VoiceChangeRegenDialog(wx.Dialog):
                 return
         event.Skip()
 
+    def _finalize_close(self) -> None:
+        if self._closed_handled:
+            return
+        self._closed_handled = True
+        self.controller.record_focus_change(self._origin_element_id, self._origin_panel)
+        schedule_safe_focus(self.origin_control)
+
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        self._finalize_close()
+        event.Skip()
+
     def _confirm_selection(self) -> None:
         sel = max(0, min(len(self.options) - 1, self.listbox.GetSelection()))
         self.chosen_action = self.options[sel]["id"]
-        schedule_safe_focus(self.origin_control)
+        self._finalize_close()
         if self.IsModal():
             self.EndModal(wx.ID_OK)
         else:
@@ -161,7 +173,7 @@ class VoiceChangeRegenDialog(wx.Dialog):
 
     def _cancel(self) -> None:
         self.chosen_action = "KEEP"
-        schedule_safe_focus(self.origin_control)
+        self._finalize_close()
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
         else:

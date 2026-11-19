@@ -504,10 +504,12 @@ class TestVoiceDesignAndCommunity:
         desc, safe_retry, was_sanitized = state.elevenlabs._normalize_and_sanitize_voice_design_prompt(json_prompt)
         assert was_sanitized is True
         assert 25 <= len(desc) <= 950
-        assert "adulta jovem" in desc.lower()
+        assert "young adult" in desc.lower()
+        assert "high-pitched" in desc.lower()
         assert "infantil" not in desc.lower()
         assert "criança" not in desc.lower()
         assert "criancas" not in desc.lower()
+        assert "child" not in desc.lower()
         assert 25 <= len(safe_retry) <= 950
 
         short_sample = "Tia, por que a gente precisa lavar as mãos antes de comer?"
@@ -595,8 +597,10 @@ class TestVoiceDesignAndCommunity:
         assert "{" not in desc
         assert "negativas" not in desc.lower()
         assert "robótica" not in desc.lower()
-        assert "adulta jovem" in desc.lower()
+        assert "robotic" not in desc.lower()
+        assert "young adult" in desc.lower()
         assert "infantil" not in desc.lower()
+        assert "child" not in desc.lower()
 
     def test_project_save_preserves_selected_line_and_scene(self) -> None:
         """POST /api/projects/save deve preservar selected_line_id e selected_scene_id enviados pelo frontend."""

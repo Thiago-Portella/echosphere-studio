@@ -15,7 +15,7 @@ from backend.services.voice_catalog_policy import (
     MY_VOICE_SORT_OPTIONS,
 )
 from ui_wx.controller import StudioController
-from ui_wx.focus_guard import schedule_safe_focus
+from ui_wx.focus_guard import attach_list_typeahead, is_auto_repeat, safe_focus, schedule_safe_focus
 
 
 class VoiceFilterDialog(wx.Dialog):
@@ -55,6 +55,9 @@ class VoiceFilterDialog(wx.Dialog):
         self.default_lang_idx = default_lang_idx
         self.origin_control = origin_control
         self.on_apply = on_apply
+        self._origin_panel = getattr(controller, "active_panel", "VOICE_EXPLORER") or "VOICE_EXPLORER"
+        self._origin_element_id = getattr(controller, "active_element_id", "voice-catalog-list") or "voice-catalog-list"
+        self._closed_handled = False
 
         self._build_ui()
         self.controller.record_focus_change("voice-filter-dialog", "VOICE_EXPLORER")
@@ -132,38 +135,30 @@ class VoiceFilterDialog(wx.Dialog):
             (self.sort_listbox, "Ordenação", self.sort_options),
         ]
         for lb, title, opts in self.filter_lists:
+            attach_list_typeahead(lb, controller=self.controller, title=title)
             lb.Bind(wx.EVT_KEY_DOWN, lambda evt, b=lb, t=title, o=opts: self._on_list_key_down(evt, b, t, o))
-            lb.Bind(wx.EVT_CHAR, lambda evt: evt.Skip() if evt.GetKeyCode() == wx.WXK_TAB else None)
 
         self.btn_reset.Bind(wx.EVT_BUTTON, lambda _e: self._reset_and_apply())
         self.btn_apply.Bind(wx.EVT_BUTTON, lambda _e: self._apply_and_close())
         self.btn_cancel.Bind(wx.EVT_BUTTON, lambda _e: self._cancel())
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 
     def _on_list_key_down(
-        self,
-        event: wx.KeyEvent,
-        listbox: wx.ListBox,
-        title: str,
-        options: List[Dict[str, str]],
+        self, event: wx.KeyEvent, listbox: wx.ListBox, title: str, options: List[Dict[str, str]],
     ) -> None:
-        code = event.GetKeyCode()
-        shift = event.ShiftDown()
-        count = len(options)
-        cur = max(0, listbox.GetSelection())
-
-        if code == wx.WXK_DOWN:
-            nxt = min(count - 1, cur + 1)
-            listbox.SetSelection(nxt)
-            self.controller.announce(f"{title}: {options[nxt]['label']} ({nxt + 1} de {count}).")
-            return
-        if code == wx.WXK_UP:
-            nxt = max(0, cur - 1)
-            listbox.SetSelection(nxt)
-            self.controller.announce(f"{title}: {options[nxt]['label']} ({nxt + 1} de {count}).")
-            return
-        if code in (wx.WXK_HOME, wx.WXK_END):
-            nxt = 0 if code == wx.WXK_HOME else count - 1
+        code, shift = event.GetKeyCode(), event.ShiftDown()
+        count, cur = len(options), max(0, listbox.GetSelection())
+        nav_map = {
+            wx.WXK_DOWN: min(count - 1, cur + 1),
+            wx.WXK_UP: max(0, cur - 1),
+            wx.WXK_PAGEDOWN: min(count - 1, cur + 5),
+            wx.WXK_PAGEUP: max(0, cur - 5),
+            wx.WXK_HOME: 0,
+            wx.WXK_END: count - 1,
+        }
+        if code in nav_map and not event.ControlDown() and not event.AltDown() and count > 0:
+            nxt = nav_map[code]
             listbox.SetSelection(nxt)
             self.controller.announce(f"{title}: {options[nxt]['label']} ({nxt + 1} de {count}).")
             return
@@ -175,38 +170,32 @@ class VoiceFilterDialog(wx.Dialog):
             next_idx = idx + (-1 if shift else 1)
             next_lb, next_title, next_opts = self.filter_lists[next_idx]
             sel = max(0, next_lb.GetSelection())
-            next_lb.SetFocus()
-            self.controller.announce(
-                f"Filtro {next_idx + 1} de {len(self.filter_lists)} — {next_title}: {next_opts[sel]['label']} ({sel + 1} de {len(next_opts)})."
-            )
+            safe_focus(next_lb)
+            self.controller.announce(f"Filtro {next_idx + 1} de {len(self.filter_lists)} — {next_title}: {next_opts[sel]['label']} ({sel + 1} de {len(next_opts)}).")
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE):
-            self._apply_and_close()
+            if not is_auto_repeat(event):
+                self._apply_and_close()
             return
         event.Skip()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        is_repeat = bool(hasattr(event, "IsAutoRepeat") and event.IsAutoRepeat())
-        if not is_repeat and code not in (wx.WXK_CONTROL, wx.WXK_SHIFT, wx.WXK_ALT, wx.WXK_RAW_CONTROL):
-            try:
-                self.controller.record_key_press(
-                    code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown()
-                )
-            except Exception:
-                pass
+        code, rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not rep:
+                self._cancel()
             return
         if code == wx.WXK_F3:
-            self._reset_and_apply()
+            if not rep:
+                self._reset_and_apply()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             focused = wx.Window.FindFocus()
             if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_apply", None):
                 event.Skip()
                 return
-            self._apply_and_close()
+            if not rep:
+                self._apply_and_close()
             return
         event.Skip()
 
@@ -218,17 +207,23 @@ class VoiceFilterDialog(wx.Dialog):
         self.sort_listbox.SetSelection(0)
         self._apply_and_close()
 
-    def _apply_and_close(self) -> None:
-        g_idx = max(0, self.gender_listbox.GetSelection())
-        a_idx = max(0, self.age_listbox.GetSelection())
-        l_idx = max(0, self.lang_listbox.GetSelection())
-        c_idx = max(0, self.cat_listbox.GetSelection())
-        s_idx = max(0, self.sort_listbox.GetSelection())
+    def _finalize_close(self) -> None:
+        if self._closed_handled:
+            return
+        self._closed_handled = True
+        self.controller.record_focus_change(self._origin_element_id, self._origin_panel)
         schedule_safe_focus(self.origin_control)
-        if self.IsModal():
-            self.EndModal(wx.ID_OK)
-        else:
-            self.Close()
+
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        self._finalize_close()
+        event.Skip()
+
+    def _apply_and_close(self) -> None:
+        g_idx, a_idx = max(0, self.gender_listbox.GetSelection()), max(0, self.age_listbox.GetSelection())
+        l_idx, c_idx = max(0, self.lang_listbox.GetSelection()), max(0, self.cat_listbox.GetSelection())
+        s_idx = max(0, self.sort_listbox.GetSelection())
+        self._finalize_close()
+        self.EndModal(wx.ID_OK) if self.IsModal() else self.Close()
         if self.on_apply:
             try:
                 self.on_apply(g_idx, a_idx, l_idx, c_idx, s_idx)
@@ -236,8 +231,5 @@ class VoiceFilterDialog(wx.Dialog):
                 self.on_apply(g_idx, a_idx, l_idx, c_idx)
 
     def _cancel(self) -> None:
-        schedule_safe_focus(self.origin_control)
-        if self.IsModal():
-            self.EndModal(wx.ID_CANCEL)
-        else:
-            self.Close()
+        self._finalize_close()
+        self.EndModal(wx.ID_CANCEL) if self.IsModal() else self.Close()

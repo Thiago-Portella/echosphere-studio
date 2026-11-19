@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 import wx
 
-from ui_wx.focus_guard import is_window_alive, schedule_safe_focus
+from ui_wx.focus_guard import bind_dialog_safe_close, is_auto_repeat, is_window_alive, normalize_nfkd_text, schedule_safe_focus
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
@@ -80,16 +81,13 @@ class ExportProjectDialog(wx.Dialog):
         self.origin_element_id = origin_element_id
         self.origin_control = origin_control
         self.is_exporting = False
-
+        self._sub_type_buf, self._sub_type_ts = "", 0.0
         self._build_ui()
         self.CentreOnParent()
-
-        # Telemetria e anúncio inicial acessível para NVDA
-        self.controller.record_telemetry(
-            "FOCUS_CHANGE",
-            "ExportProjectDialog aberto",
-            active_element_id="export-dialog-scope",
+        self._restore_origin_focus = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id=self.origin_element_id, controller=self.controller,
         )
+        self.controller.record_telemetry("FOCUS_CHANGE", "ExportProjectDialog aberto", active_element_id="export-dialog-scope")
         self.controller.announce(
             "Exportação e Masterização do Projeto aberta. Padrão: História Inteira, Master Estéreo, "
             "WAV 24-bit, -16 LUFS Podcast. Use Tab para navegar pelas configurações e Enter para exportar.",
@@ -102,81 +100,37 @@ class ExportProjectDialog(wx.Dialog):
 
     def _build_ui(self) -> None:
         root_sizer = wx.BoxSizer(wx.VERTICAL)
-
-        # Instrução de topo
-        lbl_info = wx.StaticText(
-            self,
-            label="Configure o escopo de áudio, formato, normalização LUFS ITU-R BS.1770-4 e legendas:",
-        )
-        root_sizer.Add(lbl_info, 0, wx.ALL | wx.EXPAND, 8)
+        root_sizer.Add(wx.StaticText(self, label="Configure o escopo de áudio, formato, normalização LUFS ITU-R BS.1770-4 e legendas:"), 0, wx.ALL | wx.EXPAND, 8)
 
         form_sizer = wx.FlexGridSizer(rows=7, cols=2, vgap=10, hgap=12)
         form_sizer.AddGrowableCol(1, 1)
 
-        # 1. Escopo
-        lbl_scope = wx.StaticText(self, label="&Escopo do Áudio:")
-        scope_labels = [label for label, _ in SCOPE_CHOICES]
-        self.choice_scope = wx.Choice(self, choices=scope_labels)
-        self.choice_scope.SetName("Escopo do Áudio para Exportação")
-        self.choice_scope.SetSelection(0)
-        form_sizer.Add(lbl_scope, 0, wx.ALIGN_CENTER_VERTICAL)
-        form_sizer.Add(self.choice_scope, 1, wx.EXPAND)
+        def _add_choice(lbl_txt: str, choices: list, a11y_name: str) -> wx.Choice:
+            ch = wx.Choice(self, choices=[c[0] for c in choices])
+            ch.SetName(a11y_name)
+            ch.SetSelection(0)
+            form_sizer.Add(wx.StaticText(self, label=lbl_txt), 0, wx.ALIGN_CENTER_VERTICAL)
+            form_sizer.Add(ch, 1, wx.EXPAND)
+            return ch
 
-        # 2. Tipo de Entrega
-        lbl_delivery = wx.StaticText(self, label="&Tipo de Entrega:")
-        delivery_labels = [label for label, _ in DELIVERY_CHOICES]
-        self.choice_delivery = wx.Choice(self, choices=delivery_labels)
-        self.choice_delivery.SetName("Tipo de Entrega e Stems")
-        self.choice_delivery.SetSelection(0)
-        form_sizer.Add(lbl_delivery, 0, wx.ALIGN_CENTER_VERTICAL)
-        form_sizer.Add(self.choice_delivery, 1, wx.EXPAND)
-
-        # 3. Formato
-        lbl_format = wx.StaticText(self, label="&Formato de Áudio:")
-        format_labels = [label for label, _ in FORMAT_CHOICES]
-        self.choice_format = wx.Choice(self, choices=format_labels)
-        self.choice_format.SetName("Formato de Codificação de Áudio")
-        self.choice_format.SetSelection(0)
-        form_sizer.Add(lbl_format, 0, wx.ALIGN_CENTER_VERTICAL)
-        form_sizer.Add(self.choice_format, 1, wx.EXPAND)
-
-        # 4. Sample Rate
-        lbl_sr = wx.StaticText(self, label="&Taxa de Amostragem:")
-        sr_labels = [label for label, _ in SAMPLE_RATE_CHOICES]
-        self.choice_sr = wx.Choice(self, choices=sr_labels)
-        self.choice_sr.SetName("Taxa de Amostragem em Hertz")
-        self.choice_sr.SetSelection(0)
-        form_sizer.Add(lbl_sr, 0, wx.ALIGN_CENTER_VERTICAL)
-        form_sizer.Add(self.choice_sr, 1, wx.EXPAND)
-
-        # 5. Preset LUFS
-        lbl_lufs = wx.StaticText(self, label="Normalização &LUFS:")
-        lufs_labels = [label for label, _ in LUFS_PRESET_CHOICES]
-        self.choice_lufs = wx.Choice(self, choices=lufs_labels)
-        self.choice_lufs.SetName("Preset de Sonoridade LUFS e Limiter")
-        self.choice_lufs.SetSelection(0)
-        form_sizer.Add(lbl_lufs, 0, wx.ALIGN_CENTER_VERTICAL)
-        form_sizer.Add(self.choice_lufs, 1, wx.EXPAND)
+        self.choice_scope = _add_choice("&Escopo do Áudio:", SCOPE_CHOICES, "Escopo do Áudio para Exportação")
+        self.choice_delivery = _add_choice("&Tipo de Entrega:", DELIVERY_CHOICES, "Tipo de Entrega e Stems")
+        self.choice_format = _add_choice("&Formato de Áudio:", FORMAT_CHOICES, "Formato de Codificação de Áudio")
+        self.choice_sr = _add_choice("&Taxa de Amostragem:", SAMPLE_RATE_CHOICES, "Taxa de Amostragem em Hertz")
+        self.choice_lufs = _add_choice("Normalização &LUFS:", LUFS_PRESET_CHOICES, "Preset de Sonoridade LUFS e Limiter")
 
         # 6. Legendas e Roteiro (Single-Tab-Stop CheckListBox)
         lbl_subs = wx.StaticText(self, label="Le&gendas e Roteiro:")
-        self.clb_subtitles = wx.CheckListBox(
-            self,
-            choices=SUBTITLE_CHOICES,
-            size=(-1, 85),
-            name="Geração de Legendas e Roteiro Sincronizado",
-        )
-        self.clb_subtitles.Check(0, True)  # SRT por padrão
-        self.clb_subtitles.Check(2, True)  # TXT por padrão
+        self.clb_subtitles = wx.CheckListBox(self, choices=SUBTITLE_CHOICES, size=(-1, 85), name="Geração de Legendas e Roteiro Sincronizado")
+        self.clb_subtitles.Check(0, True)
+        self.clb_subtitles.Check(2, True)
         form_sizer.Add(lbl_subs, 0, wx.ALIGN_TOP | wx.TOP, 4)
         form_sizer.Add(self.clb_subtitles, 1, wx.EXPAND)
 
         # 7. Pasta de Destino
         lbl_dir = wx.StaticText(self, label="Pasta de &Destino:")
         dir_box = wx.BoxSizer(wx.HORIZONTAL)
-        slug = _slugify(self.controller.project.title)
-        default_dir = f"exports/{slug}"
-        self.txt_output_dir = wx.TextCtrl(self, value=default_dir)
+        self.txt_output_dir = wx.TextCtrl(self, value=f"exports/{_slugify(self.controller.project.title)}")
         self.txt_output_dir.SetName("Caminho da Pasta de Destino da Exportação")
         self.btn_browse = wx.Button(self, label="Pro&curar...")
         self.btn_browse.SetName("Procurar Pasta de Destino")
@@ -184,72 +138,128 @@ class ExportProjectDialog(wx.Dialog):
         dir_box.Add(self.btn_browse, 0, wx.ALIGN_CENTER_VERTICAL)
         form_sizer.Add(lbl_dir, 0, wx.ALIGN_CENTER_VERTICAL)
         form_sizer.Add(dir_box, 1, wx.EXPAND)
-
         root_sizer.Add(form_sizer, 1, wx.ALL | wx.EXPAND, 12)
 
-        # Botões de Ação
+        self.chk_embed_chapters = wx.CheckBox(self, label="&Embutir Ficha Técnica, Capítulos por Cena e Marcadores BWF Cue")
+        self.chk_embed_chapters.SetName("Embutir Ficha Técnica, Capítulos por Cena e Marcadores BWF Cue")
+        self.chk_embed_chapters.SetValue(bool(getattr(self.controller.project.settings, "embed_chapters_on_export", True)))
+        root_sizer.Add(self.chk_embed_chapters, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_meta = wx.Button(self, label="&Ficha Técnica (Alt+M)")
         self.btn_export = wx.Button(self, wx.ID_OK, label="&Exportar Agora (Enter)")
         self.btn_export.SetDefault()
         self.btn_cancel = wx.Button(self, wx.ID_CANCEL, label="&Cancelar (Escape)")
-
+        btn_sizer.Add(self.btn_meta, 0, wx.RIGHT, 8)
         btn_sizer.AddStretchSpacer(1)
         btn_sizer.Add(self.btn_cancel, 0, wx.RIGHT, 8)
         btn_sizer.Add(self.btn_export, 0)
         root_sizer.Add(btn_sizer, 0, wx.ALL | wx.EXPAND, 12)
-
         self.SetSizer(root_sizer)
-
-        # Event bindings
+        self.btn_meta.Bind(wx.EVT_BUTTON, self._on_open_metadata)
         self.btn_browse.Bind(wx.EVT_BUTTON, self._on_browse)
         self.btn_export.Bind(wx.EVT_BUTTON, self._on_export)
         self.btn_cancel.Bind(wx.EVT_BUTTON, self._on_cancel)
+        self.clb_subtitles.Bind(wx.EVT_KEY_DOWN, self._on_subtitles_key_down)
+        self.clb_subtitles.Bind(wx.EVT_CHAR, self._on_subtitles_char)
+        self.clb_subtitles.Bind(wx.EVT_CHECKLISTBOX, lambda e: self._announce_sub_item(e.GetInt()))
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 
+    def _announce_sub_item(self, idx: int, with_pos: bool = False) -> None:
+        cnt = self.clb_subtitles.GetCount()
+        if 0 <= idx < cnt:
+            st = "marcado" if self.clb_subtitles.IsChecked(idx) else "desmarcado"
+            pos = f" ({idx + 1} de {cnt})" if with_pos else ""
+            self.controller.announce(f"{self.clb_subtitles.GetString(idx)}: {st}{pos}.", assertive=True)
+
+    def _on_subtitles_key_down(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code == wx.WXK_SPACE:
+            if not is_auto_repeat(event):
+                sel = self.clb_subtitles.GetSelection()
+                if sel != wx.NOT_FOUND:
+                    self.clb_subtitles.Check(sel, not self.clb_subtitles.IsChecked(sel))
+                    self._announce_sub_item(sel)
+            return
+        if code in (wx.WXK_PAGEUP, wx.WXK_PAGEDOWN) and not event.ControlDown() and not event.AltDown():
+            cnt = self.clb_subtitles.GetCount()
+            if cnt > 0:
+                cur = max(0, self.clb_subtitles.GetSelection())
+                nxt = max(0, cur - 5) if code == wx.WXK_PAGEUP else min(cnt - 1, cur + 5)
+                self.clb_subtitles.SetSelection(nxt)
+                self._announce_sub_item(nxt, with_pos=True)
+            return
+        event.Skip()
+
+    def _find_subtitle_match(self, q: str, order: list[int], norms: list[str]) -> Optional[int]:
+        for pred in (
+            lambda i: norms[i].startswith(q),
+            lambda i: any(tok.lstrip("(").startswith(q) for tok in norms[i].split()),
+            lambda i: q in norms[i],
+        ):
+            hit = next((i for i in order if pred(i)), None)
+            if hit is not None:
+                return hit
+        return None
+
+    def _on_subtitles_char(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code == wx.WXK_TAB or event.ControlDown() or event.AltDown():
+            event.Skip(); return
+        uni = event.GetUnicodeKey() or code
+        ch = chr(uni) if uni and uni >= 32 and uni != wx.WXK_NONE else ""
+        cnt = self.clb_subtitles.GetCount()
+        if not ch or not ch.isalnum() or cnt <= 0:
+            if not ch or not ch.isalnum(): event.Skip()
+            return
+        now = time.monotonic()
+        if (now - self._sub_type_ts) > 0.7: self._sub_type_buf = ""
+        self._sub_type_ts = now
+        norm_ch = normalize_nfkd_text(ch)
+        if not norm_ch: return
+        cur = max(0, self.clb_subtitles.GetSelection())
+        cand = norm_ch if self._sub_type_buf == norm_ch else (self._sub_type_buf + norm_ch)
+        self._sub_type_buf = cand
+        order = [(((cur + 1) % cnt if len(cand) == 1 else cur) + i) % cnt for i in range(cnt)]
+        norms = [normalize_nfkd_text(self.clb_subtitles.GetString(i)) for i in range(cnt)]
+        idx = self._find_subtitle_match(cand, order, norms)
+        if idx is None and len(cand) > 1:
+            self._sub_type_buf = norm_ch
+            idx = self._find_subtitle_match(norm_ch, [((cur + 1) + k) % cnt for k in range(cnt)], norms)
+        if idx is not None:
+            self.clb_subtitles.SetSelection(idx)
+            self._announce_sub_item(idx, with_pos=True)
+
     def _on_browse(self, _event: wx.CommandEvent) -> None:
-        dlg = wx.DirDialog(
-            self,
-            message="Escolha a pasta de destino para exportação",
-            defaultPath=str(Path.cwd() / "exports"),
-            style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST,
-        )
-        if dlg.ShowModal() == wx.ID_OK:
-            self.txt_output_dir.SetValue(dlg.GetPath())
-            self.controller.announce(f"Pasta de destino selecionada: {dlg.GetPath()}")
-        dlg.Destroy()
+        with wx.DirDialog(self, message="Escolha a pasta de destino para exportação", defaultPath=str(Path.cwd() / "exports"), style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.txt_output_dir.SetValue(dlg.GetPath())
+                self.controller.announce(f"Pasta de destino selecionada: {dlg.GetPath()}")
+        schedule_safe_focus(self.txt_output_dir)
 
     def get_export_payload(self) -> Dict[str, Any]:
         """Extrai os parâmetros selecionados no formulário."""
-        scope_idx = max(0, min(len(SCOPE_CHOICES) - 1, self.choice_scope.GetSelection()))
-        delivery_idx = max(0, min(len(DELIVERY_CHOICES) - 1, self.choice_delivery.GetSelection()))
-        format_idx = max(0, min(len(FORMAT_CHOICES) - 1, self.choice_format.GetSelection()))
-        sr_idx = max(0, min(len(SAMPLE_RATE_CHOICES) - 1, self.choice_sr.GetSelection()))
-        lufs_idx = max(0, min(len(LUFS_PRESET_CHOICES) - 1, self.choice_lufs.GetSelection()))
-
-        out_dir = self.txt_output_dir.GetValue().strip()
-        if not out_dir:
-            slug = _slugify(self.controller.project.title)
-            out_dir = f"exports/{slug}"
-
-        subs_srt = self.clb_subtitles.IsChecked(0)
-        subs_vtt = self.clb_subtitles.IsChecked(1)
-        subs_txt = self.clb_subtitles.IsChecked(2)
-        any_subs = subs_srt or subs_vtt or subs_txt
-
+        pick = lambda opts, ch: opts[max(0, min(len(opts) - 1, ch.GetSelection()))][1]
+        out_dir = self.txt_output_dir.GetValue().strip() or f"exports/{_slugify(self.controller.project.title)}"
+        subs_srt, subs_vtt, subs_txt = self.clb_subtitles.IsChecked(0), self.clb_subtitles.IsChecked(1), self.clb_subtitles.IsChecked(2)
+        embed_ch = bool(self.chk_embed_chapters.GetValue()) if hasattr(self, "chk_embed_chapters") else True
         return {
-            "scope": SCOPE_CHOICES[scope_idx][1],
-            "delivery": DELIVERY_CHOICES[delivery_idx][1],
-            "format": FORMAT_CHOICES[format_idx][1],
-            "sample_rate": SAMPLE_RATE_CHOICES[sr_idx][1],
-            "lufs_preset": LUFS_PRESET_CHOICES[lufs_idx][1],
-            "export_subtitles": any_subs,
-            "subtitles_srt": subs_srt,
-            "subtitles_vtt": subs_vtt,
-            "subtitles_txt": subs_txt,
-            "output_dir": out_dir,
-            "scene_id": self.controller.project.selected_scene_id,
-            "active_panel": self.controller.active_panel,
+            "scope": pick(SCOPE_CHOICES, self.choice_scope), "delivery": pick(DELIVERY_CHOICES, self.choice_delivery),
+            "format": pick(FORMAT_CHOICES, self.choice_format), "sample_rate": pick(SAMPLE_RATE_CHOICES, self.choice_sr),
+            "lufs_preset": pick(LUFS_PRESET_CHOICES, self.choice_lufs), "export_subtitles": subs_srt or subs_vtt or subs_txt,
+            "subtitles_srt": subs_srt, "subtitles_vtt": subs_vtt, "subtitles_txt": subs_txt,
+            "embed_chapters": embed_ch, "output_dir": out_dir,
+            "scene_id": self.controller.project.selected_scene_id, "active_panel": self.controller.active_panel,
         }
+
+    def _on_open_metadata(self, _event: Any) -> None:
+        from ui_wx.dialogs.publication_metadata_dialog import PublicationMetadataDialog
+        dlg = PublicationMetadataDialog(self, self.controller, origin_element_id="export-dialog-scope", origin_control=self.btn_meta)
+        dlg.ShowModal()
+        dlg.Destroy()
+        if hasattr(self, "chk_embed_chapters"):
+            self.chk_embed_chapters.SetValue(bool(getattr(self.controller.project.settings, "embed_chapters_on_export", True)))
+        schedule_safe_focus(self.btn_meta)
 
     @property
     def choice_rate(self) -> wx.Choice:
@@ -270,13 +280,9 @@ class ExportProjectDialog(wx.Dialog):
             return
         self.is_exporting = True
         payload = self.get_export_payload()
-
         self.btn_export.Enable(False)
         self.btn_cancel.Enable(False)
-        self.controller.announce(
-            "Iniciando exportação e masterização com LUFS... Aguarde.",
-            assertive=True,
-        )
+        self.controller.announce("Iniciando exportação e masterização com LUFS... Aguarde.", assertive=True)
 
         def _do_export() -> None:
             spoken_msg = ""
@@ -291,16 +297,13 @@ class ExportProjectDialog(wx.Dialog):
         if getattr(self.controller, "run_generation_sync", False):
             _do_export()
         else:
-            t = threading.Thread(target=_do_export, daemon=True)
-            t.start()
+            threading.Thread(target=_do_export, daemon=True).start()
 
     def _finish_and_close(self, spoken_msg: str = "") -> None:
+        self.is_exporting = False
         if not is_window_alive(self):
             return
-        if self.IsModal():
-            self.EndModal(wx.ID_OK)
-        else:
-            self.Close()
+        self.EndModal(wx.ID_OK) if self.IsModal() else self.Close()
         self._restore_origin_focus()
         if spoken_msg:
             self.controller.announce(spoken_msg, assertive=True)
@@ -309,31 +312,22 @@ class ExportProjectDialog(wx.Dialog):
         if self.is_exporting:
             self.controller.announce("Exportação em andamento, aguarde a conclusão.", assertive=True)
             return
-        if self.IsModal():
-            self.EndModal(wx.ID_CANCEL)
-        else:
-            self.Close()
+        self.EndModal(wx.ID_CANCEL) if self.IsModal() else self.Close()
         self._restore_origin_focus()
         self.controller.announce("Exportação cancelada.")
 
-    def _restore_origin_focus(self) -> None:
-        schedule_safe_focus(self.origin_control)
-        self.controller.record_focus_change(self.origin_element_id)
-
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        try:
-            self.controller.record_key_press(code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown())
-        except Exception:
-            pass
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._on_cancel(event)
+            if not is_rep:
+                self._on_cancel(event)
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_export", None):
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused is not getattr(self, "btn_export", None)):
                 event.Skip()
                 return
-            self._on_export(event)
+            if not is_rep:
+                self._on_export(event)
             return
         event.Skip()

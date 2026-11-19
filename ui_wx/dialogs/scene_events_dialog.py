@@ -13,8 +13,11 @@ from backend.main import (
     update_anchored_sfx_event,
 )
 from backend.models.project import AnchoredEvent, Scene, StemLayer
+from ui_wx.clipboard_sfx_helper import handle_scene_events_copy, handle_scene_events_paste
 from ui_wx.dialogs.cycle_dropdown_dialog import CycleDropdownDialog, CycleDropdownItem
-from ui_wx.focus_guard import safe_focus, schedule_safe_focus
+from ui_wx.dialogs.sfx_surgical_dialog import SfxSurgicalEditorDialog
+from ui_wx.focus_guard import schedule_safe_focus
+from ui_wx.script_text import format_speaker_group_short
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
@@ -59,6 +62,7 @@ class SceneEventsManagerDialog(wx.Dialog):
         self.open_vst_for_event_id: Optional[str] = None
         self.filtered_events: List[AnchoredEvent] = []
         self.selected_index: int = 0
+        self._origin_restored = False
 
         self._build_ui()
         self.refresh_events(preserve_event_id=initial_event_id)
@@ -71,10 +75,9 @@ class SceneEventsManagerDialog(wx.Dialog):
             f"Gerenciador de Efeitos da Cena aberto ({sc_title}, {len(self.filtered_events)} efeitos)",
             active_element_id="scene-events-manager-list",
         )
+        first_txt = f" {self.format_event_speech(self.filtered_events[0], 0)}" if self.filtered_events else ""
         self.ctrl.announce(
-            f"Gerenciador de Efeitos da {sc_title} ({len(self.filtered_events)} efeitos). "
-            f"A ou Insert adiciona arquivo de áudio, G gera SFX com IA, V abre Plugins VST do efeito, "
-            f"Setas navegam, Enter vai à palavra, Espaço muta, Esquerda/Direita ajusta volume em silêncio, Del remove.",
+            f"Efeitos da {sc_title} ({len(self.filtered_events)} efeitos).{first_txt}",
             assertive=False,
         )
         schedule_safe_focus(self.list_ctrl)
@@ -166,6 +169,7 @@ class SceneEventsManagerDialog(wx.Dialog):
 
         self.SetSizer(root)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
 
     def refresh_events(self, preserve_event_id: Optional[str] = None) -> None:
         scene = self._find_scene()
@@ -187,66 +191,35 @@ class SceneEventsManagerDialog(wx.Dialog):
         self.list_ctrl.Freeze()
         try:
             new_sel = 0
-            if self.list_ctrl.GetItemCount() == len(self.filtered_events):
-                for idx, ev in enumerate(self.filtered_events):
-                    _, _, spk, w_txt = self._resolve_event_anchor_info(ev)
-                    pan_pct = int(round((ev.pan or 0.0) * 100))
-                    pan_str = "Centro" if pan_pct == 0 else (f"{abs(pan_pct)}% Esq" if pan_pct < 0 else f"{pan_pct}% Dir")
-                    off_ms = int(getattr(ev, "offset_ms", 0) or 0)
-                    off_str = "0.0s (no ponto)" if off_ms == 0 else f"{off_ms / 1000.0:+.1f}s"
-                    mode_str = "Ripple" if str(getattr(ev, "entry_mode", "RIPPLE")).upper() != "OVERLAP" else "Sobrepor"
-                    state_str = "Mudo" if ev.muted else "Ativo"
-
-                    self.list_ctrl.SetItem(idx, 0, str(idx + 1))
-                    self.list_ctrl.SetItem(idx, 1, ev.name)
-                    self.list_ctrl.SetItem(idx, 2, ev.layer.value)
-                    self.list_ctrl.SetItem(idx, 3, f"{w_txt} ({spk})")
-                    self.list_ctrl.SetItem(idx, 4, f"{ev.gain_db:+.1f} dB")
-                    self.list_ctrl.SetItem(idx, 5, pan_str)
-                    self.list_ctrl.SetItem(idx, 6, off_str)
-                    self.list_ctrl.SetItem(idx, 7, mode_str)
-                    self.list_ctrl.SetItem(idx, 8, state_str)
-                    if target_id and ev.id == target_id:
-                        new_sel = idx
-            else:
+            reuse = self.list_ctrl.GetItemCount() == len(self.filtered_events)
+            if not reuse:
                 self.list_ctrl.DeleteAllItems()
-                for idx, ev in enumerate(self.filtered_events):
-                    _, _, spk, w_txt = self._resolve_event_anchor_info(ev)
-                    pan_pct = int(round((ev.pan or 0.0) * 100))
-                    pan_str = "Centro" if pan_pct == 0 else (f"{abs(pan_pct)}% Esq" if pan_pct < 0 else f"{pan_pct}% Dir")
-                    off_ms = int(getattr(ev, "offset_ms", 0) or 0)
-                    off_str = "0.0s (no ponto)" if off_ms == 0 else f"{off_ms / 1000.0:+.1f}s"
-                    mode_str = "Ripple" if str(getattr(ev, "entry_mode", "RIPPLE")).upper() != "OVERLAP" else "Sobrepor"
-                    state_str = "Mudo" if ev.muted else "Ativo"
-
-                    row = self.list_ctrl.InsertItem(idx, str(idx + 1))
-                    self.list_ctrl.SetItem(row, 1, ev.name)
-                    self.list_ctrl.SetItem(row, 2, ev.layer.value)
-                    self.list_ctrl.SetItem(row, 3, f"{w_txt} ({spk})")
-                    self.list_ctrl.SetItem(row, 4, f"{ev.gain_db:+.1f} dB")
-                    self.list_ctrl.SetItem(row, 5, pan_str)
-                    self.list_ctrl.SetItem(row, 6, off_str)
-                    self.list_ctrl.SetItem(row, 7, mode_str)
-                    self.list_ctrl.SetItem(row, 8, state_str)
-                    if target_id and ev.id == target_id:
-                        new_sel = idx
-
+            for idx, ev in enumerate(self.filtered_events):
+                _, _, spk, w_txt = self._resolve_event_anchor_info(ev)
+                pan_pct = int(round((ev.pan or 0.0) * 100))
+                pan_str = "Centro" if pan_pct == 0 else (f"{abs(pan_pct)}% Esq" if pan_pct < 0 else f"{pan_pct}% Dir")
+                off_ms = int(getattr(ev, "offset_ms", 0) or 0)
+                off_str = "0.0s (no ponto)" if off_ms == 0 else f"{off_ms / 1000.0:+.1f}s"
+                mode_str = "Ripple" if str(getattr(ev, "entry_mode", "RIPPLE")).upper() != "OVERLAP" else "Sobrepor"
+                state_str = ("Mudo" if ev.muted else "Ativo") + (" [Loop]" if getattr(ev, "loop_scene", False) else "")
+                row = idx if reuse else self.list_ctrl.InsertItem(idx, str(idx + 1))
+                cols = (str(idx + 1), ev.name, ev.layer.value, f"{w_txt} ({spk})", f"{ev.gain_db:+.1f} dB", pan_str, off_str, mode_str, state_str)
+                for col_i, col_val in enumerate(cols):
+                    if reuse or col_i > 0:
+                        self.list_ctrl.SetItem(row, col_i, col_val)
+                if target_id and ev.id == target_id:
+                    new_sel = idx
             if self.filtered_events:
                 self.selected_index = max(0, min(new_sel, len(self.filtered_events) - 1))
                 self.selected_event_id = self.filtered_events[self.selected_index].id
                 self.list_ctrl.Select(self.selected_index)
                 self.list_ctrl.Focus(self.selected_index)
             else:
-                self.selected_index = 0
-                self.selected_event_id = None
+                self.selected_index, self.selected_event_id = 0, None
         finally:
             self.list_ctrl.Thaw()
-
         sc_title = scene.title if scene else "Cena"
-        self.lbl_header.SetLabel(
-            f"{sc_title} — {len(self.filtered_events)} efeito(s) ancorado(s) "
-            f"[Espaço=Mutar | Setas Esq/Dir=Volume dB | O=Antecedência | M=Ripple/Sobrepor | L=Camada | P=Ouvir | Del=Remover]"
-        )
+        self.lbl_header.SetLabel(f"{sc_title} — {len(self.filtered_events)} efeito(s) [Espaço=Mutar | R=Loop | Ctrl+C/V=Copiar/Colar | T=Término | L=Camada | P=Ouvir | Del=Remover]")
 
     def _current_event(self) -> Optional[AnchoredEvent]:
         if not self.filtered_events:
@@ -258,30 +231,57 @@ class SceneEventsManagerDialog(wx.Dialog):
     def current_event(self) -> Optional[AnchoredEvent]:
         return self._current_event()
 
+    def _resolve_end_anchor_label(self, ev: AnchoredEvent, short: bool) -> str:
+        end_w_id = getattr(ev, "end_anchor_word_id", None)
+        if not end_w_id:
+            return ""
+        _, end_ln, end_w = self.ctrl.audio_engine.find_word_by_id(self.ctrl.project, end_w_id)
+        end_spk = getattr(end_ln, "speaker", "") if end_ln else ""
+        if short:
+            end_spk = format_speaker_group_short(end_spk) if end_spk else ""
+            return f"Saída em '{end_w.text}' ({end_spk})" if end_w else f"Saída em '{end_w_id}'"
+        return f", Saída na palavra '{end_w.text}' ({end_spk})" if end_w else f", Saída em '{end_w_id}'"
+
     def format_event_speech(self, ev: AnchoredEvent, index: Optional[int] = None) -> str:
         _, _, spk, w_txt = self._resolve_event_anchor_info(ev)
+        spk_short = format_speaker_group_short(spk)
         pos_str = f"{index + 1} de {len(self.filtered_events)}: " if index is not None else ""
-        state_str = "Mudo" if ev.muted else "Ativo"
+        extras: List[str] = []
+        if ev.layer != StemLayer.SFX:
+            extras.append(ev.layer.value)
+        if ev.muted:
+            extras.append("Mudo")
+        if getattr(ev, "loop_scene", False):
+            extras.append("Loop")
+        pan_pct = int(round((ev.pan or 0.0) * 100))
+        if pan_pct != 0:
+            extras.append(f"Pan {abs(pan_pct)}% Esq" if pan_pct < 0 else f"Pan {pan_pct}% Dir")
+        off_ms = int(getattr(ev, "offset_ms", 0) or 0)
+        if off_ms != 0:
+            extras.append(f"antecedência {off_ms / 1000.0:+.1f}s")
+        if str(getattr(ev, "entry_mode", "RIPPLE")).upper() == "OVERLAP":
+            extras.append("Sobrepor")
+        end_lbl = self._resolve_end_anchor_label(ev, short=True)
+        if end_lbl:
+            extras.append(end_lbl)
+        tail = f", {', '.join(extras)}" if extras else ""
+        return f"{pos_str}{ev.name}, {ev.gain_db:+.1f} dB, palavra '{w_txt}' ({spk_short}){tail}."
+
+    def format_event_details_speech(self, ev: AnchoredEvent, index: Optional[int] = None) -> str:
+        _, _, spk, w_txt = self._resolve_event_anchor_info(ev)
+        pos_str = f"{index + 1} de {len(self.filtered_events)}: " if index is not None else ""
+        state_str = ("Mudo" if ev.muted else "Ativo") + (", Loop" if getattr(ev, "loop_scene", False) else "")
         off_ms = int(getattr(ev, "offset_ms", 0) or 0)
         off_str = "no ponto da palavra" if off_ms == 0 else f"antecedência {off_ms / 1000.0:+.1f}s"
         mode_str = "Ripple" if str(getattr(ev, "entry_mode", "RIPPLE")).upper() != "OVERLAP" else "Sobrepor"
         pan_pct = int(round((ev.pan or 0.0) * 100))
-        pan_str = "" if pan_pct == 0 else (f", Pan {abs(pan_pct)}% Esq" if pan_pct < 0 else f", Pan {pan_pct}% Dir")
-        fade_in = getattr(ev, "fade_in_ms", 20)
-        fade_out = getattr(ev, "fade_out_ms", 80)
-        fade_str = f", Fade {fade_in}ms/{fade_out}ms"
-        end_str = ""
-        end_w_id = getattr(ev, "end_anchor_word_id", None)
-        if end_w_id:
-            _, end_ln, end_w = self.ctrl.audio_engine.find_word_by_id(self.ctrl.project, end_w_id)
-            end_spk = getattr(end_ln, "speaker", "") if end_ln else ""
-            if end_w:
-                end_str = f", Saída na palavra '{end_w.text}' ({end_spk})"
-            else:
-                end_str = f", Saída em '{end_w_id}'"
+        pan_str = "Centro" if pan_pct == 0 else (f"{abs(pan_pct)}% Esq" if pan_pct < 0 else f"{pan_pct}% Dir")
+        fade_in, fade_out = getattr(ev, "fade_in_ms", 20), getattr(ev, "fade_out_ms", 80)
+        end_str = self._resolve_end_anchor_label(ev, short=False)
         return (
             f"{pos_str}{ev.name} [{ev.layer.value}, {state_str}] — "
-            f"Palavra '{w_txt}' ({spk}), Volume {ev.gain_db:+.1f} dB{pan_str}, {off_str} ({mode_str}){fade_str}{end_str}."
+            f"Palavra '{w_txt}' ({spk}), Volume {ev.gain_db:+.1f} dB, Pan {pan_str}, "
+            f"{off_str} ({mode_str}), Fade {fade_in}ms/{fade_out}ms{end_str}."
         )
 
     def _on_filter_text(self, _event: wx.CommandEvent) -> None:
@@ -295,7 +295,7 @@ class SceneEventsManagerDialog(wx.Dialog):
     def _on_filter_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         if code in (wx.WXK_DOWN, wx.WXK_UP):
-            self.list_ctrl.SetFocus()
+            schedule_safe_focus(self.list_ctrl, delay_ms=0)
             self._move_selection(1 if code == wx.WXK_DOWN else -1)
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
@@ -304,26 +304,27 @@ class SceneEventsManagerDialog(wx.Dialog):
         event.Skip()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        ctrl = event.ControlDown()
-        shift = event.ShiftDown()
+        code, ctrl, shift, is_rep = event.GetKeyCode(), event.ControlDown(), event.ShiftDown(), event.IsAutoRepeat()
         if code == wx.WXK_ESCAPE:
-            self._close_cancel()
+            if not is_rep:
+                self._close_cancel()
             return
         if ctrl and not shift and code == ord("F"):
-            self.txt_filter.SetFocus()
-            self.txt_filter.SelectAll()
-            self.ctrl.announce("Filtrar eventos da cena.", assertive=True)
+            if not is_rep:
+                schedule_safe_focus(self.txt_filter, delay_ms=0, select_all=True)
+                self.ctrl.announce("Filtrar eventos da cena.", assertive=True)
             return
         if ctrl and not shift and code == ord("Z"):
-            res = self.ctrl.undo()
-            self.refresh_events()
-            self.ctrl.announce(res.get("spoken", "Desfeito."), assertive=True)
+            if not is_rep:
+                res = self.ctrl.undo()
+                self.refresh_events()
+                self.ctrl.announce(res.get("spoken", "Desfeito."), assertive=True)
             return
         if (ctrl and not shift and code == ord("Y")) or (ctrl and shift and code == ord("Z")):
-            res = self.ctrl.redo()
-            self.refresh_events()
-            self.ctrl.announce(res.get("spoken", "Refeito."), assertive=True)
+            if not is_rep:
+                res = self.ctrl.redo()
+                self.refresh_events()
+                self.ctrl.announce(res.get("spoken", "Refeito."), assertive=True)
             return
         event.Skip()
 
@@ -344,14 +345,14 @@ class SceneEventsManagerDialog(wx.Dialog):
         self.ctrl.announce(self.format_event_speech(ev, self.selected_index), assertive=True)
 
     def _on_list_key_down(self, event: wx.KeyEvent) -> None:
-        if event.IsAutoRepeat() and event.GetKeyCode() in (
-            wx.WXK_CONTROL,
-            wx.WXK_SHIFT,
-            wx.WXK_ALT,
+        code = event.GetKeyCode()
+        if event.IsAutoRepeat() and code in (
+            wx.WXK_CONTROL, wx.WXK_SHIFT, wx.WXK_ALT, wx.WXK_DELETE, wx.WXK_SPACE,
+            wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_INSERT, wx.WXK_F2,
+            ord("M"), ord("R"), ord("A"), ord("G"), ord("V"), ord("E"), ord("T"), ord("H"), ord("C"),
         ):
             return
 
-        code = event.GetKeyCode()
         ctrl = event.ControlDown()
         shift = event.ShiftDown()
         alt = event.AltDown()
@@ -376,6 +377,10 @@ class SceneEventsManagerDialog(wx.Dialog):
             self._adjust_gain_selected(-3.0 if shift else -1.0); return
         if code in (wx.WXK_RIGHT, ord("]")) and not ctrl and not alt:
             self._adjust_gain_selected(3.0 if shift else 1.0); return
+        if alt and not ctrl and code in (wx.WXK_LEFT, wx.WXK_RIGHT):
+            self._nudge_offset_ms_selected((10 if shift else 50) * (1 if code == wx.WXK_RIGHT else -1)); return
+        if (code == ord("E") or code == wx.WXK_F2) and not ctrl and not alt and not shift:
+            self._open_surgical_editor_selected(); return
         if code in (ord(","), ord("<")) and not ctrl:
             self._adjust_pan_selected(-0.1, is_end=shift); return
         if code in (ord("."), ord(">")) and not ctrl:
@@ -398,12 +403,18 @@ class SceneEventsManagerDialog(wx.Dialog):
             return
         if code == ord("F"):
             if ctrl and not shift:
-                self.txt_filter.SetFocus(); self.txt_filter.SelectAll()
+                schedule_safe_focus(self.txt_filter, delay_ms=0, select_all=True)
                 self.ctrl.announce("Filtrar eventos da cena.", assertive=True); return
             if ctrl and shift:
                 self._open_fade_out_dropdown(); return
             if not ctrl and not alt:
                 self._cycle_fade_out_selected(-1 if shift else 1); return
+        if code == ord("C") and ctrl and not alt:
+            handle_scene_events_copy(self); return
+        if code == ord("V") and ctrl and not alt:
+            handle_scene_events_paste(self); return
+        if code == ord("R") and not ctrl and not alt:
+            self._toggle_loop_selected(); return
         if code == ord("T") and not alt:
             self._open_exit_point_dropdown(); return
         if code in (ord("A"), wx.WXK_INSERT) and not ctrl and not alt:
@@ -414,24 +425,34 @@ class SceneEventsManagerDialog(wx.Dialog):
             self._open_vst_for_selected(); return
         if code == ord("P") and not ctrl:
             self._preview_selected(); return
-        if code in (wx.WXK_DELETE, wx.WXK_BACK):
+        if code == ord("H") and not ctrl and not alt:
+            ev_det = self._current_event()
+            if ev_det:
+                self.ctrl.announce(self.format_event_details_speech(ev_det, self.selected_index), assertive=True)
+            return
+        if code == wx.WXK_DELETE:
             self._delete_selected(); return
-        if code == wx.WXK_TAB and not ctrl:
-            self._move_selection(-1 if shift else 1); return
 
         event.Skip()
+
+    def _toggle_loop_selected(self) -> None:
+        ev = self._current_event()
+        if not ev:
+            return
+        new_loop = not bool(getattr(ev, "loop_scene", False))
+        res = update_anchored_sfx_event(SfxEventUpdateRequest(event_id=ev.id, loop_scene=new_loop, auto_preview=False, active_panel="SCRIPT"))
+        if res.get("ok"):
+            self.refresh_events(preserve_event_id=ev.id)
+            lbl = "ativada (crossfade contínuo na cena)" if new_loop else "desativada (reprodução única)"
+            self.ctrl.announce(f"Repetição em loop {lbl} para '{ev.name}'.", assertive=True)
+        else:
+            self.ctrl.announce(res.get("spoken", "Falha ao alternar loop."), assertive=True)
 
     def _toggle_mute_selected(self) -> None:
         ev = self._current_event()
         if not ev:
             return
-        res = update_anchored_sfx_event(
-            SfxEventUpdateRequest(
-                event_id=ev.id,
-                muted=not bool(ev.muted),
-                active_panel="SCRIPT",
-            )
-        )
+        res = update_anchored_sfx_event(SfxEventUpdateRequest(event_id=ev.id, muted=not bool(ev.muted), active_panel="SCRIPT"))
         self.refresh_events(preserve_event_id=ev.id)
         updated = self._current_event()
         if updated:
@@ -441,22 +462,12 @@ class SceneEventsManagerDialog(wx.Dialog):
             self.ctrl.announce(res.get("spoken", "Estado atualizado."), assertive=True)
 
     def _adjust_gain_selected(self, delta_db: float) -> None:
-        """
-        Regra 2 AGENTS.md (Silêncio Cirúrgico do Leitor de Telas):
-        Calar o NVDA durante o ajuste de volume com Audition In-Place, falando APENAS ao bater no limite (-60 / +24 dB).
-        """
+        """Cala o NVDA durante o ajuste de volume, falando apenas nos limites (-60 / +24 dB)."""
         ev = self._current_event()
         if not ev:
             return
         self.ctrl.silence_announcer()
-        res = update_anchored_sfx_event(
-            SfxEventUpdateRequest(
-                event_id=ev.id,
-                delta_gain_db=delta_db,
-                auto_preview=True,
-                active_panel="SCRIPT",
-            )
-        )
+        res = update_anchored_sfx_event(SfxEventUpdateRequest(event_id=ev.id, delta_gain_db=delta_db, auto_preview=True, active_panel="SCRIPT"))
         self.refresh_events(preserve_event_id=ev.id)
         if res.get("hit_limit") and res.get("limit_spoken"):
             self.ctrl.announce(res["limit_spoken"], assertive=True)
@@ -466,11 +477,7 @@ class SceneEventsManagerDialog(wx.Dialog):
         if not ev:
             return
         self.ctrl.silence_announcer()
-        req = (
-            SfxEventUpdateRequest(event_id=ev.id, delta_pan_end=delta_pan, auto_preview=True, active_panel="SCRIPT")
-            if is_end
-            else SfxEventUpdateRequest(event_id=ev.id, delta_pan=delta_pan, auto_preview=True, active_panel="SCRIPT")
-        )
+        req = SfxEventUpdateRequest(event_id=ev.id, delta_pan_end=delta_pan if is_end else None, delta_pan=None if is_end else delta_pan, auto_preview=True, active_panel="SCRIPT")
         update_anchored_sfx_event(req)
         self.refresh_events(preserve_event_id=ev.id)
 
@@ -498,6 +505,18 @@ class SceneEventsManagerDialog(wx.Dialog):
         else:
             self.ctrl.announce(res.get("spoken", "Antecedência ajustada."), assertive=True)
 
+    def _show_cycle_dropdown(self, title: str, items: List[CycleDropdownItem], init_idx: int, on_select: Any, spoken_msg: Optional[List[str]] = None) -> None:
+        dlg = CycleDropdownDialog(
+            parent=self.GetTopLevelParent(), controller=self.ctrl, title=title, items=items,
+            initial_selected_idx=init_idx, origin_element_id="scene-events-manager-list",
+            origin_control=self.list_ctrl, on_select=on_select,
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+        schedule_safe_focus(self.list_ctrl)
+        if spoken_msg:
+            self.ctrl.announce(spoken_msg[0], assertive=True)
+
     def _open_offset_dropdown(self) -> None:
         ev = self._current_event()
         if not ev:
@@ -505,44 +524,18 @@ class SceneEventsManagerDialog(wx.Dialog):
         cur_off = int(getattr(ev, "offset_ms", 0) or 0)
         cur_idx = min(range(len(self.PREROLL_OPTIONS)), key=lambda i: abs(self.PREROLL_OPTIONS[i][0] - cur_off))
         items = [
-            CycleDropdownItem(
-                id=str(ms),
-                label=lbl,
-                description=f"Antecedência de {ms / 1000.0:+.1f}s em relação à palavra ancorada",
-                is_current=(i == cur_idx),
-            )
+            CycleDropdownItem(id=str(ms), label=lbl, description=f"Antecedência de {ms / 1000.0:+.1f}s em relação à palavra ancorada", is_current=(i == cur_idx))
             for i, (ms, lbl) in enumerate(self.PREROLL_OPTIONS)
         ]
         spoken_msg: List[str] = []
 
         def _on_sel(it: CycleDropdownItem) -> None:
             new_off = int(it.id)
-            update_anchored_sfx_event(
-                SfxEventUpdateRequest(
-                    event_id=ev.id,
-                    offset_ms=new_off,
-                    auto_preview=True,
-                    active_panel="SCRIPT",
-                )
-            )
+            update_anchored_sfx_event(SfxEventUpdateRequest(event_id=ev.id, offset_ms=new_off, auto_preview=True, active_panel="SCRIPT"))
             self.refresh_events(preserve_event_id=ev.id)
             spoken_msg.append(f"Antecedência de {ev.name} definida para {new_off / 1000.0:+.1f}s.")
 
-        dlg = CycleDropdownDialog(
-            parent=self.GetTopLevelParent(),
-            controller=self.ctrl,
-            title=f"Antecedência / Pre-Roll — {ev.name}",
-            items=items,
-            initial_selected_idx=cur_idx,
-            origin_element_id="scene-events-manager-list",
-            origin_control=self.list_ctrl,
-            on_select=_on_sel,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
-        self.list_ctrl.SetFocus()
-        if spoken_msg:
-            self.ctrl.announce(spoken_msg[0], assertive=True)
+        self._show_cycle_dropdown(f"Antecedência / Pre-Roll — {ev.name}", items, cur_idx, _on_sel, spoken_msg)
 
     def _toggle_entry_mode_selected(self) -> None:
         ev = self._current_event()
@@ -622,19 +615,7 @@ class SceneEventsManagerDialog(wx.Dialog):
             if updated:
                 self.ctrl.announce(f"Modo de entrada de {updated.name}: {it.label}.", assertive=True)
 
-        dlg = CycleDropdownDialog(
-            parent=self.GetTopLevelParent(),
-            controller=self.ctrl,
-            title=f"Modo de Entrada — {ev.name}",
-            items=items,
-            initial_selected_idx=0 if cur_mode == "RIPPLE" else 1,
-            origin_element_id="scene-events-manager-list",
-            origin_control=self.list_ctrl,
-            on_select=_on_sel,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
-        self.list_ctrl.SetFocus()
+        self._show_cycle_dropdown(f"Modo de Entrada — {ev.name}", items, 0 if cur_mode == "RIPPLE" else 1, _on_sel)
 
     def _cycle_layer_selected(self, step: int) -> None:
         ev = self._current_event()
@@ -686,21 +667,7 @@ class SceneEventsManagerDialog(wx.Dialog):
             self.refresh_events(preserve_event_id=ev.id)
             spoken_msg.append(f"Camada definida para {target_l.value}.")
 
-        dlg = CycleDropdownDialog(
-            parent=self.GetTopLevelParent(),
-            controller=self.ctrl,
-            title=f"Camada de Destino — {ev.name}",
-            items=items,
-            initial_selected_idx=cur_idx,
-            origin_element_id="scene-events-manager-list",
-            origin_control=self.list_ctrl,
-            on_select=_on_sel,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
-        self.list_ctrl.SetFocus()
-        if spoken_msg:
-            self.ctrl.announce(spoken_msg[0], assertive=True)
+        self._show_cycle_dropdown(f"Camada de Destino — {ev.name}", items, cur_idx, _on_sel, spoken_msg)
 
     def _cycle_fade_in_selected(self, direction: int) -> None:
         ev = self._current_event()
@@ -759,21 +726,7 @@ class SceneEventsManagerDialog(wx.Dialog):
             self.refresh_events(preserve_event_id=ev.id)
             spoken_msg.append(f"Fade-in de {ev.name} definido para {new_fade}ms.")
 
-        dlg = CycleDropdownDialog(
-            parent=self.GetTopLevelParent(),
-            controller=self.ctrl,
-            title=f"Fade-In (Entrada) — {ev.name}",
-            items=items,
-            initial_selected_idx=cur_idx,
-            origin_element_id="scene-events-manager-list",
-            origin_control=self.list_ctrl,
-            on_select=_on_sel,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
-        self.list_ctrl.SetFocus()
-        if spoken_msg:
-            self.ctrl.announce(spoken_msg[0], assertive=True)
+        self._show_cycle_dropdown(f"Fade-In (Entrada) — {ev.name}", items, cur_idx, _on_sel, spoken_msg)
 
     def _open_fade_out_dropdown(self) -> None:
         ev = self._current_event()
@@ -792,21 +745,7 @@ class SceneEventsManagerDialog(wx.Dialog):
             self.refresh_events(preserve_event_id=ev.id)
             spoken_msg.append(f"Fade-out de {ev.name} definido para {new_fade}ms.")
 
-        dlg = CycleDropdownDialog(
-            parent=self.GetTopLevelParent(),
-            controller=self.ctrl,
-            title=f"Fade-Out (Saída) — {ev.name}",
-            items=items,
-            initial_selected_idx=cur_idx,
-            origin_element_id="scene-events-manager-list",
-            origin_control=self.list_ctrl,
-            on_select=_on_sel,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
-        self.list_ctrl.SetFocus()
-        if spoken_msg:
-            self.ctrl.announce(spoken_msg[0], assertive=True)
+        self._show_cycle_dropdown(f"Fade-Out (Saída) — {ev.name}", items, cur_idx, _on_sel, spoken_msg)
 
     def _open_exit_point_dropdown(self) -> None:
         ev = self._current_event()
@@ -900,52 +839,23 @@ class SceneEventsManagerDialog(wx.Dialog):
                 self.refresh_events(preserve_event_id=ev.id)
                 spoken_msg.append(f"Ponto de saída de {ev.name} atualizado: {it.label}.")
 
-        dlg = CycleDropdownDialog(
-            parent=self.GetTopLevelParent(),
-            controller=self.ctrl,
-            title=f"Ponto de Saída (Término) — {ev.name}",
-            items=items,
-            initial_selected_idx=init_idx,
-            origin_element_id="scene-events-manager-list",
-            origin_control=self.list_ctrl,
-            on_select=_on_sel,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
-        self.list_ctrl.SetFocus()
-        if spoken_msg:
-            self.ctrl.announce(spoken_msg[0], assertive=True)
+        self._show_cycle_dropdown(f"Ponto de Saída (Término) — {ev.name}", items, init_idx, _on_sel, spoken_msg)
 
     def _preview_selected(self) -> None:
         ev = self._current_event()
-        if not ev:
-            return
+        if not ev: return
         self.ctrl.silence_announcer()
-        update_anchored_sfx_event(
-            SfxEventUpdateRequest(
-                event_id=ev.id,
-                auto_preview=True,
-                active_panel="SCRIPT",
-            )
-        )
+        update_anchored_sfx_event(SfxEventUpdateRequest(event_id=ev.id, auto_preview=True, active_panel="SCRIPT"))
 
     def _delete_selected(self) -> None:
         ev = self._current_event()
-        if not ev:
-            return
-        res = remove_anchored_sfx(
-            SfxRemoveRequest(
-                event_id=ev.id,
-                scene_id=self.scene_id,
-                active_panel="SCRIPT",
-            )
-        )
+        if not ev: return
+        res = remove_anchored_sfx(SfxRemoveRequest(event_id=ev.id, scene_id=self.scene_id, active_panel="SCRIPT"))
         self.refresh_events()
         spoken = res.get("spoken", "Efeito removido.")
         if self.filtered_events:
             nxt = self._current_event()
-            if nxt:
-                spoken += f" Agora em: {self.format_event_speech(nxt, self.selected_index)}"
+            if nxt: spoken += f" Agora em: {self.format_event_speech(nxt, self.selected_index)}"
         else:
             spoken += " Nenhum efeito restante na cena."
         self.ctrl.announce(spoken, assertive=True)
@@ -974,6 +884,24 @@ class SceneEventsManagerDialog(wx.Dialog):
         self.open_vst_for_event_id = ev.id
         self.EndModal(wx.ID_OK) if self.IsModal() else self.Close()
 
+    def _nudge_offset_ms_selected(self, delta_ms: int) -> None:
+        ev = self._current_event()
+        if not ev: return
+        self.ctrl.silence_announcer()
+        new_off = int(getattr(ev, "offset_ms", 0) or 0) + int(delta_ms)
+        update_anchored_sfx_event(SfxEventUpdateRequest(event_id=ev.id, offset_ms=new_off, auto_preview=True, active_panel="SCRIPT"))
+        self.refresh_events(preserve_event_id=ev.id)
+
+    def _open_surgical_editor_selected(self) -> None:
+        ev = self._current_event()
+        if not ev:
+            self.ctrl.announce("Selecione um efeito ancorado para editar.", assertive=True); return
+        dlg = SfxSurgicalEditorDialog(self, self.ctrl, ev, origin_control=self.list_ctrl)
+        if dlg.ShowModal() == wx.ID_OK:
+            self.refresh_events(preserve_event_id=ev.id)
+        dlg.Destroy()
+        schedule_safe_focus(self.list_ctrl)
+
     def _jump_to_selected_and_close(self) -> None:
         ev = self._current_event()
         if not ev:
@@ -995,56 +923,57 @@ class SceneEventsManagerDialog(wx.Dialog):
         self._restore_origin_focus()
         self.ctrl.announce("Gerenciador de efeitos da cena fechado.", assertive=True)
 
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        if not self.open_vst_for_event_id:
+            self._restore_origin_focus()
+        event.Skip()
+
     def _restore_origin_focus(self) -> None:
+        if getattr(self, "_origin_restored", False):
+            return
+        self._origin_restored = True
         self.ctrl.record_telemetry(
             "FOCUS_CHANGE",
             "Gerenciador de Efeitos da Cena fechado; foco restaurado ao Roteiro Vivo",
-            active_element_id="script-timeline-focus-zone",
+            active_element_id=self.origin_element_id,
         )
-        safe_focus(self.origin_control)
+        schedule_safe_focus(self.origin_control)
 
     def _on_context_menu(self, _event: wx.ContextMenuEvent) -> None:
         ev = self._current_event()
         if not ev:
             return
         menu = wx.Menu()
-        id_add = wx.NewIdRef(); id_gen = wx.NewIdRef(); id_vst = wx.NewIdRef()
-        id_jump = wx.NewIdRef(); id_prev = wx.NewIdRef(); id_mute = wx.NewIdRef()
-        id_vol_up = wx.NewIdRef(); id_vol_dn = wx.NewIdRef(); id_off = wx.NewIdRef()
-        id_mode = wx.NewIdRef(); id_layer = wx.NewIdRef(); id_fade_in = wx.NewIdRef()
-        id_fade_out = wx.NewIdRef(); id_exit_pt = wx.NewIdRef(); id_del = wx.NewIdRef()
-        menu.Append(id_add, "Adicionar Arquivo de Áudio...\tA / Insert")
-        menu.Append(id_gen, "Gerar SFX com ElevenLabs IA...\tG")
-        menu.Append(id_vst, "Abrir Rack VST para Este Efeito...\tV")
-        menu.AppendSeparator()
-        menu.Append(id_jump, "Ir para Palavra Ancorada\tEnter")
-        menu.Append(id_prev, "Ouvir no Contexto da Voz\tP")
-        menu.AppendSeparator()
-        menu.Append(id_mute, ("Desmutar Efeito\tEspaço" if ev.muted else "Mutar Efeito\tEspaço"))
-        menu.Append(id_vol_up, "Aumentar Volume (+1 dB)\tSeta Direita")
-        menu.Append(id_vol_dn, "Diminuir Volume (-1 dB)\tSeta Esquerda")
-        menu.Append(id_off, "Escolher Antecedência (Pre-Roll)...\tCtrl+O")
-        menu.Append(id_fade_in, "Ajustar Fade-In...\tI / Ctrl+I")
-        menu.Append(id_fade_out, "Ajustar Fade-Out...\tF")
-        menu.Append(id_exit_pt, "Definir Ponto de Saída / Término...\tT")
-        menu.Append(id_mode, "Alternar Modo Ripple / Sobrepor\tM")
-        menu.Append(id_layer, "Escolher Camada (SFX / Ambiência / Música)...\tCtrl+L")
-        menu.AppendSeparator()
-        menu.Append(id_del, "Remover Efeito Ancorado\tDelete")
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_add_file_dialog(), id=id_add)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_generate_sfx_dialog(), id=id_gen)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_vst_for_selected(), id=id_vst)
-        self.Bind(wx.EVT_MENU, lambda _e: self._jump_to_selected_and_close(), id=id_jump)
-        self.Bind(wx.EVT_MENU, lambda _e: self._preview_selected(), id=id_prev)
-        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_mute_selected(), id=id_mute)
-        self.Bind(wx.EVT_MENU, lambda _e: self._adjust_gain_selected(1.0), id=id_vol_up)
-        self.Bind(wx.EVT_MENU, lambda _e: self._adjust_gain_selected(-1.0), id=id_vol_dn)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_offset_dropdown(), id=id_off)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_fade_in_dropdown(), id=id_fade_in)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_fade_out_dropdown(), id=id_fade_out)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_exit_point_dropdown(), id=id_exit_pt)
-        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_entry_mode_selected(), id=id_mode)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_layer_dropdown(), id=id_layer)
-        self.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), id=id_del)
+        menu_items = [
+            ("Adicionar Arquivo de Áudio...\tA / Insert", self._open_add_file_dialog),
+            ("Gerar SFX com ElevenLabs IA...\tG", self._open_generate_sfx_dialog),
+            ("Abrir Rack VST para Este Efeito...\tV", self._open_vst_for_selected),
+            ("Editor Cirúrgico (Trim, Pitch, Velocidade, Reverse)...\tE / F2", self._open_surgical_editor_selected),
+            None,
+            ("Ir para Palavra Ancorada\tEnter", self._jump_to_selected_and_close),
+            ("Ouvir no Contexto da Voz\tP", self._preview_selected),
+            None,
+            (("Desmutar Efeito\tEspaço" if ev.muted else "Mutar Efeito\tEspaço"), self._toggle_mute_selected),
+            ("Aumentar Volume (+1 dB)\tSeta Direita", lambda: self._adjust_gain_selected(1.0)),
+            ("Diminuir Volume (-1 dB)\tSeta Esquerda", lambda: self._adjust_gain_selected(-1.0)),
+            ("Escolher Antecedência (Pre-Roll)...\tCtrl+O", self._open_offset_dropdown),
+            ("Ajustar Fade-In...\tI / Ctrl+I", self._open_fade_in_dropdown),
+            ("Ajustar Fade-Out...\tF", self._open_fade_out_dropdown),
+            ("Definir Ponto de Saída / Término...\tT", self._open_exit_point_dropdown),
+            (("Desativar Repetição Contínua (Loop)\tR" if ev.loop_scene else "Ativar Repetição Contínua (Loop)\tR"), self._toggle_loop_selected),
+            ("Copiar Efeito com Volume e VSTs\tCtrl+C", lambda: handle_scene_events_copy(self)),
+            ("Alternar Modo Ripple / Sobrepor\tM", self._toggle_entry_mode_selected),
+            ("Escolher Camada (SFX / Ambiência / Música)...\tCtrl+L", self._open_layer_dropdown),
+            None,
+            ("Remover Efeito Ancorado\tDelete", self._delete_selected),
+        ]
+        for entry in menu_items:
+            if entry is None:
+                menu.AppendSeparator()
+            else:
+                lbl, cb = entry
+                mid = wx.NewIdRef()
+                menu.Append(mid, lbl)
+                self.Bind(wx.EVT_MENU, lambda _e, fn=cb: fn(), id=mid)
         self.PopupMenu(menu)
         menu.Destroy()

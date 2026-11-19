@@ -559,12 +559,13 @@ def test_disk_hygiene_teardown_verification():
 # CONCURRENCY RACE CONDITION EMPIRICAL PROBE
 # ==============================================================================
 
-def test_multithreaded_concurrent_start_stop_stream_safety():
+def test_multithreaded_concurrent_start_stop_stream_safety(tmp_path):
     """
     Stress-tests multi-threaded concurrent start_recording and stop_recording in a child process.
     PortAudio C-driver crashes with Windows Access Violation (exit code 3221225477 / 0xC0000005)
     if PortAudio stream creation and close calls are not guarded by self._recording_lock.
     """
+    import os
     import subprocess
     import sys
 
@@ -584,7 +585,14 @@ def test_multithreaded_concurrent_start_stop_stream_safety():
         "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:\n"
         "    list(ex.map(worker, range(4)))\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    (tmp_path / "assets" / "audio").mkdir(parents=True, exist_ok=True)
+    child_env = os.environ.copy()
+    child_env["ECHOSPHERE_BASE_DIR"] = str(tmp_path)
+    child_env["ECHOSPHERE_SKIP_BOOT_WARMUP"] = "1"
+    child_env["ECHOSPHERE_TEST_WORKER"] = "m3_1_sub"
+    child_env["ECHOSPHERE_WORKER_DB_PATH"] = str(tmp_path / "child_echosphere.db")
+    child_env["ECHOSPHERE_TEST_TELEMETRY_DB"] = str(tmp_path / "child_telemetry.db")
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=child_env, timeout=20)
     assert proc.returncode == 0, (
         f"Concurrent start/stop crashed with exit code {proc.returncode} (0xC0000005 Access Violation). "
         f"Stream creation/closure is not thread-safe. Stderr: {proc.stderr[:300]}"

@@ -110,8 +110,8 @@ class SqliteProjectRepository:
                     cache_hash, is_recorded, take_id, speakers_json, last_generated_speaker,
                     spatial_explicitly_set, fx_explicitly_set, fx_chain_json, voice_tracks_json,
                     active_track_id, is_multi_track, take_mode_explicit, muted, chorus_alignment_mode,
-                    custom_gap_ms, timing_explicitly_set, editor_notes_json, words_json, acoustic_markers_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    custom_gap_ms, timing_explicitly_set, hygiene_mode, editor_notes_json, words_json, acoustic_markers_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 bundles["lines"],
             )
@@ -121,8 +121,8 @@ class SqliteProjectRepository:
                     id, project_id, scene_id, position, name, layer, asset_path,
                     anchor_word_id, end_anchor_word_id, end_line_id,
                     offset_ms, sync_point_ms, duration_ms, gain_db, pan, pan_end, spatial_preset,
-                    loop_scene, fade_in_ms, fade_out_ms, muted, entry_mode, pushed_ripple_ms, fx_chain_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    loop_scene, fade_in_ms, fade_out_ms, muted, entry_mode, pushed_ripple_ms, fx_chain_json, automation_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 bundles["events"],
             )
@@ -148,11 +148,7 @@ class SqliteProjectRepository:
 
     def list_projects(self, active_project_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return [
-            {
-                **row,
-                "filename": f"{row['slug']}.echo.json",
-                "is_active": active_project_id == row["id"],
-            }
+            {**row, "filename": f"{row['slug']}.echo.json", "is_active": active_project_id == row["id"]}
             for row in self.list_projects_metadata()
         ]
 
@@ -163,26 +159,64 @@ class SqliteProjectRepository:
             ).fetchone()
         if row is None:
             return None
-        loaded = self.load_project(str(row["id"]))
+        loaded = self.load_project_exact(str(row["id"]))
         return (loaded[0], loaded[1], float(row["modified_at"])) if loaded else None
+
+    @staticmethod
+    def _clean_exact_key(query: Optional[str]) -> str:
+        target = (query or "").strip()
+        if not target:
+            return ""
+        stem = target.replace("\\", "/").split("/")[-1]
+        return stem[: -len(".echo.json")].strip() if stem.endswith(".echo.json") else stem.strip()
+
+    def _hydrate_project_row(self, conn: Any, proj_row: Any) -> Tuple[ProjectModel, str]:
+        pid, slug = str(proj_row["id"]), str(proj_row["slug"])
+        cast_rows = [dict(r) for r in conn.execute("SELECT * FROM project_cast WHERE project_id = ?", (pid,)).fetchall()]
+        act_rows = [dict(r) for r in conn.execute("SELECT * FROM acts WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
+        scene_rows = [dict(r) for r in conn.execute("SELECT * FROM scenes WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
+        line_rows = [dict(r) for r in conn.execute("SELECT * FROM dialogue_lines WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
+        event_rows = [dict(r) for r in conn.execute("SELECT * FROM scene_events WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
+        return deserialize_project_from_rows(dict(proj_row), cast_rows, act_rows, scene_rows, line_rows, event_rows), slug
+
+    def project_exists_exact(
+        self, query_or_id: Optional[str] = None, slug: Optional[str] = None, *, project_id: Optional[str] = None,
+    ) -> bool:
+        """Verifica colisão exclusivamente por igualdade exata de `id` e/ou `slug`, sem `LIKE`."""
+        clean_slug = self._clean_exact_key(slug)
+        if project_id is None and slug is None:
+            key = self._clean_exact_key(query_or_id)
+            clauses, params = (["id = ?", "slug = ?"], [key, key]) if key else ([], [])
+        else:
+            clean_id = (project_id if project_id is not None else query_or_id or "").strip()
+            clauses = (["id = ?"] if clean_id else []) + (["slug = ?"] if clean_slug else [])
+            params = ([clean_id] if clean_id else []) + ([clean_slug] if clean_slug else [])
+        if not clauses:
+            return False
+        with self.conn_mgr.connection() as conn:
+            row = conn.execute(f"SELECT 1 FROM projects WHERE {' OR '.join(clauses)} LIMIT 1", tuple(params)).fetchone()
+        return row is not None
+
+    def load_project_exact(self, query: str) -> Optional[Tuple[ProjectModel, str]]:
+        """Carrega projeto exclusivamente por igualdade exata (`id` ou `slug`), sem fallback `LIKE`."""
+        key = self._clean_exact_key(query)
+        if not key:
+            return None
+        with self.conn_mgr.connection() as conn:
+            proj_row = conn.execute(
+                "SELECT * FROM projects WHERE id = ? OR slug = ? ORDER BY modified_at DESC LIMIT 1", (key, key)
+            ).fetchone()
+            return self._hydrate_project_row(conn, proj_row) if proj_row is not None else None
 
     def load_project(self, query: str) -> Optional[Tuple[ProjectModel, str]]:
         target = (query or "").strip()
         if not target:
             return None
-        stem = target.replace("\\", "/").split("/")[-1]
-        if stem.endswith(".echo.json"):
-            stem = stem[: -len(".echo.json")]
-        low = stem.lower()
-        slug_cand = slugify_project_title(stem)
-
+        stem = self._clean_exact_key(target)
+        low, slug_cand = stem.lower(), slugify_project_title(stem)
         with self.conn_mgr.connection() as conn:
             proj_row = conn.execute(
-                """
-                SELECT * FROM projects
-                WHERE id = ? OR slug = ? OR LOWER(slug) = ? OR slug = ? OR LOWER(title) = ?
-                ORDER BY modified_at DESC LIMIT 1
-                """,
+                "SELECT * FROM projects WHERE id = ? OR slug = ? OR LOWER(slug) = ? OR slug = ? OR LOWER(title) = ? ORDER BY modified_at DESC LIMIT 1",
                 (target, stem, low, slug_cand, target.lower()),
             ).fetchone()
             if proj_row is None:
@@ -190,18 +224,7 @@ class SqliteProjectRepository:
                     "SELECT * FROM projects WHERE LOWER(slug) LIKE ? OR LOWER(title) LIKE ? ORDER BY modified_at DESC LIMIT 1",
                     (f"%{low}%", f"%{target.lower()}%"),
                 ).fetchone()
-            if proj_row is None:
-                return None
-
-            pid = str(proj_row["id"])
-            slug = str(proj_row["slug"])
-            cast_rows = [dict(r) for r in conn.execute("SELECT * FROM project_cast WHERE project_id = ?", (pid,)).fetchall()]
-            act_rows = [dict(r) for r in conn.execute("SELECT * FROM acts WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
-            scene_rows = [dict(r) for r in conn.execute("SELECT * FROM scenes WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
-            line_rows = [dict(r) for r in conn.execute("SELECT * FROM dialogue_lines WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
-            event_rows = [dict(r) for r in conn.execute("SELECT * FROM scene_events WHERE project_id = ? ORDER BY position ASC", (pid,)).fetchall()]
-
-        return deserialize_project_from_rows(dict(proj_row), cast_rows, act_rows, scene_rows, line_rows, event_rows), slug
+            return self._hydrate_project_row(conn, proj_row) if proj_row is not None else None
 
     def delete_project(self, project_id_or_slug: str) -> bool:
         stem = project_id_or_slug.replace(".echo.json", "").strip()

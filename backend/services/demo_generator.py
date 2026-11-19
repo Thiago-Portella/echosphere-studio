@@ -420,7 +420,8 @@ class DemoAssetGenerator:
         )
 
     def _build_words(self, line_prefix: str, text: str, start_ms: int, end_ms: int) -> list[WordToken]:
-        raw_words = text.split()
+        import re
+        raw_words = re.sub(r"\[[^\]]*\]", " ", text).split()
         if not raw_words:
             return []
         total_span = max(300, end_ms - start_ms - 60)
@@ -537,11 +538,7 @@ class DemoAssetGenerator:
             n = int(self.sr * dur_s)
             t = np.linspace(0, dur_s, n, endpoint=False)
             # Formantes vocais sintéticas suaves para simular sílabas faladas reais
-            carrier = (
-                0.55 * np.sin(2 * np.pi * f0 * t)
-                + 0.30 * np.sin(2 * np.pi * (f0 * 2.0) * t)
-                + 0.15 * np.sin(2 * np.pi * (f0 * 3.0) * t)
-            )
+            carrier = 0.55 * np.sin(2 * np.pi * f0 * t) + 0.30 * np.sin(2 * np.pi * (f0 * 2.0) * t) + 0.15 * np.sin(2 * np.pi * (f0 * 3.0) * t)
             syllable_mod = np.abs(np.sin(np.pi * syllables * t / dur_s)) ** 1.4
             sig = (carrier * syllable_mod * 0.6).astype(np.float32)
             # Insere uma pequena pausa silenciosa no meio para testar detector de pausa/respiração

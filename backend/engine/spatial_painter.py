@@ -7,6 +7,7 @@ import numpy as np
 from scipy import signal
 
 from backend.engine.biquad_envelope_dsp import apply_dynamic_pan_trajectory
+from backend.engine.true_peak_limiter_policy import coerce_stereo_f32
 from backend.models.project import DuckingProfile, SpatialPreset
 
 
@@ -46,7 +47,7 @@ class SpatialPainter:
         gain_db: Optional[float] = None,
         pan_end: Optional[float] = None,
     ) -> np.ndarray:
-        if audio is None or audio.size == 0:
+        if audio is None or np.asarray(audio).size == 0:
             return audio
 
         eff_pan = float(pan if pan is not None else base_pan)
@@ -125,66 +126,86 @@ class SpatialPainter:
         Se 'spectral_voice_priority' estiver ativo, atenua com mais força a faixa de 300 Hz a 3.5 kHz
         preservando o grave e o ar da trilha musical!
         """
-        if background_bus is None or background_bus.size == 0:
+        if background_bus is None or np.asarray(background_bus).size == 0:
             return background_bus
-        clean_bg = self._finite(background_bus)
-        if not profile.enabled or voice_bus is None or voice_bus.size == 0 or not np.any(clean_bg):
+        clean_bg = self._ensure_stereo(background_bus)
+        bg_len = clean_bg.shape[0]
+        if not profile.enabled or voice_bus is None or np.asarray(voice_bus).size == 0 or not np.any(clean_bg):
             return clean_bg
 
-        n = min(clean_bg.shape[0], voice_bus.shape[0])
-        bg = self._ensure_stereo(clean_bg[:n]).copy()
-        v_mono = np.mean(self._ensure_stereo(voice_bus[:n]), axis=1)
+        v_stereo = self._ensure_stereo(voice_bus)
+        n_v = min(bg_len, v_stereo.shape[0])
+        if n_v == 0:
+            return clean_bg
 
-        # Envelope de energia da voz em janelas de 25ms (convolução FFT O(N log N) para faixas longas)
-        win = max(1, int(self.sr * 0.025))
-        abs_v = np.abs(v_mono)
-        kernel = np.ones(win, dtype=np.float32) / float(win)
+        # Cauda de release pós-voz para retornar suavemente a ganho 1.0 sem truncar clean_bg[n_v:]
+        rel_samples = max(1, int(self.sr * (max(10.0, float(profile.release_ms)) / 1000.0)))
+        n_eff = min(bg_len, n_v + rel_samples * 3)
+        bg_slice = clean_bg[:n_eff]
+
+        # Detecta energia via max(abs) estéreo (imune a cancelamento de antifase L=-R)
+        v_abs = np.zeros(n_eff, dtype=np.float32)
+        v_abs[:n_v] = np.max(np.abs(v_stereo[:n_v]), axis=1)
+
+        # Detector de energia causal com janela curta de 20ms (sem vazamento futuro > 15ms)
+        det_win = max(1, int(self.sr * 0.020))
+        det_kernel = np.ones(det_win, dtype=np.float32) / float(det_win)
         env = (
-            signal.fftconvolve(abs_v, kernel, mode="same").astype(np.float32)
-            if n > 4096 and win > 64
-            else np.convolve(abs_v, kernel, mode="same").astype(np.float32)
+            signal.fftconvolve(v_abs, det_kernel, mode="full")[:n_eff].astype(np.float32)
+            if n_eff > 4096 and det_win > 64
+            else np.convolve(v_abs, det_kernel, mode="full")[:n_eff].astype(np.float32)
         )
-        thresh_lin = 10.0 ** (profile.threshold_db / 20.0)
-        voice_active = (env > thresh_lin).astype(np.float32)
+        thresh_lin = 10.0 ** (float(profile.threshold_db) / 20.0)
+        voice_active = (env > thresh_lin).astype(np.float64)
 
-        # Suaviza ataque e release
-        smooth_win = max(1, int(self.sr * ((profile.attack_ms + profile.release_ms) / 2000.0)))
-        smooth_kernel = np.ones(smooth_win, dtype=np.float32) / float(smooth_win)
-        duck_raw = (
-            signal.fftconvolve(voice_active, smooth_kernel, mode="same")
-            if n > 4096 and smooth_win > 64
-            else np.convolve(voice_active, smooth_kernel, mode="same")
+        # Suavização causal assimétrica ataque/release em blocos de 1ms (O(N/44) sem lookahead > 15ms)
+        hop = max(1, int(self.sr * 0.001))
+        n_hops = (n_eff + hop - 1) // hop
+        pad_n = n_hops * hop - n_eff
+        v_blk = np.max(
+            np.pad(voice_active, (0, pad_n), mode="constant").reshape(n_hops, hop), axis=1
         )
-        duck_curve = np.clip(duck_raw, 0.0, 1.0).astype(np.float32)
+        hop_sr = float(self.sr) / float(hop)
+        alpha_att = math.exp(-1.0 / max(1.0, hop_sr * max(0.001, float(profile.attack_ms) / 1000.0)))
+        alpha_rel = math.exp(-1.0 / max(1.0, hop_sr * max(0.005, float(profile.release_ms) / 1000.0)))
+        duck_hops = np.empty(n_hops, dtype=np.float64)
+        curr_d = 0.0
+        for h_i in range(n_hops):
+            tgt = float(v_blk[h_i])
+            a = alpha_att if tgt > curr_d else alpha_rel
+            curr_d = a * curr_d + (1.0 - a) * tgt
+            duck_hops[h_i] = curr_d
+        duck_curve = np.clip(
+            np.interp(np.arange(n_eff, dtype=np.float64), np.arange(n_hops, dtype=np.float64) * hop, duck_hops),
+            0.0,
+            1.0,
+        ).astype(np.float32)
 
-        min_gain = 10.0 ** (profile.reduction_db / 20.0)
+        min_gain = 10.0 ** (float(profile.reduction_db) / 20.0)
         gain_envelope = (1.0 - duck_curve * (1.0 - min_gain))[:, None]
 
+        out = clean_bg.copy()
         if not profile.spectral_voice_priority:
-            return (bg * gain_envelope).astype(np.float32)
+            out[:n_eff] = (bg_slice * gain_envelope).astype(np.float32)
+            return out
 
-        # Ducking Espectral: atenua 100% da redução nos médios da voz (300-3500 Hz) e apenas 45% no resto
         sos_mid = signal.butter(2, [300.0, 3500.0], btype="bandpass", fs=self.sr, output="sos")
         mid_band = np.column_stack([
-            signal.sosfilt(sos_mid, bg[:, 0]),
-            signal.sosfilt(sos_mid, bg[:, 1]),
+            signal.sosfilt(sos_mid, bg_slice[:, 0]),
+            signal.sosfilt(sos_mid, bg_slice[:, 1]),
         ])
-        outer_band = bg - mid_band
+        outer_band = bg_slice - mid_band
         mild_gain_envelope = (1.0 - duck_curve * (1.0 - min_gain) * 0.45)[:, None]
-        result = mid_band * gain_envelope + outer_band * mild_gain_envelope
-        return result.astype(np.float32)
+        out[:n_eff] = (mid_band * gain_envelope + outer_band * mild_gain_envelope).astype(np.float32)
+        return out
 
     @staticmethod
     def _finite(audio: np.ndarray) -> np.ndarray:
         return np.nan_to_num(np.asarray(audio, dtype=np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
 
     def _ensure_stereo(self, audio: np.ndarray) -> np.ndarray:
-        clean = self._finite(audio)
-        if clean.ndim == 1:
-            return np.column_stack([clean, clean]).astype(np.float32)
-        if clean.shape[1] == 1:
-            return np.column_stack([clean[:, 0], clean[:, 0]]).astype(np.float32)
-        return clean[:, :2].astype(np.float32)
+        stereo, _, _ = coerce_stereo_f32(audio)
+        return stereo
 
     def _apply_constant_pan(self, stereo: np.ndarray, pan: float) -> np.ndarray:
         pan = max(-1.0, min(1.0, pan))

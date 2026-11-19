@@ -1,8 +1,10 @@
 # Role: service
 from __future__ import annotations
 
+from fractions import Fraction
 import json
 import math
+import os
 import threading
 import time
 import uuid
@@ -12,18 +14,55 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from backend.engine.biquad_envelope_dsp import apply_dynamic_pan_trajectory
+from backend.engine.chorus_alignment_policy import (
+    find_phrase_valley_cut_sample,
+    warp_phrase_by_internal_subblocks,
+    wsola_time_scale_stereo,
+)
+from backend.engine.chorus_grouping_policy import (
+    build_chorus_word_groups,
+    detect_segment_acoustic_onset_samp,
+    has_clear_acoustic_valley_across_tracks,
+)
+from backend.engine.dialogue_hygiene_policy import apply_realtime_dialogue_hygiene, resolve_effective_hygiene_mode
 from backend.engine.dsp_analyzer import DspAnalyzer
+from backend.engine.elastic_automation_policy import apply_elastic_automation_to_signal, resolve_event_keyframes_ms
+from backend.engine.loop_crossfade_policy import render_seamless_loop, resolve_same_layer_auto_crossfade_end_ms
 from backend.engine.lru_wav_cache import LruWavCache
+from backend.engine.mix_anomaly_inspector_policy import apply_master_bus_stage
 from backend.engine.room_tone_policy import extract_room_tone_footprint, generate_room_tone_fill, should_apply_room_tone
+from backend.engine.scene_bus_render_service import (
+    compute_event_head_clip_ms,
+    compute_stem_pan_weights,
+    ensure_stereo_f32,
+    process_voice_unit_signal,
+    render_scene_event_audio,
+    render_single_scene_buses,
+    resolve_hierarchical_voice_params,
+)
+from backend.engine.scene_convolution_policy import (
+    apply_distance_air_absorption,
+    apply_scene_ir_convolution,
+    build_synthetic_scene_ir,
+    compute_distance_acoustic_send,
+    resolve_chain_distance_pct,
+)
 from backend.engine.scene_mix_cache import SceneMixCache
+from backend.engine.sfx_surgical_dsp_policy import apply_surgical_sfx_transform, build_sfx_sidechain_duck_envelope
 from backend.engine.spatial_painter import SpatialPainter
+from backend.engine.spatial_stack_policy import (
+    filter_cast_chain_for_line,
+    resolve_chorus_track_pan,
+    resolve_effective_spatial_preset,
+)
 from backend.engine.vst_host import VstHostEngine
 from backend.models.project import (
     AcousticEventType, AnchoredEvent, DialogueLine, ProjectModel, Scene, SpatialPreset, StemLayer, VoiceTrack, WordToken,
 )
 
 try:
-    import sounddevice as sd  # type: ignore
+    import sounddevice as sd
 
     HAS_SOUNDDEVICE = True
 except Exception:
@@ -31,85 +70,73 @@ except Exception:
 
 
 class AudioEngine:
-    """
-    Motor de Áudio Elástico (Ripple + Pin-to-Word + Audition-in-Place + Micro-Loop Zero-Crossing):
-    - Mantém a sincronia semântica: cada efeito sonoro ancorado em 'anchor_word_id' tem seu tempo
-      calculado dinamicamente como: word.start_ms - event.sync_point_ms + event.offset_ms.
-    - Quando uma palavra ou trecho de fala é cortado, recalcula todos os tempos subsequentes
-      (Ripple Edit) movendo efeitos e músicas automaticamente junto com a história!
-    """
+    """Motor de Áudio Elástico com Ripple, Pin-to-Word, Higiene Vocal e Automação por Palavra."""
 
     MIN_GAIN_DB: float = -60.0
     MAX_GAIN_DB: float = 24.0
 
     def __init__(self, base_dir: Path, sample_rate: int = 44100) -> None:
-        self.base_dir = base_dir
-        self.sr = sample_rate
+        self.base_dir, self.sr = base_dir, sample_rate
         self.dsp = DspAnalyzer(sample_rate=sample_rate)
         self.painter = SpatialPainter(sample_rate=sample_rate)
         self.vst_host = VstHostEngine(sample_rate=sample_rate)
         self.exports_dir = base_dir / "exports"
         self.exports_dir.mkdir(parents=True, exist_ok=True)
-        # Cache LRU em RAM (teto de 512 MB) e cache granular por Cena
         self._wav_ram_cache = LruWavCache(target_sr=sample_rate)
         self._scene_mix_cache = SceneMixCache()
-        self._cached_mix_master: Optional[np.ndarray] = None
-        self._cached_voice_bus: Optional[np.ndarray] = None
-        self._cached_bg_bus: Optional[np.ndarray] = None
-        self._cached_report: Optional[Dict[str, Any]] = None
+        self._cached_mix_master = self._cached_voice_bus = self._cached_bg_bus = self._cached_report = None
         self._mix_dirty: bool = True
-        # Motor de streaming PortAudio único e contínuo (latência < 0.1ms e thread-safe!)
+        self._cached_mix_project_id: Optional[str] = None
         self._pb_lock = threading.Lock()
+        self._stream_init_lock = threading.RLock()
+        self._render_lock = threading.RLock()
+        self._stream_sr: int = int(sample_rate)
         self._pb_buffer: Optional[np.ndarray] = None
         self._pb_pos: int = 0
-        # Posição absoluta (ms na linha do tempo) do sample 0 do buffer atual; None = áudio fora da timeline
         self._pb_abs_start_ms: Optional[int] = None
         self._pb_loop: bool = False
         self._pb_context: Optional[Dict[str, Any]] = None
         self._stream: Optional[Any] = None
-        # Split-Monitoring multi-bus (Monitoração secundária independente)
         self.split_monitoring_enabled: bool = False
         self.main_output_device_id: Optional[int] = None
         self.monitor_output_device_id: Optional[int] = None
-        self._monitor_stream: Optional[Any] = None
-        self._monitor_buffer: Optional[np.ndarray] = None
+        self._monitor_stream = self._monitor_buffer = None
         self._monitor_pos: int = 0
-        # Estado de gravação de microfone (sd.InputStream) e overdub
-        self.is_recording: bool = False
-        self.is_overdub: bool = False
-        self.monitor_existing: bool = True
-        self.recording_as_layer: bool = False
-        self.recording_label: Optional[str] = None
-        self.recording_speaker: Optional[str] = None
-        self.recording_line_id: Optional[str] = None
-        self.recording_scene_id: Optional[str] = None
-        self._recording_stream: Optional[Any] = None
+        self.is_recording = self.is_overdub = False
+        self.monitor_existing = True
+        self.recording_as_layer = False
+        self.recording_label = self.recording_speaker = self.recording_line_id = self.recording_scene_id = None
+        self._recording_stream = None
         self._recording_frames: List[np.ndarray] = []
         self._recording_lock = threading.Lock()
         self._recording_start_time: float = 0.0
         self._last_overdub_monitor_buffer: Optional[np.ndarray] = None
         self._init_persistent_stream()
 
-    def _init_persistent_stream(self) -> None:
-        if not HAS_SOUNDDEVICE or getattr(self, "_headless_test_stream_disabled", False):
-            return
-        # Fechar streams anteriores de forma segura
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
-        if self._monitor_stream is not None:
-            try:
-                self._monitor_stream.stop()
-                self._monitor_stream.close()
-            except Exception:
-                pass
-            self._monitor_stream = None
-
+    def _query_device_default_sr(self, device_id: Optional[int]) -> Optional[int]:
+        if not HAS_SOUNDDEVICE:
+            return None
         try:
+            info = sd.query_devices(device_id, "output") if device_id is not None else sd.query_devices(kind="output")
+            if isinstance(info, dict) and info.get("default_samplerate"):
+                return int(round(float(info["default_samplerate"])))
+        except Exception as _exc:
+            _ = _exc
+        return None
+
+    def _init_persistent_stream(self) -> None:
+        if not HAS_SOUNDDEVICE or getattr(self, "_headless_test_stream_disabled", False) or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        with self._stream_init_lock:
+            for s_attr in ("_stream", "_monitor_stream"):
+                st = getattr(self, s_attr, None)
+                if st is not None:
+                    try:
+                        st.stop(); st.close()
+                    except Exception as _exc:
+                        _ = _exc
+                    setattr(self, s_attr, None)
+
             def _callback(outdata: np.ndarray, frames: int, _time: Any, _status: Any) -> None:
                 with self._pb_lock:
                     if self._pb_buffer is None:
@@ -117,7 +144,6 @@ class AudioEngine:
                         return
                     buf_len = self._pb_buffer.shape[0]
                     if self._pb_loop and buf_len > 0:
-                        # Loop contínuo: envolve a posição no início do buffer sem encerrar a reprodução
                         written = 0
                         while written < frames:
                             if self._pb_pos >= buf_len:
@@ -139,28 +165,29 @@ class AudioEngine:
                         outdata[n:].fill(0.0)
                     self._pb_pos += n
 
-            stream_kwargs: Dict[str, Any] = {
-                "samplerate": self.sr,
-                "channels": 2,
-                "dtype": "float32",
-                "blocksize": 512,
-                "callback": _callback,
-            }
-            if self.main_output_device_id is not None:
-                stream_kwargs["device"] = self.main_output_device_id
+            dev_sr = self._query_device_default_sr(self.main_output_device_id)
+            sr_candidates = list(dict.fromkeys(s for s in (self.sr, dev_sr, 48000, 44100) if s and s > 0))
+            for cand_sr in sr_candidates:
+                try:
+                    stream_kwargs: Dict[str, Any] = {
+                        "samplerate": cand_sr, "channels": 2, "dtype": "float32", "blocksize": 512, "callback": _callback,
+                    }
+                    if self.main_output_device_id is not None:
+                        stream_kwargs["device"] = self.main_output_device_id
+                    self._stream = sd.OutputStream(**stream_kwargs)
+                    self._stream.start()
+                    self._stream_sr = int(cand_sr)
+                    cur_def = sd.default.device
+                    self._opened_default_out_dev = cur_def[1] if isinstance(cur_def, (list, tuple)) and len(cur_def) > 1 else None
+                    break
+                except Exception:
+                    self._stream = None
 
-            self._stream = sd.OutputStream(**stream_kwargs)
-            self._stream.start()
-        except Exception:
-            self._stream = None
-
-        # Inicializa stream secundário para monitoração (Split-Monitoring) se habilitado e configurado
-        if (
-            self.split_monitoring_enabled
-            and self.monitor_output_device_id is not None
-            and self.monitor_output_device_id != self.main_output_device_id
-        ):
-            try:
+            if (
+                self.split_monitoring_enabled
+                and self.monitor_output_device_id is not None
+                and self.monitor_output_device_id != self.main_output_device_id
+            ):
                 def _monitor_callback(outdata: np.ndarray, frames: int, _time: Any, _status: Any) -> None:
                     with self._pb_lock:
                         if self._monitor_buffer is None or self._monitor_buffer.shape[0] == 0:
@@ -183,17 +210,18 @@ class AudioEngine:
                             self._monitor_pos += chunk
                             written += chunk
 
-                self._monitor_stream = sd.OutputStream(
-                    device=self.monitor_output_device_id,
-                    samplerate=self.sr,
-                    channels=2,
-                    dtype="float32",
-                    blocksize=512,
-                    callback=_monitor_callback,
-                )
-                self._monitor_stream.start()
-            except Exception:
-                self._monitor_stream = None
+                mon_sr = self._query_device_default_sr(self.monitor_output_device_id)
+                mon_cands = list(dict.fromkeys(s for s in (self._stream_sr, self.sr, mon_sr, 48000, 44100) if s and s > 0))
+                for cand_sr in mon_cands:
+                    try:
+                        self._monitor_stream = sd.OutputStream(
+                            device=self.monitor_output_device_id, samplerate=cand_sr, channels=2,
+                            dtype="float32", blocksize=512, callback=_monitor_callback,
+                        )
+                        self._monitor_stream.start()
+                        break
+                    except Exception:
+                        self._monitor_stream = None
 
     def query_audio_devices(self) -> Dict[str, Any]:
         """
@@ -236,10 +264,10 @@ class AudioEngine:
                                 "max_input_channels": int(d.get("max_input_channels", 0)),
                             }
                         )
-                    except Exception:
-                        continue
-            except Exception:
-                pass
+                    except Exception as _exc:
+                        _ = _exc; continue
+            except Exception as _exc:
+                _ = _exc
 
         if not devices:
             devices = [
@@ -324,27 +352,15 @@ class AudioEngine:
         }
 
     def close(self) -> None:
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
-        if self._monitor_stream is not None:
-            try:
-                self._monitor_stream.stop()
-                self._monitor_stream.close()
-            except Exception:
-                pass
-            self._monitor_stream = None
-        if self._recording_stream is not None:
-            try:
-                self._recording_stream.stop()
-                self._recording_stream.close()
-            except Exception:
-                pass
-            self._recording_stream = None
+        with self._stream_init_lock:
+            for attr in ("_stream", "_monitor_stream", "_recording_stream"):
+                st = getattr(self, attr, None)
+                if st is not None:
+                    try:
+                        st.stop(); st.close()
+                    except Exception as _exc:
+                        _ = _exc
+                    setattr(self, attr, None)
 
     def invalidate_mix_cache(self) -> None:
         self._mix_dirty = True; self._scene_mix_cache.clear()
@@ -354,7 +370,7 @@ class AudioEngine:
             return None
         cached = self._wav_ram_cache.get(path_str)
         if cached is not None:
-            return cached
+            return ensure_stereo_f32(cached)
         p = Path(path_str)
         if not p.is_absolute():
             p = self.base_dir / p
@@ -372,9 +388,9 @@ class AudioEngine:
         canonical_key = str(p.resolve())
         cached = self._wav_ram_cache.get(canonical_key)
         if cached is not None:
-            return cached
+            return ensure_stereo_f32(cached)
         stereo = self._wav_ram_cache.load(canonical_key)
-        return stereo
+        return ensure_stereo_f32(stereo) if stereo is not None else None
 
     def _invalidate_wav_cache(self, path_str: Optional[str]) -> None:
         if not path_str:
@@ -396,18 +412,16 @@ class AudioEngine:
             for scene in act.scenes:
                 for line in scene.lines:
                     for word in line.words:
-                        if word.id == word_id:
-                            return scene, line, word
+                        if word.id == word_id: return scene, line, word
         return None, None, None
 
     def find_line_by_id(self, project: ProjectModel, line_id: Optional[str]) -> Tuple[Optional[Scene], Optional[DialogueLine]]:
         if not line_id:
             return None, None
         for act in project.acts:
-            for scene in act.scenes:
-                for line in scene.lines:
-                    if line.id == line_id:
-                        return scene, line
+            for sc in act.scenes:
+                for ln in sc.lines:
+                    if ln.id == line_id: return sc, ln
         return None, None
 
     def _shift_line_and_following_by_ms(
@@ -576,20 +590,24 @@ class AudioEngine:
 
                     prev_end_ms = line.end_ms
 
+    def _resolve_event_raw_start_ms(self, project: ProjectModel, event: AnchoredEvent) -> Tuple[Optional[Scene], int]:
+        if event.anchor_word_id:
+            sc, _, word = self.find_word_by_id(project, event.anchor_word_id)
+            if word:
+                eff_sync = event.sync_point_ms if (event.layer == StemLayer.SFX and int(event.offset_ms or 0) == 0) else 0
+                return sc, max(0, word.start_ms - eff_sync + int(event.offset_ms or 0))
+        for act in project.acts:
+            for sc in act.scenes:
+                if sc.id == event.scene_id or (not event.scene_id and any(ev.id == event.id for ev in (getattr(sc, "scene_events", None) or []))):
+                    base = sc.lines[0].start_ms if sc.lines else 0
+                    return sc, max(0, base + int(event.offset_ms or 0))
+        return None, max(0, int(event.offset_ms or 0))
+
     def resolve_event_timeline_window(self, project: ProjectModel, event: AnchoredEvent) -> Tuple[int, int]:
-        """
-        Calcula o início e fim real em milissegundos de um evento ancorado:
-        - Se tiver end_anchor_word_id: interrompe a reprodução exatamente na palavra designada com fade-out.
-        - Se tiver anchor_word_id:
-          - Para SFX pontual com offset_ms == 0, alinha o Sync Point (pico de impacto) no início da palavra.
-          - Para AMBIENCE/MUSIC ou quando há offset_ms explícito (ex.: antecedência -3000ms), inicia em word.start_ms + offset_ms.
-          - Se loop_scene=True (padrão de AMBIENCE e MUSIC), estende até o fim da cena atual (+ crossfade).
-        """
-        # 1. Ponto de saída/parada customizado (end_anchor_word_id ou end_line_id)
+        """Calcula início e fim real em ms de um evento ancorado (com intro/outro, saída ou crossfade)."""
         end_target = getattr(event, "end_anchor_word_id", None)
         end_line_target = getattr(event, "end_line_id", None)
         eff_end = None
-
         if end_target:
             _, end_line, end_word = self.find_word_by_id(project, end_target)
             if end_word:
@@ -597,88 +615,108 @@ class AudioEngine:
             elif end_line:
                 eff_end = end_line.end_ms
             else:
-                # Fallback: o ID aponta diretamente para uma fala (DialogueLine)
                 _, end_line = self.find_line_by_id(project, end_target)
                 if end_line:
                     eff_end = end_line.end_ms
-
         if eff_end is None and end_line_target:
             _, end_line = self.find_line_by_id(project, end_line_target)
             if end_line:
                 eff_end = end_line.end_ms
 
+        sc, raw_start_ms = self._resolve_event_raw_start_ms(project, event)
+        is_bg = event.layer in (StemLayer.AMBIENCE, StemLayer.MUSIC)
+        intro_pre = max(0, int(getattr(sc, "intro_preroll_ms", 0) or 0)) if (sc is not None and is_bg) else 0
+        outro_post = max(0, int(getattr(sc, "outro_postroll_ms", 0) or 0)) if (sc is not None and is_bg) else 0
+        start_ms = max(0, raw_start_ms - intro_pre)
+
         if eff_end is not None:
-                if event.anchor_word_id:
-                    _, _, st_word = self.find_word_by_id(project, event.anchor_word_id)
-                    eff_sync = (
-                        event.sync_point_ms
-                        if (event.layer == StemLayer.SFX and int(event.offset_ms or 0) == 0)
-                        else 0
-                    )
-                    start_ms = max(0, (st_word.start_ms if st_word else 0) - eff_sync + int(event.offset_ms or 0))
-                elif event.scene_id:
-                    start_ms = max(0, int(event.offset_ms or 0))
-                    for act in project.acts:
-                        for sc in act.scenes:
-                            if sc.id == event.scene_id and sc.lines:
-                                start_ms = max(0, sc.lines[0].start_ms + int(event.offset_ms or 0))
-                                break
+            return start_ms, max(start_ms + 10, eff_end + outro_post)
+
+        if event.loop_scene and sc is not None and is_bg:
+            win_rows = [
+                (ev.id, ev.layer.value, self._resolve_event_raw_start_ms(project, ev)[1], 1 if ev.muted else 0, getattr(ev, "end_anchor_word_id", None), str(getattr(ev, "entry_mode", "RIPPLE")))
+                for ev in (getattr(sc, "scene_events", None) or [])
+                if ev.id == event.id or getattr(ev, "anchor_word_id", None)
+            ]
+            auto_end = resolve_same_layer_auto_crossfade_end_ms(win_rows, event.id, getattr(sc, "crossfade_ms", 1200))
+            if auto_end is not None:
+                return start_ms, max(start_ms + 10, auto_end + outro_post)
+
+        if event.loop_scene and sc and sc.lines:
+            scene_end = sc.lines[-1].end_ms
+            for act in project.acts:
+                for idx, s_item in enumerate(act.scenes):
+                    if s_item.id == sc.id and idx + 1 < len(act.scenes):
+                        scene_end += getattr(sc, "crossfade_ms", 1200)
+            return start_ms, max(start_ms + event.duration_ms, scene_end + outro_post)
+
+        return start_ms, start_ms + int(event.duration_ms) + outro_post
+
+    def _update_tokens_for_cut(
+        self,
+        words: List[WordToken],
+        cut_s_ms: int,
+        cut_e_ms: int,
+        cut_dur_ms: int,
+        line_start_ms: int,
+        line_end_ms: int,
+        shift_before_ms: int = 0,
+        is_sel: bool = True,
+        target_wid: Optional[str] = None,
+        deleted_ids: Optional[set] = None,
+        clone_ids: Optional[set[int]] = None,
+    ) -> List[WordToken]:
+        kept: List[WordToken] = []
+        if not is_sel and target_wid:
+            for orig_w in words:
+                if orig_w.id == target_wid:
+                    if deleted_ids is not None:
+                        deleted_ids.add(orig_w.id)
+                    continue
+                w = orig_w.model_copy() if (clone_ids and id(orig_w) in clone_ids) else orig_w
+                if w.start_ms > cut_s_ms:
+                    w.start_ms = max(line_start_ms, w.start_ms - cut_dur_ms - shift_before_ms)
+                    w.end_ms = max(w.start_ms + 40, w.end_ms - cut_dur_ms - shift_before_ms)
                 else:
-                    start_ms = max(0, int(event.offset_ms or 0))
-                return start_ms, max(start_ms + 10, eff_end)
-
-        # 2. Ponto de entrada por palavra (anchor_word_id)
-        if event.anchor_word_id:
-            sc, _, word = self.find_word_by_id(project, event.anchor_word_id)
-            if word:
-                eff_sync = (
-                    event.sync_point_ms
-                    if (event.layer == StemLayer.SFX and int(event.offset_ms or 0) == 0)
-                    else 0
-                )
-                start_ms = max(0, word.start_ms - eff_sync + int(event.offset_ms or 0))
-                if event.loop_scene and sc and sc.lines:
-                    scene_end = sc.lines[-1].end_ms
-                    for act in project.acts:
-                        for idx, s_item in enumerate(act.scenes):
-                            if s_item.id == sc.id and idx + 1 < len(act.scenes):
-                                scene_end += getattr(sc, "crossfade_ms", 1200)
-                    dur = max(event.duration_ms, scene_end - start_ms)
-                    return start_ms, start_ms + dur
-                return start_ms, start_ms + event.duration_ms
-
-        # 3. Caso seja ambiência/música ancorada na cena inteira
-        for act in project.acts:
-            for idx, scene in enumerate(act.scenes):
-                if scene.id == event.scene_id and scene.lines:
-                    scene_start = scene.lines[0].start_ms + int(event.offset_ms or 0)
-                    scene_end = scene.lines[-1].end_ms
-                    if idx + 1 < len(act.scenes):
-                        scene_end += getattr(scene, "crossfade_ms", 1200)
-                    eff_start = max(0, scene_start)
-                    dur = max(event.duration_ms, scene_end - eff_start) if event.loop_scene else event.duration_ms
-                    return eff_start, eff_start + dur
-
-        return max(0, event.offset_ms), max(0, event.offset_ms) + event.duration_ms
+                    w.start_ms = max(line_start_ms, w.start_ms - shift_before_ms)
+                    w.end_ms = max(w.start_ms + 40, w.end_ms - shift_before_ms)
+                kept.append(w)
+            return kept
+        for orig_w in words:
+            if orig_w.start_ms >= cut_s_ms and orig_w.end_ms <= cut_e_ms:
+                if deleted_ids is not None:
+                    deleted_ids.add(orig_w.id)
+                continue
+            w = orig_w.model_copy() if (clone_ids and id(orig_w) in clone_ids) else orig_w
+            if w.start_ms < cut_s_ms < w.end_ms:
+                w.end_ms = max(w.start_ms + 40, cut_s_ms) if w.end_ms <= cut_e_ms else max(w.start_ms + 40, w.end_ms - cut_dur_ms)
+            elif cut_s_ms <= w.start_ms < cut_e_ms:
+                w.start_ms = cut_s_ms
+                w.end_ms = max(w.start_ms + 40, w.end_ms - cut_dur_ms)
+            elif w.start_ms >= cut_e_ms:
+                w.start_ms = max(0, w.start_ms - cut_dur_ms)
+                w.end_ms = max(w.start_ms + 40, w.end_ms - cut_dur_ms)
+            w.start_ms = max(line_start_ms, min(line_end_ms, w.start_ms - shift_before_ms))
+            w.end_ms = max(w.start_ms + 40, min(line_end_ms, w.end_ms - shift_before_ms))
+            if w.end_ms > w.start_ms:
+                kept.append(w)
+        for i in range(len(kept) - 1):
+            if kept[i].end_ms > kept[i + 1].start_ms:
+                kept[i].end_ms = max(kept[i].start_ms + 20, kept[i + 1].start_ms)
+        return kept
 
     def delete_word_or_selection_with_ripple(
         self,
         project: ProjectModel,
         word_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Corta a palavra ou seleção de intervalo com corte cirúrgico da forma de onda (.wav)
-        no cruzamento por zero (Zero-Crossing) com micro-crossfade de 5ms e aplica o Efeito Ripple:
-        todas as palavras e falas posteriores recuam no tempo, e efeitos sonoros ancorados
-        acompanham a história em sincronia exata!
-        """
+        """Corta palavra ou seleção com Zero-Crossing, micro-crossfade de 5ms e Ripple multi-fala/multi-faixa."""
         sel_start = getattr(project, "selection_start_ms", None)
         sel_end = getattr(project, "selection_end_ms", None)
         has_range = sel_start is not None and sel_end is not None and sel_end > sel_start
 
         if has_range:
-            cut_start_ms = int(sel_start)  # type: ignore
-            cut_end_ms = int(sel_end)      # type: ignore
+            cut_start_ms, cut_end_ms = int(sel_start), int(sel_end)
             intersecting = [
                 (sc, ln) for act in project.acts for sc in act.scenes for ln in sc.lines
                 if not (ln.end_ms <= cut_start_ms or ln.start_ms >= cut_end_ms)
@@ -699,49 +737,32 @@ class AudioEngine:
             if not line or not word:
                 return {"ok": False, "spoken": "Nenhuma palavra ou seleção válida para corte."}
             intersecting = [(scene, line)]
-            cut_start_ms = word.start_ms
-            cut_end_ms = word.end_ms
+            cut_start_ms, cut_end_ms = word.start_ms, word.end_ms
             removed_text = word.text
             is_selection_cut = False
 
         if not line:
             return {"ok": False, "spoken": "Nenhuma fala encontrada para corte."}
 
-        # 1. Carrega ou cria áudio da fala para corte genuíno na forma de onda
-        # Suporta fatiamento simultâneo de todas as faixas ativas (VoiceTracks)
         audio_dir = self.base_dir / "assets" / "audio"
         audio_dir.mkdir(parents=True, exist_ok=True)
         timestamp_ms = int(time.time() * 1000)
 
         def _splice_waveform(raw_w: np.ndarray, rel_s_ms: int, rel_e_ms: int) -> Tuple[np.ndarray, int, int]:
             w_orig_len = raw_w.shape[0]
-            target_s_samp = int(self.sr * (rel_s_ms / 1000.0))
-            target_e_samp = int(self.sr * (rel_e_ms / 1000.0))
-
-            zc_s = self.dsp.find_nearest_zero_crossing(raw_w, target_s_samp, search_window_ms=15)
-            zc_e = self.dsp.find_nearest_zero_crossing(raw_w, target_e_samp, search_window_ms=15)
-            zc_s = max(0, min(w_orig_len, zc_s))
-            zc_e = max(zc_s, min(w_orig_len, zc_e))
-
+            zc_s = max(0, min(w_orig_len, self.dsp.find_nearest_zero_crossing(raw_w, int(self.sr * (rel_s_ms / 1000.0)), search_window_ms=15)))
+            zc_e = max(zc_s, min(w_orig_len, self.dsp.find_nearest_zero_crossing(raw_w, int(self.sr * (rel_e_ms / 1000.0)), search_window_ms=15)))
             xfade_l = max(8, int(self.sr * 0.005))
-            p_cut = raw_w[:zc_s]
-            post_c = raw_w[zc_e:]
-
+            p_cut, post_c = raw_w[:zc_s], raw_w[zc_e:]
             if p_cut.shape[0] >= xfade_l and post_c.shape[0] >= xfade_l:
                 f_out = np.linspace(1.0, 0.0, xfade_l, dtype=np.float32)[:, None]
                 f_in = np.linspace(0.0, 1.0, xfade_l, dtype=np.float32)[:, None]
-                p_head = p_cut[:-xfade_l]
-                p_tail = p_cut[-xfade_l:]
-                post_h = post_c[:xfade_l]
-                post_t = post_c[xfade_l:]
-                cross = p_tail * f_out + post_h * f_in
-                spliced_w = np.vstack([p_head, cross, post_t])
+                spliced_w = np.vstack([p_cut[:-xfade_l], p_cut[-xfade_l:] * f_out + post_c[:xfade_l] * f_in, post_c[xfade_l:]])
             elif p_cut.shape[0] > 0 and post_c.shape[0] > 0:
                 m_l = min(p_cut.shape[0], post_c.shape[0])
                 f_out = np.linspace(1.0, 0.0, m_l, dtype=np.float32)[:, None]
                 f_in = np.linspace(0.0, 1.0, m_l, dtype=np.float32)[:, None]
-                cross = p_cut[-m_l:] * f_out + post_c[:m_l] * f_in
-                spliced_w = np.vstack([p_cut[:-m_l], cross, post_c[m_l:]])
+                spliced_w = np.vstack([p_cut[:-m_l], p_cut[-m_l:] * f_out + post_c[:m_l] * f_in, post_c[m_l:]])
             elif p_cut.shape[0] > 0:
                 spliced_w = p_cut.copy()
                 m_l = min(xfade_l, spliced_w.shape[0])
@@ -754,193 +775,138 @@ class AudioEngine:
                     spliced_w[:m_l] *= np.linspace(0.0, 1.0, m_l, dtype=np.float32)[:, None]
             else:
                 spliced_w = np.zeros((int(self.sr * 0.1), 2), dtype=np.float32)
+            return spliced_w, max(50, int((w_orig_len / float(self.sr)) * 1000.0)), max(50, int((spliced_w.shape[0] / float(self.sr)) * 1000.0))
 
-            orig_d_ms = max(50, int((w_orig_len / float(self.sr)) * 1000.0))
-            new_d_ms = max(50, int((spliced_w.shape[0] / float(self.sr)) * 1000.0))
-            return spliced_w, orig_d_ms, new_d_ms
+        def _synth_fallback(ln_obj: DialogueLine) -> np.ndarray:
+            span = max(200, ln_obj.end_ms - ln_obj.start_ms)
+            t = np.linspace(0, span / 1000.0, int(self.sr * (span / 1000.0)), endpoint=False, dtype=np.float32)
+            s = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+            return np.column_stack([s, s])
 
-        active_tracks = (
-            [t for t in line.voice_tracks if t.enabled]
-            if getattr(line, "voice_tracks", None)
-            else []
-        )
-        if not active_tracks and getattr(line, "voice_tracks", None):
-            active_tracks = [line.get_active_track() or line.voice_tracks[0]]
+        deleted_word_ids: set[str] = set()
+        total_ripple_ms = 0
+        touched_scenes: List[Tuple[Scene, int]] = []
 
-        if active_tracks:
-            primary_dest_path = None
-            primary_orig_dur_ms = max(50, line.end_ms - line.start_ms)
-            primary_new_dur_ms = 50
+        for ln_idx, (sc_i, ln_i) in enumerate(intersecting):
+            orig_s_ms, orig_e_ms = int(ln_i.start_ms), int(ln_i.end_ms)
+            local_s_ms = max(orig_s_ms, cut_start_ms)
+            local_e_ms = min(orig_e_ms, cut_end_ms)
+            if local_e_ms <= local_s_ms:
+                local_s_ms, local_e_ms = cut_start_ms, cut_end_ms
+            shift_before = total_ripple_ms if ln_idx > 0 else 0
+            line_word_ids = {id(lw) for lw in ln_i.words}
+            word_idx_in_line = next((wi for wi, lw in enumerate(ln_i.words) if word is not None and lw.id == word.id), None)
 
-            for track in active_tracks:
-                track_path = track.audio_file_path or getattr(track, "audio_path", None)
-                raw_t = None
-                if track_path:
-                    raw_t = self._load_wav_cached(track_path)
-                    if raw_t is None and Path(track_path).exists():
+            active_tracks = [t for t in ln_i.voice_tracks if t.enabled] if getattr(ln_i, "voice_tracks", None) else []
+            if not active_tracks and getattr(ln_i, "voice_tracks", None):
+                active_tracks = [ln_i.get_active_track() or ln_i.voice_tracks[0]]
+
+            if active_tracks:
+                primary_dest_path, primary_orig_dur_ms, primary_new_dur_ms = None, max(50, orig_e_ms - orig_s_ms), 50
+                for ti, track in enumerate(active_tracks):
+                    track_path = track.audio_file_path or getattr(track, "audio_path", None)
+                    raw_t = self._load_wav_cached(track_path) if track_path else None
+                    if raw_t is None:
+                        raw_t = _synth_fallback(ln_i)
+                    t_dur_ms = int((raw_t.shape[0] / float(self.sr)) * 1000.0)
+                    t_offset_ms = getattr(track, "time_offset_ms", 0) or getattr(track, "offset_ms", 0) or 0
+                    tw_list = getattr(track, "words", None) or []
+                    t_cut_s_ms, t_cut_e_ms = local_s_ms, local_e_ms
+                    t_wid: Optional[str] = word.id if (word and ln_idx == 0) else None
+                    if not is_selection_cut and word_idx_in_line is not None and len(tw_list) == len(ln_i.words):
+                        tw_match = tw_list[word_idx_in_line]
+                        t_cut_s_ms, t_cut_e_ms, t_wid = tw_match.start_ms, tw_match.end_ms, tw_match.id
+                    rel_start_ms = max(0, t_cut_s_ms - (orig_s_ms + t_offset_ms))
+                    if rel_start_ms >= t_dur_ms:
+                        new_d = max(50, t_dur_ms)
+                        orig_d = new_d
+                        track_cut_ms = 0
+                        if shift_before > 0 and tw_list:
+                            track.words = self._update_tokens_for_cut(
+                                tw_list, t_cut_s_ms, t_cut_e_ms, 0, max(0, orig_s_ms - shift_before),
+                                max(0, orig_s_ms - shift_before) + new_d, shift_before, is_selection_cut, t_wid,
+                                clone_ids=line_word_ids,
+                            )
+                    else:
+                        rel_end_ms = min(t_dur_ms, max(rel_start_ms + 10, t_cut_e_ms - (orig_s_ms + t_offset_ms)))
+                        spliced_t, orig_d, new_d = _splice_waveform(raw_t, rel_start_ms, rel_end_ms)
+                        dest_track_path = audio_dir / f"take_{ln_i.id}_{track.id}_{timestamp_ms + ln_idx * 10 + ti}.wav"
                         try:
-                            sig, _ = sf.read(track_path, dtype="float32", always_2d=True)
-                            raw_t = sig[:, :2].astype(np.float32)
-                            self._wav_ram_cache[track_path] = raw_t
-                        except Exception:
-                            raw_t = None
-                if raw_t is None:
-                    line_span_ms = max(200, line.end_ms - line.start_ms)
-                    dur_samples = int(self.sr * (line_span_ms / 1000.0))
-                    t = np.linspace(0, line_span_ms / 1000.0, dur_samples, endpoint=False, dtype=np.float32)
-                    sig = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
-                    raw_t = np.column_stack([sig, sig])
-
-                t_orig_len = raw_t.shape[0]
-                t_offset_ms = getattr(track, "time_offset_ms", 0) or getattr(track, "offset_ms", 0) or 0
-                rel_start_ms = max(0, cut_start_ms - (line.start_ms + t_offset_ms))
-                t_dur_ms = int((t_orig_len / float(self.sr)) * 1000.0)
-                rel_end_ms = min(t_dur_ms, max(rel_start_ms + 10, cut_end_ms - (line.start_ms + t_offset_ms)))
-
-                spliced_t, orig_d, new_d = _splice_waveform(raw_t, rel_start_ms, rel_end_ms)
-                dest_track_path = audio_dir / f"take_{line.id}_{track.id}_{timestamp_ms}.wav"
+                            sf.write(str(dest_track_path), spliced_t, self.sr)
+                        except Exception as _exc:
+                            _ = _exc
+                        self._wav_ram_cache[str(dest_track_path)] = spliced_t
+                        track.audio_file_path = str(dest_track_path)
+                        track.audio_path = str(dest_track_path)
+                        track.cache_hash = None
+                        track.duration_ms = new_d
+                        track_cut_ms = max(0, orig_d - new_d)
+                        if tw_list:
+                            new_ln_s = max(0, orig_s_ms - shift_before)
+                            track.words = self._update_tokens_for_cut(
+                                tw_list, t_cut_s_ms, t_cut_e_ms, track_cut_ms, new_ln_s, new_ln_s + new_d,
+                                shift_before, is_selection_cut, t_wid, clone_ids=line_word_ids,
+                            )
+                    is_primary = (track.id == ln_i.active_track_id) or (track == active_tracks[0])
+                    if is_primary and primary_dest_path is None:
+                        primary_dest_path = track.audio_file_path
+                        primary_orig_dur_ms, primary_new_dur_ms = orig_d, new_d
+                ln_i.audio_path = str(primary_dest_path)
+                ln_i.cache_hash = None
+                line_cut_ms = max(20, primary_orig_dur_ms - primary_new_dur_ms)
+                ln_i.start_ms = max(0, orig_s_ms - shift_before)
+                ln_i.end_ms = ln_i.start_ms + primary_new_dur_ms
+            else:
+                raw_audio = self._load_wav_cached(ln_i.audio_path) if ln_i.audio_path else None
+                if raw_audio is None:
+                    raw_audio = _synth_fallback(ln_i)
+                rel_start_ms = max(0, local_s_ms - orig_s_ms)
+                rel_end_ms = min(int((raw_audio.shape[0] / float(self.sr)) * 1000.0), max(rel_start_ms + 10, local_e_ms - orig_s_ms))
+                spliced_audio, orig_dur_ms, new_dur_ms = _splice_waveform(raw_audio, rel_start_ms, rel_end_ms)
+                dest_path = audio_dir / f"take_{ln_i.id}_{timestamp_ms + ln_idx}.wav"
                 try:
-                    sf.write(str(dest_track_path), spliced_t, self.sr)
-                except Exception:
-                    pass
-                self._wav_ram_cache[str(dest_track_path)] = spliced_t
-                track.audio_file_path = str(dest_track_path)
-                track.audio_path = str(dest_track_path)
-                track.cache_hash = None
-                track.duration_ms = new_d
+                    sf.write(str(dest_path), spliced_audio, self.sr)
+                except Exception as _exc:
+                    _ = _exc
+                self._wav_ram_cache[str(dest_path)] = spliced_audio
+                ln_i.audio_path = str(dest_path)
+                ln_i.cache_hash = None
+                line_cut_ms = max(20, orig_dur_ms - new_dur_ms)
+                ln_i.start_ms = max(0, orig_s_ms - shift_before)
+                ln_i.end_ms = ln_i.start_ms + new_dur_ms
 
-                is_primary_or_active = (track.id == line.active_track_id) or (track == active_tracks[0])
-                if is_primary_or_active and primary_dest_path is None:
-                    primary_dest_path = dest_track_path
-                    primary_orig_dur_ms = orig_d
-                    primary_new_dur_ms = new_d
-
-            line.audio_path = str(primary_dest_path)
-            line.cache_hash = None
-            cut_duration_ms = max(20, primary_orig_dur_ms - primary_new_dur_ms)
-            line.end_ms = line.start_ms + primary_new_dur_ms
-        else:
-            raw_audio = None
-            if line.audio_path:
-                raw_audio = self._load_wav_cached(line.audio_path)
-                if raw_audio is None and Path(line.audio_path).exists():
-                    try:
-                        sig, _ = sf.read(line.audio_path, dtype="float32", always_2d=True)
-                        raw_audio = sig[:, :2].astype(np.float32)
-                        self._wav_ram_cache[line.audio_path] = raw_audio
-                    except Exception:
-                        raw_audio = None
-            if raw_audio is None:
-                line_span_ms = max(200, line.end_ms - line.start_ms)
-                dur_samples = int(self.sr * (line_span_ms / 1000.0))
-                t = np.linspace(0, line_span_ms / 1000.0, dur_samples, endpoint=False, dtype=np.float32)
-                sig = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
-                raw_audio = np.column_stack([sig, sig])
-            orig_len_samp = raw_audio.shape[0]
-            rel_start_ms = max(0, cut_start_ms - line.start_ms)
-            rel_end_ms = min(int((orig_len_samp / float(self.sr)) * 1000.0), max(rel_start_ms + 10, cut_end_ms - line.start_ms))
-            spliced_audio, orig_dur_ms, new_dur_ms = _splice_waveform(raw_audio, rel_start_ms, rel_end_ms)
-            dest_path = audio_dir / f"take_{line.id}_{timestamp_ms}.wav"
-            try:
-                sf.write(str(dest_path), spliced_audio, self.sr)
-            except Exception:
+            ln_i.words = self._update_tokens_for_cut(
+                ln_i.words, local_s_ms, local_e_ms, line_cut_ms, ln_i.start_ms, ln_i.end_ms,
+                shift_before, is_selection_cut, word.id if (word and ln_idx == 0) else None, deleted_word_ids,
+            )
+            ln_i.text = " ".join(w.text for w in ln_i.words)
+            if not getattr(ln_i, "voice_tracks", None):
                 pass
-            self._wav_ram_cache[str(dest_path)] = spliced_audio
-            line.audio_path = str(dest_path)
-            line.cache_hash = None
-            cut_duration_ms = max(20, orig_dur_ms - new_dur_ms)
-            line.end_ms = line.start_ms + new_dur_ms
+            else:
+                for track in ln_i.voice_tracks:
+                    if track.words and track not in active_tracks:
+                        track.words = self._update_tokens_for_cut(
+                            track.words, local_s_ms, local_e_ms, line_cut_ms, ln_i.start_ms, ln_i.end_ms,
+                            shift_before, is_selection_cut, word.id if (word and ln_idx == 0) else None,
+                            clone_ids=line_word_ids,
+                        )
+            total_ripple_ms += line_cut_ms
+            if sc_i is not None and not any(s.id == sc_i.id for s, _ in touched_scenes):
+                touched_scenes.append((sc_i, local_s_ms))
 
-        # 2. Atualiza ou remove palavras e reconstrói texto
-        deleted_word_ids = set()
-        if is_selection_cut:
-            kept_words: List[WordToken] = []
-            for w in line.words:
-                # Palavra totalmente contida dentro do intervalo de corte -> remove
-                if w.start_ms >= cut_start_ms and w.end_ms <= cut_end_ms:
-                    deleted_word_ids.add(w.id)
-                    continue
-                # Se o corte intercepta a palavra:
-                if w.start_ms < cut_start_ms < w.end_ms:
-                    if w.end_ms <= cut_end_ms:
-                        # Cortou a cauda da palavra: grampeia fim no início do corte
-                        w.end_ms = max(w.start_ms + 40, cut_start_ms)
-                    else:
-                        # Corte estritamente dentro da palavra: encurta a duração
-                        w.end_ms = max(w.start_ms + 40, w.end_ms - cut_duration_ms)
-                elif cut_start_ms <= w.start_ms < cut_end_ms:
-                    # Cortou a cabeça da palavra: novo início no início do corte e fim recuado
-                    w.start_ms = cut_start_ms
-                    w.end_ms = max(w.start_ms + 40, w.end_ms - cut_duration_ms)
-                elif w.start_ms >= cut_end_ms:
-                    # Palavra completamente posterior ao corte: desloca para trás
-                    w.start_ms = max(line.start_ms, w.start_ms - cut_duration_ms)
-                    w.end_ms = max(w.start_ms + 40, w.end_ms - cut_duration_ms)
-                # Garante que os limites sejam estritamente válidos e caibam na linha
-                w.start_ms = max(line.start_ms, min(line.end_ms, w.start_ms))
-                w.end_ms = max(w.start_ms + 40, min(line.end_ms, w.end_ms))
-                if w.end_ms > w.start_ms:
-                    kept_words.append(w)
-            # Monotonicidade entre palavras consecutivas
-            for i in range(len(kept_words) - 1):
-                if kept_words[i].end_ms > kept_words[i + 1].start_ms:
-                    kept_words[i].end_ms = max(kept_words[i].start_ms + 20, kept_words[i + 1].start_ms)
-            line.words = kept_words
-        elif word:
-            deleted_word_ids.add(word.id)
-            line.words = [w for w in line.words if w.id != word.id]
-            for w in line.words:
-                if w.start_ms > cut_start_ms:
-                    w.start_ms = max(line.start_ms, w.start_ms - cut_duration_ms)
-                    w.end_ms = max(w.start_ms + 40, w.end_ms - cut_duration_ms)
-        line.text = " ".join(w.text for w in line.words)
-
-        # Atualiza as palavras em todas as faixas ativas também
-        for track in getattr(line, "voice_tracks", []):
-            if track.words:
-                track.words = list(line.words)
-
-        # 3. Preserva âncoras de efeitos sonoros em scene.events ou scene.scene_events
-        all_scene_events = []
-        if scene:
-            if hasattr(scene, "events") and scene.events:
-                all_scene_events.extend(scene.events)
-            if hasattr(scene, "scene_events") and scene.scene_events:
-                all_scene_events.extend(scene.scene_events)
-
-        if deleted_word_ids and all_scene_events:
-            surviving_words = [w for w in line.words if w.id not in deleted_word_ids]
-            for ev in all_scene_events:
-                if ev.anchor_word_id in deleted_word_ids:
-                    if surviving_words:
-                        best_w = min(surviving_words, key=lambda sw: abs(sw.start_ms - cut_start_ms))
-                        ev.anchor_word_id = best_w.id
-                    else:
-                        ev.anchor_word_id = None
-                if getattr(ev, "end_anchor_word_id", None) in deleted_word_ids:
-                    if surviving_words:
-                        best_end_w = min(surviving_words, key=lambda sw: abs(sw.end_ms - cut_end_ms))
-                        ev.end_anchor_word_id = best_end_w.id
-                    else:
-                        ev.end_anchor_word_id = None
+        # 3. Preserva âncoras de efeitos sonoros nas cenas afetadas
+        for sc_ev, ref_s_ms in touched_scenes:
+            all_evts = list(getattr(sc_ev, "events", None) or []) + list(getattr(sc_ev, "scene_events", None) or [])
+            if deleted_word_ids and all_evts:
+                surviving = [w for _, ln_s in intersecting for w in ln_s.words if w.id not in deleted_word_ids]
+                for ev in all_evts:
+                    if ev.anchor_word_id in deleted_word_ids:
+                        ev.anchor_word_id = min(surviving, key=lambda sw: abs(sw.start_ms - ref_s_ms)).id if surviving else None
+                    if getattr(ev, "end_anchor_word_id", None) in deleted_word_ids:
+                        ev.end_anchor_word_id = min(surviving, key=lambda sw: abs(sw.end_ms - cut_end_ms)).id if surviving else None
 
         # 4. Desloca falas e palavras subsequentes em toda a história (Ripple Automático)
         touched_ids = {ln.id for _, ln in intersecting}
-        extra_shift_ms = 0
-        for _, extra_ln in intersecting[1:]:
-            ev_s = max(extra_ln.start_ms, cut_start_ms)
-            ev_e = min(extra_ln.end_ms, cut_end_ms)
-            span = max(0, ev_e - ev_s)
-            if span > 0:
-                extra_ln.start_ms = max(0, extra_ln.start_ms - cut_duration_ms)
-                extra_ln.end_ms = max(extra_ln.start_ms + 50, extra_ln.end_ms - cut_duration_ms - span)
-                for ew in extra_ln.words:
-                    if ew.end_ms <= cut_end_ms and ew.start_ms >= cut_start_ms:
-                        deleted_word_ids.add(ew.id)
-                extra_ln.words = [ew for ew in extra_ln.words if ew.id not in deleted_word_ids]
-                extra_ln.text = " ".join(ew.text for ew in extra_ln.words)
-                extra_shift_ms += span
-        total_ripple_ms = cut_duration_ms + extra_shift_ms
         for act in project.acts:
             for sc in act.scenes:
                 for ln in sc.lines:
@@ -963,35 +929,23 @@ class AudioEngine:
                                     seen_tokens.add(id(tw))
         cut_duration_ms = total_ripple_ms
 
-        # 5. Limpa limites de seleção após o corte
         project.selection_start_ms = None
         project.selection_end_ms = None
-
-        # 6. Seleciona próxima palavra na fala
         if line.words:
             project.selected_word_id = line.words[0].id
             project.cursor_ms = line.words[0].start_ms
 
         self.invalidate_mix_cache()
-
-        if is_selection_cut:
-            spoken = (
-                f"Seleção de intervalo cortada no cruzamento por zero com micro-crossfade de 5ms. "
-                f"Ripple aplicado: história recuou {cut_duration_ms} milissegundos em sincronia."
-            )
-        else:
-            spoken = (
-                f"Palavra '{removed_text}' cortada com Zero-Crossing e micro-crossfade de 5ms. "
-                f"Ripple aplicado: história e efeitos ancorados recuaram {cut_duration_ms} milissegundos em sincronia."
-            )
-
+        spoken = (
+            f"Seleção de intervalo cortada no cruzamento por zero com micro-crossfade de 5ms. "
+            f"Ripple aplicado: história recuou {cut_duration_ms} milissegundos em sincronia."
+            if is_selection_cut
+            else f"Palavra '{removed_text}' cortada com Zero-Crossing e micro-crossfade de 5ms. "
+                 f"Ripple aplicado: história e efeitos ancorados recuaram {cut_duration_ms} milissegundos em sincronia."
+        )
         return {
-            "ok": True,
-            "removed_word": removed_text,
-            "ripple_shift_ms": cut_duration_ms,
-            "line_id": line.id,
-            "line_end_ms": line.end_ms,
-            "spoken": spoken,
+            "ok": True, "removed_word": removed_text, "ripple_shift_ms": cut_duration_ms,
+            "line_id": line.id, "line_end_ms": line.end_ms, "spoken": spoken,
         }
 
     def batch_cleanup(
@@ -1037,162 +991,150 @@ class AudioEngine:
         timestamp_base = int(time.time() * 1000)
 
         for sc, ln in target_lines:
-            if not ln.audio_path:
-                continue
+            tracks = [t for t in ln.voice_tracks if t.enabled] if getattr(ln, "voice_tracks", None) else []
+            if getattr(ln, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE") and getattr(ln, "voice_tracks", None):
+                tracks = [ln.get_active_track() or ln.voice_tracks[0]]
+            elif not tracks and getattr(ln, "voice_tracks", None):
+                tracks = [ln.get_active_track() or ln.voice_tracks[0]]
 
-            raw_sig = self._load_wav_cached(ln.audio_path)
-            if raw_sig is None and Path(ln.audio_path).exists():
-                try:
-                    sig, _ = sf.read(ln.audio_path, dtype="float32", always_2d=True)
-                    raw_sig = sig[:, :2].astype(np.float32)
-                    self._wav_ram_cache[ln.audio_path] = raw_sig
-                except Exception:
-                    raw_sig = None
+            units: List[Tuple[Optional[VoiceTrack], str, bool]] = []
+            for ti, trk in enumerate(tracks):
+                t_path = trk.audio_file_path or getattr(trk, "audio_path", None) or ln.audio_path or ""
+                is_prim = (trk.id == getattr(ln, "active_track_id", None)) or (ti == 0 and not any(x.id == getattr(ln, "active_track_id", None) for x in tracks))
+                if t_path:
+                    units.append((trk, t_path, is_prim))
+            if not units and ln.audio_path:
+                units.append((None, ln.audio_path, True))
 
-            if raw_sig is None or raw_sig.shape[0] < 64:
-                continue
+            any_line_modified = False
+            for trk, src_path, is_primary in units:
+                raw_sig = self._load_wav_cached(src_path)
+                if raw_sig is None or raw_sig.shape[0] < 64:
+                    continue
+                audio = raw_sig.copy()
+                unit_modified = False
 
-            audio = raw_sig.copy()
-            line_modified = False
-
-            if is_breath_act:
-                # 1. Atenuação de Respirações (-12dB com 10ms micro-crossfade)
-                # Garante marcadores atualizados para a fala
-                markers = self.dsp.analyze_semantic_xray(audio, ln.id, line_offset_ms=0)
-                breath_markers = [m for m in markers if m.event_type == AcousticEventType.BREATH]
-                if not breath_markers and ln.acoustic_markers:
-                    for am in ln.acoustic_markers:
-                        if am.event_type == AcousticEventType.BREATH:
-                            # Converte tempo de timeline para relativo ao arquivo de áudio da fala
-                            rel_s = max(0, am.start_ms - ln.start_ms)
-                            rel_e = min(int((audio.shape[0] / float(self.sr)) * 1000.0), am.end_ms - ln.start_ms)
-                            if rel_e > rel_s:
-                                breath_markers.append(am.model_copy(update={"start_ms": rel_s, "end_ms": rel_e}))
-
-                if breath_markers:
-                    gain_lin = 10.0 ** (attenuation_db / 20.0)
-                    fade_len = max(8, int(self.sr * 0.010))  # 10ms
-
-                    for bm in breath_markers:
-                        s_samp = max(0, min(audio.shape[0] - 1, int(self.sr * (bm.start_ms / 1000.0))))
-                        e_samp = max(s_samp + 1, min(audio.shape[0], int(self.sr * (bm.end_ms / 1000.0))))
-                        dur_samp = e_samp - s_samp
-                        if dur_samp < 4:
-                            continue
-
-                        f_in = min(fade_len, dur_samp // 2)
-                        f_out = min(fade_len, dur_samp // 2)
-
-                        if f_in > 0:
-                            ramp_down = np.linspace(1.0, gain_lin, f_in, dtype=np.float32)[:, None]
-                            audio[s_samp : s_samp + f_in] *= ramp_down
-                        if s_samp + f_in < e_samp - f_out:
-                            audio[s_samp + f_in : e_samp - f_out] *= gain_lin
-                        if f_out > 0:
-                            ramp_up = np.linspace(gain_lin, 1.0, f_out, dtype=np.float32)[:, None]
-                            audio[e_samp - f_out : e_samp] *= ramp_up
-
-                        line_modified = True
-
-                    # Atualiza os marcadores acústicos na fala após a atenuação
-                    for m in ln.acoustic_markers:
-                        if m.event_type == AcousticEventType.BREATH:
-                            m.peak_db = round(m.peak_db + attenuation_db, 1)
-
-            elif is_pause_act:
-                # 2. Encurtamento de Pausas Longas (> max_pause_ms, ex: 0.4s)
-                markers = self.dsp.analyze_semantic_xray(audio, ln.id, line_offset_ms=0)
-                pause_markers = [
-                    m for m in markers
-                    if m.event_type == AcousticEventType.LONG_PAUSE and (m.end_ms - m.start_ms) > max_pause_ms
-                ]
-                if not pause_markers and ln.acoustic_markers:
-                    for am in ln.acoustic_markers:
-                        if am.event_type == AcousticEventType.LONG_PAUSE:
-                            rel_s = max(0, am.start_ms - ln.start_ms)
-                            rel_e = min(int((audio.shape[0] / float(self.sr)) * 1000.0), am.end_ms - ln.start_ms)
-                            if (rel_e - rel_s) > max_pause_ms:
-                                pause_markers.append(am.model_copy(update={"start_ms": rel_s, "end_ms": rel_e}))
-
-                # Processa do final para o início para não invalidar offsets anteriores
-                pause_markers.sort(key=lambda m: m.start_ms, reverse=True)
-
-                total_cut_ms = 0
-                for pm in pause_markers:
-                    dur_ms = pm.end_ms - pm.start_ms
-                    excess_ms = dur_ms - int(max_pause_ms)
-                    if excess_ms <= 40:
-                        continue
-
-                    cut_s_ms = pm.start_ms + int(max_pause_ms / 2)
-                    cut_e_ms = cut_s_ms + excess_ms
-
-                    s_samp = max(0, int(self.sr * (cut_s_ms / 1000.0)))
-                    e_samp = min(audio.shape[0], int(self.sr * (cut_e_ms / 1000.0)))
-
-                    s_zc = self.dsp.find_nearest_zero_crossing(audio, s_samp, search_window_ms=10)
-                    e_zc = self.dsp.find_nearest_zero_crossing(audio, e_samp, search_window_ms=10)
-
-                    if e_zc > s_zc and e_zc < audio.shape[0]:
-                        pre = audio[:s_zc]
-                        post = audio[e_zc:]
-                        m_len = min(int(self.sr * 0.010), min(pre.shape[0], post.shape[0]))
-                        if m_len > 0:
-                            xfade_out = np.linspace(1.0, 0.0, m_len, dtype=np.float32)[:, None]
-                            xfade_in = np.linspace(0.0, 1.0, m_len, dtype=np.float32)[:, None]
-                            spliced = np.vstack([pre[:-m_len], pre[-m_len:] * xfade_out + post[:m_len] * xfade_in, post[m_len:]])
-                        else:
-                            spliced = np.vstack([pre, post])
-
-                        actual_cut_ms = int(((audio.shape[0] - spliced.shape[0]) / float(self.sr)) * 1000.0)
-                        if actual_cut_ms > 0:
-                            audio = spliced
-                            total_cut_ms += actual_cut_ms
-                            line_modified = True
-
-                            # Ripple intra-fala: desloca palavras e marcadores localizados após o corte
-                            cut_timeline_ms = ln.start_ms + cut_s_ms
-                            for w in ln.words:
-                                if w.start_ms >= cut_timeline_ms:
-                                    w.start_ms = max(ln.start_ms, w.start_ms - actual_cut_ms)
-                                    w.end_ms = max(w.start_ms + 40, w.end_ms - actual_cut_ms)
+                if is_breath_act:
+                    markers = self.dsp.analyze_semantic_xray(audio, ln.id, line_offset_ms=0)
+                    breath_markers = [m for m in markers if m.event_type == AcousticEventType.BREATH]
+                    if not breath_markers and ln.acoustic_markers:
+                        for am in ln.acoustic_markers:
+                            if am.event_type == AcousticEventType.BREATH:
+                                rel_s = max(0, am.start_ms - ln.start_ms)
+                                rel_e = min(int((audio.shape[0] / float(self.sr)) * 1000.0), am.end_ms - ln.start_ms)
+                                if rel_e > rel_s:
+                                    breath_markers.append(am.model_copy(update={"start_ms": rel_s, "end_ms": rel_e}))
+                    if breath_markers:
+                        gain_lin = 10.0 ** (attenuation_db / 20.0)
+                        fade_len = max(8, int(self.sr * 0.010))
+                        for bm in breath_markers:
+                            s_samp = max(0, min(audio.shape[0] - 1, int(self.sr * (bm.start_ms / 1000.0))))
+                            e_samp = max(s_samp + 1, min(audio.shape[0], int(self.sr * (bm.end_ms / 1000.0))))
+                            dur_samp = e_samp - s_samp
+                            if dur_samp < 4:
+                                continue
+                            f_in, f_out = min(fade_len, dur_samp // 2), min(fade_len, dur_samp // 2)
+                            if f_in > 0:
+                                audio[s_samp : s_samp + f_in] *= np.linspace(1.0, gain_lin, f_in, dtype=np.float32)[:, None]
+                            if s_samp + f_in < e_samp - f_out:
+                                audio[s_samp + f_in : e_samp - f_out] *= gain_lin
+                            if f_out > 0:
+                                audio[e_samp - f_out : e_samp] *= np.linspace(gain_lin, 1.0, f_out, dtype=np.float32)[:, None]
+                            unit_modified = True
+                        if is_primary:
                             for m in ln.acoustic_markers:
-                                if m.start_ms >= cut_timeline_ms:
-                                    m.start_ms = max(ln.start_ms, m.start_ms - actual_cut_ms)
-                                    m.end_ms = max(m.start_ms + 20, m.end_ms - actual_cut_ms)
+                                if m.event_type == AcousticEventType.BREATH:
+                                    m.peak_db = round(m.peak_db + attenuation_db, 1)
 
-                            ln.end_ms = max(ln.start_ms + 100, ln.end_ms - actual_cut_ms)
+                elif is_pause_act:
+                    markers = self.dsp.analyze_semantic_xray(audio, ln.id, line_offset_ms=0)
+                    pause_markers = [
+                        m for m in markers
+                        if m.event_type == AcousticEventType.LONG_PAUSE and (m.end_ms - m.start_ms) > max_pause_ms
+                    ]
+                    if not pause_markers and ln.acoustic_markers:
+                        for am in ln.acoustic_markers:
+                            if am.event_type == AcousticEventType.LONG_PAUSE:
+                                rel_s = max(0, am.start_ms - ln.start_ms)
+                                rel_e = min(int((audio.shape[0] / float(self.sr)) * 1000.0), am.end_ms - ln.start_ms)
+                                if (rel_e - rel_s) > max_pause_ms:
+                                    pause_markers.append(am.model_copy(update={"start_ms": rel_s, "end_ms": rel_e}))
+                    pause_markers.sort(key=lambda m: m.start_ms, reverse=True)
+                    for pm in pause_markers:
+                        excess_ms = (pm.end_ms - pm.start_ms) - int(max_pause_ms)
+                        if excess_ms <= 40:
+                            continue
+                        cut_s_ms = pm.start_ms + int(max_pause_ms / 2)
+                        cut_e_ms = cut_s_ms + excess_ms
+                        s_zc = self.dsp.find_nearest_zero_crossing(audio, max(0, int(self.sr * (cut_s_ms / 1000.0))), search_window_ms=10)
+                        e_zc = self.dsp.find_nearest_zero_crossing(audio, min(audio.shape[0], int(self.sr * (cut_e_ms / 1000.0))), search_window_ms=10)
+                        if e_zc > s_zc and e_zc < audio.shape[0]:
+                            pre, post = audio[:s_zc], audio[e_zc:]
+                            m_len = min(int(self.sr * 0.010), min(pre.shape[0], post.shape[0]))
+                            if m_len > 0:
+                                xf_out = np.linspace(1.0, 0.0, m_len, dtype=np.float32)[:, None]
+                                xf_in = np.linspace(0.0, 1.0, m_len, dtype=np.float32)[:, None]
+                                spliced = np.vstack([pre[:-m_len], pre[-m_len:] * xf_out + post[:m_len] * xf_in, post[m_len:]])
+                            else:
+                                spliced = np.vstack([pre, post])
+                            actual_cut_ms = int(((audio.shape[0] - spliced.shape[0]) / float(self.sr)) * 1000.0)
+                            if actual_cut_ms > 0:
+                                audio = spliced
+                                unit_modified = True
+                                cut_timeline_ms = ln.start_ms + cut_s_ms
+                                if trk is not None and getattr(trk, "words", None):
+                                    for tw in trk.words:
+                                        if tw.start_ms >= cut_timeline_ms:
+                                            tw.start_ms = max(ln.start_ms, tw.start_ms - actual_cut_ms)
+                                            tw.end_ms = max(tw.start_ms + 40, tw.end_ms - actual_cut_ms)
+                                if is_primary:
+                                    seen_intra: set[int] = {id(tw) for tw in (getattr(trk, "words", None) or [])} if trk else set()
+                                    for w in ln.words:
+                                        if id(w) not in seen_intra and w.start_ms >= cut_timeline_ms:
+                                            w.start_ms = max(ln.start_ms, w.start_ms - actual_cut_ms)
+                                            w.end_ms = max(w.start_ms + 40, w.end_ms - actual_cut_ms)
+                                    for m in ln.acoustic_markers:
+                                        if m.start_ms >= cut_timeline_ms:
+                                            m.start_ms = max(ln.start_ms, m.start_ms - actual_cut_ms)
+                                            m.end_ms = max(m.start_ms + 20, m.end_ms - actual_cut_ms)
+                                    ln.end_ms = max(ln.start_ms + 100, ln.end_ms - actual_cut_ms)
+                                    for a in project.acts:
+                                        for s in a.scenes:
+                                            for l in s.lines:
+                                                if l.id != ln.id and l.start_ms > ln.start_ms:
+                                                    l.start_ms = max(0, l.start_ms - actual_cut_ms)
+                                                    l.end_ms = max(l.start_ms + 50, l.end_ms - actual_cut_ms)
+                                                    seen_tokens: set[int] = set()
+                                                    for w in l.words:
+                                                        if id(w) not in seen_tokens:
+                                                            w.start_ms = max(0, w.start_ms - actual_cut_ms)
+                                                            w.end_ms = max(w.start_ms + 40, w.end_ms - actual_cut_ms)
+                                                            seen_tokens.add(id(w))
+                                                    for o_trk in getattr(l, "voice_tracks", []) or []:
+                                                        for tw in getattr(o_trk, "words", []) or []:
+                                                            if id(tw) not in seen_tokens:
+                                                                tw.start_ms = max(0, tw.start_ms - actual_cut_ms)
+                                                                tw.end_ms = max(tw.start_ms + 40, tw.end_ms - actual_cut_ms)
+                                                                seen_tokens.add(id(tw))
+                                                    for m in l.acoustic_markers:
+                                                        m.start_ms = max(0, m.start_ms - actual_cut_ms)
+                                                        m.end_ms = max(m.start_ms + 20, m.end_ms - actual_cut_ms)
 
-                            # Ripple nas falas e palavras subsequentes na história
-                            for a in project.acts:
-                                for s in a.scenes:
-                                    for l in s.lines:
-                                        if l.id != ln.id and l.start_ms > ln.start_ms:
-                                            l.start_ms = max(0, l.start_ms - actual_cut_ms)
-                                            l.end_ms = max(l.start_ms + 50, l.end_ms - actual_cut_ms)
-                                            seen_tokens: set[int] = set()
-                                            for w in l.words:
-                                                if id(w) not in seen_tokens:
-                                                    w.start_ms = max(0, w.start_ms - actual_cut_ms)
-                                                    w.end_ms = max(w.start_ms + 40, w.end_ms - actual_cut_ms)
-                                                    seen_tokens.add(id(w))
-                                            for trk in getattr(l, "voice_tracks", []) or []:
-                                                for tw in getattr(trk, "words", []) or []:
-                                                    if id(tw) not in seen_tokens:
-                                                        tw.start_ms = max(0, tw.start_ms - actual_cut_ms)
-                                                        tw.end_ms = max(tw.start_ms + 40, tw.end_ms - actual_cut_ms)
-                                                        seen_tokens.add(id(tw))
-                                            for m in l.acoustic_markers:
-                                                m.start_ms = max(0, m.start_ms - actual_cut_ms)
-                                                m.end_ms = max(m.start_ms + 20, m.end_ms - actual_cut_ms)
-
-            if line_modified:
-                # Salva áudio em assets/audio/take_<id>_<timestamp>.wav com line.cache_hash = None
-                dest_file = audio_dir / f"take_{ln.id}_{timestamp_base}_{modified_count}.wav"
-                sf.write(str(dest_file), audio, self.sr)
-                self._wav_ram_cache[str(dest_file)] = audio
-                ln.audio_path = str(dest_file)
-                ln.cache_hash = None
+                if unit_modified:
+                    suffix = f"_{trk.id}" if trk is not None else ""
+                    dest_file = audio_dir / f"take_{ln.id}{suffix}_{timestamp_base}_{modified_count}.wav"
+                    sf.write(str(dest_file), audio, self.sr)
+                    self._wav_ram_cache[str(dest_file)] = audio
+                    if trk is not None:
+                        trk.audio_file_path = str(dest_file)
+                        trk.audio_path = str(dest_file)
+                        trk.cache_hash = None
+                        trk.duration_ms = max(50, int((audio.shape[0] / float(self.sr)) * 1000.0))
+                    if is_primary:
+                        ln.audio_path = str(dest_file)
+                        ln.cache_hash = None
+                    any_line_modified = True
+            if any_line_modified:
                 modified_count += 1
 
         self.invalidate_mix_cache()
@@ -1213,40 +1155,45 @@ class AudioEngine:
             "project": project.model_dump(),
         }
 
+    def _apply_line_hygiene(self, project: ProjectModel, line: DialogueLine, audio: np.ndarray, words: List[WordToken], speaker: str) -> np.ndarray:
+        spk_k = (speaker or line.speaker or "").strip().upper()
+        cast_prof = project.voice_cast[spk_k].voice_profile if spk_k in project.voice_cast else None
+        eff_mode = resolve_effective_hygiene_mode(
+            getattr(line, "hygiene_mode", "INHERIT"),
+            cast_prof,
+            getattr(project.settings, "default_hygiene_mode", "SMOOTH"),
+        )
+        auto_rt = bool(getattr(project.settings, "auto_room_tone_enabled", True))
+        return apply_realtime_dialogue_hygiene(audio, self.sr, words, line.start_ms, eff_mode, auto_room_tone=auto_rt)
+
+    def _apply_event_elastic_automation(self, project: ProjectModel, evt: AnchoredEvent, sig: np.ndarray, ev_start_ms: int, ev_end_ms: int) -> np.ndarray:
+        if not getattr(evt, "automation_keyframes", None):
+            return sig
+        w_map = {w.id: int(w.start_ms) for a in project.acts for s in a.scenes for ln in s.lines for w in (ln.words or [])}
+        l_map = {ln.id: int(ln.start_ms) for a in project.acts for s in a.scenes for ln in s.lines}
+        resolved = resolve_event_keyframes_ms(evt, w_map, l_map, ev_start_ms, ev_end_ms)
+        return apply_elastic_automation_to_signal(sig, self.sr, evt.gain_db, evt.pan, getattr(evt, "pan_end", None), resolved)
+
     def precompose_line_monitoring_buffer(
         self,
         project: ProjectModel,
         line: DialogueLine,
     ) -> np.ndarray:
-        """
-        Pré-compõe as faixas de voz ativas da fala em um buffer estéreo float32
-        para monitoração simultânea (full-duplex) durante o overdub.
-        """
-        tracks_to_render = (
-            [t for t in line.voice_tracks if t.enabled]
-            if getattr(line, "voice_tracks", None)
-            else []
-        )
+        """Pré-compõe faixas de voz ativas da fala em buffer estéreo float32 respeitando voice_cast."""
+        tracks_to_render = [t for t in line.voice_tracks if t.enabled] if getattr(line, "voice_tracks", None) else []
         if getattr(line, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE") and tracks_to_render:
             active_id = getattr(line, "active_track_id", None)
-            matched = [t for t in tracks_to_render if t.id == active_id]
-            tracks_to_render = matched[:1] if matched else tracks_to_render[:1]
+            tracks_to_render = [t for t in tracks_to_render if t.id == active_id][:1] or tracks_to_render[:1]
         if not tracks_to_render and line.audio_path:
-            raw_v = self._load_wav_cached(line.audio_path)
-            if raw_v is not None and raw_v.shape[0] > 0:
-                raw_v = np.nan_to_num(raw_v, copy=False, nan=0.0, posinf=0.98, neginf=-0.98).astype(np.float32)
-                return self.painter.apply_spatial_preset(raw_v, line.spatial_preset, line.pan, line.gain_db)
-            return np.zeros((0, 2), dtype=np.float32)
+            res_u = process_voice_unit_signal(self, project, line, None, 0, 1, apply_hygiene=False)
+            return res_u[0] if res_u is not None else np.zeros((0, 2), dtype=np.float32)
 
         max_track_samples = 0
         track_buffers: List[Tuple[np.ndarray, int]] = []
-        for track in tracks_to_render:
-            track_audio = track.audio_file_path or getattr(track, "audio_path", None) or ""
-            raw_t = self._load_wav_cached(track_audio)
-            if raw_t is not None and raw_t.shape[0] > 0:
-                raw_t = np.nan_to_num(raw_t, copy=False, nan=0.0, posinf=0.98, neginf=-0.98).astype(np.float32)
-                preset = track.spatial_preset or line.spatial_preset
-                t_sig = self.painter.apply_spatial_preset(raw_t, preset, track.pan, getattr(track, "gain_db", 0.0))
+        for trk_idx, track in enumerate(tracks_to_render):
+            res_u = process_voice_unit_signal(self, project, line, track, trk_idx, len(tracks_to_render), apply_hygiene=False)
+            if res_u is not None:
+                t_sig, _, _ = res_u
                 offset_ms = getattr(track, "time_offset_ms", getattr(track, "offset_ms", 0)) or 0
                 offset_samp = max(0, int(self.sr * (offset_ms / 1000.0)))
                 max_track_samples = max(max_track_samples, offset_samp + t_sig.shape[0])
@@ -1254,31 +1201,15 @@ class AudioEngine:
 
         if max_track_samples <= 0:
             return np.zeros((0, 2), dtype=np.float32)
-
         composite = np.zeros((max_track_samples, 2), dtype=np.float32)
         for t_sig, offset_samp in track_buffers:
             n_c = min(max_track_samples - offset_samp, t_sig.shape[0])
             if n_c > 0:
                 composite[offset_samp : offset_samp + n_c] += t_sig[:n_c]
-
-        composite = np.clip(
-            np.nan_to_num(composite, copy=False, nan=0.0, posinf=0.98, neginf=-0.98),
-            -0.98,
-            0.98,
-        )
-
+        composite = np.clip(np.nan_to_num(composite, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
         if StemLayer.VOICES in project.stems and project.stems[StemLayer.VOICES].fx_chain:
-            composite, _ = self.vst_host.process_chain_with_auto_gain(
-                composite, project.stems[StemLayer.VOICES].fx_chain
-            )
-
-        composite = np.clip(
-            np.nan_to_num(composite, copy=False, nan=0.0, posinf=0.98, neginf=-0.98),
-            -0.98,
-            0.98,
-        )
-
-        return composite
+            composite, _ = self.vst_host.process_chain_with_auto_gain(composite, project.stems[StemLayer.VOICES].fx_chain)
+        return np.clip(np.nan_to_num(composite, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98).astype(np.float32)
 
     def start_recording(
         self,
@@ -1403,8 +1334,8 @@ class AudioEngine:
                 try:
                     self._recording_stream.stop()
                     self._recording_stream.close()
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _ = _exc
                 self._recording_stream = None
 
             frames = list(self._recording_frames)
@@ -1602,16 +1533,15 @@ class AudioEngine:
 
         try:
             sig, in_sr = sf.read(str(src), dtype="float32", always_2d=True)
-            if sig.ndim == 1:
-                stereo = np.column_stack([sig, sig]).astype(np.float32)
-            elif sig.shape[1] == 1:
-                stereo = np.column_stack([sig[:, 0], sig[:, 0]]).astype(np.float32)
-            else:
-                stereo = sig[:, :2].astype(np.float32)
-
+            stereo = ensure_stereo_f32(sig)
             if in_sr != self.sr and in_sr > 0 and stereo.shape[0] > 0:
-                target_samples = max(1, int(round(stereo.shape[0] * (float(self.sr) / float(in_sr)))))
-                stereo = signal.resample(stereo, target_samples, axis=0).astype(np.float32)
+                g = math.gcd(int(self.sr), int(in_sr))
+                up, down = int(self.sr) // g, int(in_sr) // g
+                if max(up, down) > 2048:
+                    frac = Fraction(int(self.sr), int(in_sr)).limit_denominator(1024)
+                    up, down = frac.numerator, frac.denominator
+                if up != down:
+                    stereo = signal.resample_poly(stereo, up, down, axis=0).astype(np.float32)
 
             stereo = np.nan_to_num(stereo, copy=False, nan=0.0, posinf=0.98, neginf=-0.98)
             stereo = np.clip(stereo, -0.98, 0.98).astype(np.float32)
@@ -2073,6 +2003,11 @@ class AudioEngine:
                 layer=target_evt.layer,
                 spatial_preset=target_evt.spatial_preset,
                 gain_db=target_evt.gain_db,
+                pan=target_evt.pan,
+                pan_end=getattr(target_evt, "pan_end", None),
+                loop_scene=target_evt.loop_scene,
+                fx_chain=target_evt.fx_chain,
+                event=target_evt,
             )
 
         pan_pct = int(round(target_evt.pan * 100))
@@ -2326,6 +2261,11 @@ class AudioEngine:
         layer: StemLayer = StemLayer.SFX,
         spatial_preset: SpatialPreset = SpatialPreset.CENTER_CLOSE,
         gain_db: float = -2.0,
+        pan: float = 0.0,
+        loop_scene: Optional[bool] = None,
+        fx_chain: Optional[List[PluginInstance]] = None,
+        pan_end: Optional[float] = None,
+        event: Optional[AnchoredEvent] = None,
     ) -> Dict[str, Any]:
         """
         Audition in Place:
@@ -2338,6 +2278,16 @@ class AudioEngine:
         is_bg_layer = layer in (StemLayer.AMBIENCE, StemLayer.MUSIC)
         sync_ms = 0 if (is_bg_layer or eff_offset_ms != 0) else int(candidate_sfx.get("sync_point_ms", 0))
 
+        v_audio: Optional[np.ndarray] = None
+        if line is not None:
+            has_enabled_tracks = any(t.enabled for t in (getattr(line, "voice_tracks", None) or []))
+            if has_enabled_tracks:
+                comp_v = self.precompose_line_monitoring_buffer(project, line)
+                if comp_v.shape[0] > 0:
+                    v_audio = comp_v
+            if v_audio is None and line.audio_path:
+                v_audio = self._load_wav_cached(line.audio_path)
+
         if eff_offset_ms < 0:
             # Pré-escuta com antecedência (pré-roll antes da fala/palavra):
             # toca a entrada do fundo e em seguida a entrada da voz com Auto-Ducking
@@ -2348,24 +2298,30 @@ class AudioEngine:
             bg_bus = np.zeros((dur_samples, 2), dtype=np.float32)
             voice_entry_sample = int(self.sr * (pre_roll_ms / 1000.0))
 
-            if line and line.audio_path:
-                v_audio = self._load_wav_cached(line.audio_path)
-                if v_audio is not None:
-                    word_offset_ms = max(0, (word.start_ms if word else 0) - line.start_ms)
-                    word_sample_in_line = int(self.sr * (word_offset_ms / 1000.0))
-                    v_slice = v_audio[word_sample_in_line:, :2]
-                    n_v = min(dur_samples - voice_entry_sample, v_slice.shape[0])
-                    if n_v > 0:
-                        v_bus[voice_entry_sample : voice_entry_sample + n_v] = v_slice[:n_v] * 0.85
+            if line and v_audio is not None:
+                word_offset_ms = max(0, (word.start_ms if word else 0) - line.start_ms)
+                word_sample_in_line = int(self.sr * (word_offset_ms / 1000.0))
+                v_slice = v_audio[word_sample_in_line:, :2]
+                n_v = min(dur_samples - voice_entry_sample, v_slice.shape[0])
+                if n_v > 0:
+                    v_bus[voice_entry_sample : voice_entry_sample + n_v] = v_slice[:n_v] * 0.85
 
             sfx_path = candidate_sfx.get("file_path", "")
             s_audio = self._load_wav_cached(sfx_path)
             if s_audio is not None and s_audio.shape[0] > 0:
                 s_sig = s_audio[:, :2].copy()
-                if is_bg_layer and s_sig.shape[0] < dur_samples:
-                    reps = (dur_samples // s_sig.shape[0]) + 1
-                    s_sig = np.tile(s_sig, (reps, 1))[:dur_samples]
-                s_sig = self.painter.apply_spatial_preset(s_sig, spatial_preset, 0.0, gain_db)
+                use_loop = bool(is_bg_layer if loop_scene is None else loop_scene)
+                if use_loop and s_sig.shape[0] < dur_samples:
+                    s_sig = render_seamless_loop(s_sig, dur_samples, sample_rate=self.sr, crossfade_ms=200)
+                if fx_chain:
+                    res_fx = self.vst_host.process_chain_with_auto_gain(s_sig, fx_chain)
+                    s_sig = res_fx[0] if isinstance(res_fx, tuple) else res_fx
+                s_sig = self.painter.apply_spatial_preset(
+                    s_sig, spatial_preset, float(pan or 0.0), gain_db, pan_end=pan_end
+                )
+                if event is not None and getattr(event, "automation_keyframes", None):
+                    sig_dur_ms = int((s_sig.shape[0] / float(self.sr)) * 1000.0)
+                    s_sig = self._apply_event_elastic_automation(project, event, s_sig, 0, sig_dur_ms)
                 n_s = min(dur_samples, s_sig.shape[0])
                 if n_s > 0:
                     bg_bus[:n_s] = s_sig[:n_s]
@@ -2396,29 +2352,41 @@ class AudioEngine:
         anchor_sample = int(self.sr * 0.7)
 
         # Carrega voz da fala do cache em RAM alinhando a palavra alvo exatamente em 0.7s (anchor_sample)
-        if line and line.audio_path:
-            v_audio = self._load_wav_cached(line.audio_path)
-            if v_audio is not None:
-                word_offset_ms = max(0, (word.start_ms if word else 0) - line.start_ms)
-                word_sample_in_line = int(self.sr * (word_offset_ms / 1000.0))
-                voice_insert_start = max(0, anchor_sample - word_sample_in_line)
-                voice_slice_start = max(0, word_sample_in_line - anchor_sample)
-                voice_slice_len = min(dur_samples - voice_insert_start, v_audio.shape[0] - voice_slice_start)
-                if voice_slice_len > 0:
-                    mix[voice_insert_start : voice_insert_start + voice_slice_len] += (
-                        v_audio[voice_slice_start : voice_slice_start + voice_slice_len, :2] * 0.8
-                    )
+        if line and v_audio is not None:
+            word_offset_ms = max(0, (word.start_ms if word else 0) - line.start_ms)
+            word_sample_in_line = int(self.sr * (word_offset_ms / 1000.0))
+            voice_insert_start = max(0, anchor_sample - word_sample_in_line)
+            voice_slice_start = max(0, word_sample_in_line - anchor_sample)
+            voice_slice_len = min(dur_samples - voice_insert_start, v_audio.shape[0] - voice_slice_start)
+            if voice_slice_len > 0:
+                mix[voice_insert_start : voice_insert_start + voice_slice_len] += (
+                    v_audio[voice_slice_start : voice_slice_start + voice_slice_len, :2] * 0.8
+                )
 
         # Carrega candidato SFX do cache em RAM alinhando o pico em 0.7s da janela de pré-escuta
         sfx_path = candidate_sfx.get("file_path", "")
         s_audio = self._load_wav_cached(sfx_path)
-        if s_audio is not None:
+        if s_audio is not None and s_audio.shape[0] > 0:
             sync_sample = int(self.sr * (sync_ms / 1000.0))
             offset_sample = int(self.sr * (eff_offset_ms / 1000.0))
             insert_start = max(0, min(dur_samples, anchor_sample - sync_sample + offset_sample))
-            n_copy = min(dur_samples - insert_start, s_audio.shape[0])
+            s_sig = s_audio[:, :2].copy()
+            use_loop = bool(is_bg_layer if loop_scene is None else loop_scene)
+            avail = max(0, dur_samples - insert_start)
+            if use_loop and avail > 0 and s_sig.shape[0] < avail:
+                s_sig = render_seamless_loop(s_sig, avail, sample_rate=self.sr, crossfade_ms=200)
+            if fx_chain:
+                res_fx = self.vst_host.process_chain_with_auto_gain(s_sig, fx_chain)
+                s_sig = res_fx[0] if isinstance(res_fx, tuple) else res_fx
+            s_sig = self.painter.apply_spatial_preset(
+                s_sig, spatial_preset, float(pan or 0.0), gain_db, pan_end=pan_end
+            )
+            if event is not None and getattr(event, "automation_keyframes", None):
+                sig_dur_ms = int((s_sig.shape[0] / float(self.sr)) * 1000.0)
+                s_sig = self._apply_event_elastic_automation(project, event, s_sig, 0, sig_dur_ms)
+            n_copy = min(avail, s_sig.shape[0])
             if n_copy > 0:
-                mix[insert_start : insert_start + n_copy] += s_audio[:n_copy, :2] * 0.75
+                mix[insert_start : insert_start + n_copy] += s_sig[:n_copy, :2]
 
         self._play_buffer_nonblocking(mix)
         return {
@@ -2437,8 +2405,7 @@ class AudioEngine:
     def preview_cut_boundary_microloop(self, project: ProjectModel, word_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Tecla 'P' (Micro-Loop de Fronteira com Auto Zero-Crossing):
-        Toca os 150ms antes e 150ms depois do corte proposto para o usuário conferir se
-        a emenda ficou limpa e sem estalo antes de deletar.
+        Toca em loop os 150ms antes e 150ms depois do corte com micro-crossfade de 5ms.
         """
         _, line, word = self.find_word_by_id(project, word_id or project.selected_word_id)
         if not line or not word:
@@ -2447,7 +2414,7 @@ class AudioEngine:
         zero_sample = 0
         if line.audio_path:
             audio = self._load_wav_cached(line.audio_path)
-            if audio is not None:
+            if audio is not None and audio.shape[0] > 0:
                 rel_ms = max(0, word.start_ms - line.start_ms)
                 target_sample = int(self.sr * (rel_ms / 1000.0))
                 zero_sample = self.dsp.find_nearest_zero_crossing(audio, target_sample)
@@ -2456,279 +2423,288 @@ class AudioEngine:
                 post_end_sample = int(self.sr * (max(0, word.end_ms - line.start_ms) / 1000.0))
                 post_zero = self.dsp.find_nearest_zero_crossing(audio, post_end_sample)
                 post = audio[post_zero : min(audio.shape[0], post_zero + window)]
-                preview_buf = np.vstack([pre, post]) if (pre.size > 0 and post.size > 0) else audio[: window * 2]
-                self._play_buffer_nonblocking(preview_buf)
+                if pre.shape[0] > 0 and post.shape[0] > 0:
+                    xfade_l = max(8, int(self.sr * 0.005))
+                    if pre.shape[0] >= xfade_l and post.shape[0] >= xfade_l:
+                        f_out = np.linspace(1.0, 0.0, xfade_l, dtype=np.float32)[:, None]
+                        f_in = np.linspace(0.0, 1.0, xfade_l, dtype=np.float32)[:, None]
+                        preview_buf = np.vstack([pre[:-xfade_l], pre[-xfade_l:] * f_out + post[:xfade_l] * f_in, post[xfade_l:]])
+                    else:
+                        m_l = min(pre.shape[0], post.shape[0])
+                        f_out = np.linspace(1.0, 0.0, m_l, dtype=np.float32)[:, None]
+                        f_in = np.linspace(0.0, 1.0, m_l, dtype=np.float32)[:, None]
+                        preview_buf = np.vstack([pre[:-m_l], pre[-m_l:] * f_out + post[:m_l] * f_in, post[m_l:]])
+                else:
+                    preview_buf = audio[: window * 2]
+                if preview_buf.shape[0] > 32:
+                    preview_buf = self._apply_fade_edges_stereo(preview_buf, self.sr, fade_ms=2.0)
+                self._play_buffer_nonblocking(preview_buf, abs_start_ms=None, loop=True)
 
         return {
             "ok": True,
             "word": word.text,
             "zero_crossing_sample": zero_sample,
+            "loop": True,
+            "crossfade_ms": 5,
             "spoken": (
                 f"Micro-Loop de Fronteira para '{word.text}': corte alinhado no cruzamento por zero "
                 f"(amostra {zero_sample}, zero estalo)."
             ),
         }
 
-    def render_full_mix(self, project: ProjectModel, export_filename: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
-        """
-        Renderiza as 4 camadas (Vozes, SFX, Ambiência, Música) aplicando:
-        - Cache inteligente em RAM (retorna em < 1ms quando não houve mutação na timeline!)
-        - Ancoragem elástica por palavra + Sync Point
-        - Pintura Acústica (SpatialPainter)
-        - Cadeias de Plugins + Auto-Gain Match
-        - Spectral Auto-Ducking da Voz sobre Música e Ambiência
-        """
-        if (
-            not self._mix_dirty
-            and not export_filename
-            and self._cached_voice_bus is not None
-            and self._cached_bg_bus is not None
-            and self._cached_report is not None
-        ):
-            return self._cached_voice_bus.copy(), self._cached_bg_bus.copy(), dict(self._cached_report)
+    def _apply_project_master_stage(self, project: ProjectModel, mix_buf: np.ndarray) -> np.ndarray:
+        out = mix_buf
+        if getattr(project, "master_fx_chain", None):
+            res_m = self.vst_host.process_chain_with_auto_gain(out, project.master_fx_chain)
+            out = res_m[0] if isinstance(res_m, tuple) else res_m
+        raw_g = getattr(project.settings, "master_gain_db", None)
+        raw_c = getattr(project.settings, "master_ceiling_dbtp", None)
+        return apply_master_bus_stage(
+            out,
+            gain_db=0.0 if raw_g is None else float(raw_g),
+            ceiling_dbtp=-1.0 if raw_c is None else float(raw_c),
+            mono_check=bool(getattr(project.settings, "master_mono_check", False)),
+        )
 
-        self._sync_line_durations_and_prevent_overlap(project)
-
-        total_ms = 14000
-        for act in project.acts:
-            for scene in act.scenes:
-                for line in scene.lines:
-                    total_ms = max(total_ms, line.end_ms + 1000)
-
-        total_samples = int(self.sr * (total_ms / 1000.0))
-        voice_bus = np.zeros((total_samples, 2), dtype=np.float32)
-        sfx_bus = np.zeros((total_samples, 2), dtype=np.float32)
-        amb_bus = np.zeros((total_samples, 2), dtype=np.float32)
-        music_bus = np.zeros((total_samples, 2), dtype=np.float32)
-
-        for act in project.acts:
-            for scene in act.scenes:
-                # 1. Vozes (via RAM Cache com suporte a 1:N faixas e fallback legado)
-                for line in scene.lines:
-                    if getattr(line, "muted", False):
-                        continue
-                    tracks_to_render = (
-                        [t for t in line.voice_tracks if t.enabled]
-                        if getattr(line, "voice_tracks", None)
-                        else []
-                    )
-                    if getattr(line, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE") and tracks_to_render:
-                        active_id = getattr(line, "active_track_id", None)
-                        matched = [t for t in tracks_to_render if t.id == active_id]
-                        tracks_to_render = matched[:1] if matched else tracks_to_render[:1]
-                    if not tracks_to_render:
-                        raw_v = self._load_wav_cached(line.audio_path or "")
-                        if raw_v is not None and raw_v.shape[0] > 0:
-                            raw_v = np.nan_to_num(
-                                raw_v, copy=False, nan=0.0, posinf=0.98, neginf=-0.98
-                            ).astype(np.float32)
-                            line_chain = getattr(line, "fx_chain", None) or []
-                            if line_chain:
-                                res = self.vst_host.process_chain_with_auto_gain(raw_v, line_chain)
-                                raw_v = res[0] if isinstance(res, tuple) else res
-                            # Nível 2: Cadeia de Plugins do Personagem (VoiceCastMember.fx_chain)
-                            spk_v = (line.speaker or "").strip().upper()
-                            if spk_v and spk_v in project.voice_cast and project.voice_cast[spk_v].fx_chain:
-                                res_c = self.vst_host.process_chain_with_auto_gain(raw_v, project.voice_cast[spk_v].fx_chain)
-                                raw_v = res_c[0] if isinstance(res_c, tuple) else res_c
-                            v_sig = self.painter.apply_spatial_preset(
-                                raw_v, line.spatial_preset, line.pan, line.gain_db
-                            )
-                            s_idx = int(self.sr * (line.start_ms / 1000.0))
-                            n_copy = min(total_samples - s_idx, v_sig.shape[0])
-                            if n_copy > 0 and s_idx >= 0:
-                                voice_bus[s_idx : s_idx + n_copy] += v_sig[:n_copy]
-                    else:
-                        for track in tracks_to_render:
-                            track_audio = (
-                                track.audio_file_path
-                                or getattr(track, "audio_path", None)
-                                or ""
-                            )
-                            raw_t = self._load_wav_cached(track_audio)
-                            if raw_t is not None and raw_t.shape[0] > 0:
-                                raw_t = np.nan_to_num(
-                                    raw_t, copy=False, nan=0.0, posinf=0.98, neginf=-0.98
-                                ).astype(np.float32)
-                                track_chain = getattr(track, "fx_chain", None) or getattr(line, "fx_chain", None) or []
-                                if track_chain:
-                                    res = self.vst_host.process_chain_with_auto_gain(raw_t, track_chain)
-                                    raw_t = res[0] if isinstance(res, tuple) else res
-                                # Nível 2: Cadeia de Plugins do Personagem (VoiceCastMember.fx_chain)
-                                spk_t = (getattr(track, "speaker", None) or line.speaker or "").strip().upper()
-                                if spk_t and spk_t in project.voice_cast and project.voice_cast[spk_t].fx_chain:
-                                    res_ct = self.vst_host.process_chain_with_auto_gain(raw_t, project.voice_cast[spk_t].fx_chain)
-                                    raw_t = res_ct[0] if isinstance(res_ct, tuple) else res_ct
-                                preset = track.spatial_preset or line.spatial_preset
-                                gain_db = track.gain_db
-                                pan = track.pan
-                                t_sig = self.painter.apply_spatial_preset(
-                                    raw_t, preset, pan, gain_db
-                                )
-                                offset_ms = getattr(
-                                    track, "time_offset_ms", getattr(track, "offset_ms", 0)
-                                )
-                                t_start_ms = max(0, line.start_ms + offset_ms)
-                                s_idx = int(self.sr * (t_start_ms / 1000.0))
-                                n_copy = min(total_samples - s_idx, t_sig.shape[0])
-                                if n_copy > 0 and s_idx >= 0:
-                                    voice_bus[s_idx : s_idx + n_copy] += t_sig[:n_copy]
-
-                # 2. Eventos Ancorados (SFX, Ambiência, Música via RAM Cache)
-                for evt in scene.scene_events:
-                    if evt.muted or not evt.asset_path:
-                        continue
-                    raw_e = self._load_wav_cached(evt.asset_path)
-                    if raw_e is not None:
-                        e_sig = raw_e.copy()
-                        ev_start_ms, ev_end_ms = self.resolve_event_timeline_window(project, evt)
-                        target_len = int(self.sr * ((ev_end_ms - ev_start_ms) / 1000.0))
-                        if evt.loop_scene and e_sig.shape[0] < target_len and e_sig.shape[0] > 0:
-                            repeats = (target_len // e_sig.shape[0]) + 1
-                            e_sig = np.tile(e_sig, (repeats, 1))[:target_len]
-                        elif target_len > 0 and e_sig.shape[0] > target_len:
-                            # Clamping temporal cirúrgico pelo ponto de saída (end_anchor_word_id)
-                            e_sig = e_sig[:target_len]
-
-                        # Nível 1: Cadeia de Plugins do Evento Ancorado (AnchoredEvent.fx_chain)
-                        if getattr(evt, "fx_chain", None):
-                            res_ev = self.vst_host.process_chain_with_auto_gain(e_sig, evt.fx_chain)
-                            e_sig = res_ev[0] if isinstance(res_ev, tuple) else res_ev
-
-                        e_sig = self.painter.apply_spatial_preset(
-                            e_sig,
-                            evt.spatial_preset,
-                            evt.pan,
-                            evt.gain_db,
-                            pan_end=getattr(evt, "pan_end", None),
-                        )
-
-                        # 2.1 Envelopes de Fade In e Fade Out no Evento Ancorado (suavização cosseno sem estalo)
-                        e_len = e_sig.shape[0]
-                        fade_in_len = max(0, int(self.sr * (getattr(evt, "fade_in_ms", 20) / 1000.0)))
-                        fade_out_len = max(0, int(self.sr * (getattr(evt, "fade_out_ms", 80) / 1000.0)))
-                        if fade_in_len > 0 and e_len > 0:
-                            f_in = min(fade_in_len, e_len // 2)
-                            in_env = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f_in, dtype=np.float32)))
-                            e_sig[:f_in] *= in_env[:, None]
-                        if fade_out_len > 0 and e_len > 0:
-                            f_out = min(fade_out_len, e_len // 2)
-                            out_env = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_out, dtype=np.float32)))
-                            e_sig[-f_out:] *= out_env[:, None]
-
-                        # 2.2 Transição de Crossfade de Cena (scene.crossfade_ms) para Ambiência e Trilha
-                        scene_xfade_ms = getattr(scene, "crossfade_ms", 1200)
-                        if scene_xfade_ms > 0 and evt.layer in (StemLayer.AMBIENCE, StemLayer.MUSIC):
-                            cf_len = max(0, int(self.sr * (scene_xfade_ms / 1000.0)))
-                            if cf_len > 0 and e_len > cf_len:
-                                # Suaviza entrada (fade-in) no início da cena
-                                cf_in = min(cf_len, e_len // 3)
-                                cf_env_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, cf_in, dtype=np.float32)))
-                                e_sig[:cf_in] *= cf_env_in[:, None]
-                                # Suaviza saída (fade-out) na cauda da cena anterior que cruza para a próxima cena
-                                cf_out = min(cf_len, e_len // 3)
-                                cf_env_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, cf_out, dtype=np.float32)))
-                                e_sig[-cf_out:] *= cf_env_out[:, None]
-
-                        s_idx = int(self.sr * (ev_start_ms / 1000.0))
-                        n_copy = min(total_samples - s_idx, e_sig.shape[0])
-                        if n_copy > 0 and s_idx >= 0:
-                            if evt.layer == StemLayer.SFX:
-                                sfx_bus[s_idx : s_idx + n_copy] += e_sig[:n_copy]
-                            elif evt.layer == StemLayer.AMBIENCE:
-                                amb_bus[s_idx : s_idx + n_copy] += e_sig[:n_copy]
-                            elif evt.layer == StemLayer.MUSIC:
-                                music_bus[s_idx : s_idx + n_copy] += e_sig[:n_copy]
-
-        voice_bus = np.clip(np.nan_to_num(voice_bus, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
-
-        # Processa cadeias de plugins VST3/Nativos e Auto-Gain Match em cada camada
-        for layer, bus_arr in [
-            (StemLayer.VOICES, voice_bus),
-            (StemLayer.SFX, sfx_bus),
-            (StemLayer.AMBIENCE, amb_bus),
-            (StemLayer.MUSIC, music_bus),
-        ]:
+    def _apply_stems_and_ducking(
+        self,
+        project: ProjectModel,
+        voice_bus: np.ndarray,
+        sfx_bus: np.ndarray,
+        amb_bus: np.ndarray,
+        music_bus: np.ndarray,
+        sfx_sidechain_bus: np.ndarray,
+        max_sidechain_duck_db: float,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        for layer, bus_arr in [(StemLayer.VOICES, voice_bus), (StemLayer.SFX, sfx_bus), (StemLayer.AMBIENCE, amb_bus), (StemLayer.MUSIC, music_bus)]:
             if layer in project.stems and project.stems[layer].fx_chain:
-                bus_arr, _ = self.vst_host.process_chain_with_auto_gain(
-                    bus_arr, project.stems[layer].fx_chain
-                )
-                if layer == StemLayer.VOICES:
-                    voice_bus = bus_arr
-                elif layer == StemLayer.SFX:
-                    sfx_bus = bus_arr
-                elif layer == StemLayer.AMBIENCE:
-                    amb_bus = bus_arr
-                elif layer == StemLayer.MUSIC:
-                    music_bus = bus_arr
+                bus_arr, _ = self.vst_host.process_chain_with_auto_gain(bus_arr, project.stems[layer].fx_chain)
+                if layer == StemLayer.VOICES: voice_bus = bus_arr
+                elif layer == StemLayer.SFX: sfx_bus = bus_arr
+                elif layer == StemLayer.AMBIENCE: amb_bus = bus_arr
+                elif layer == StemLayer.MUSIC: music_bus = bus_arr
 
-        # Aplica Ganho, Pan, Mute e Solo de cada Camada (StemBusConfig: gain_db, pan, muted, solo)
         any_solo = any(bool(getattr(b, "solo", False)) for b in project.stems.values())
         voice_bus_for_ducking = voice_bus.copy()
         for layer, bus in project.stems.items():
-            is_silenced = bool(bus.muted) or (any_solo and not bool(getattr(bus, "solo", False)))
-            if is_silenced:
+            if bool(bus.muted) or (any_solo and not bool(getattr(bus, "solo", False))):
                 if layer == StemLayer.VOICES:
                     voice_bus *= 0.0
-                    if bus.muted:
-                        voice_bus_for_ducking *= 0.0
-                elif layer == StemLayer.SFX:
-                    sfx_bus *= 0.0
-                elif layer == StemLayer.AMBIENCE:
-                    amb_bus *= 0.0
-                elif layer == StemLayer.MUSIC:
-                    music_bus *= 0.0
+                    if bus.muted: voice_bus_for_ducking *= 0.0
+                elif layer == StemLayer.SFX: sfx_bus *= 0.0
+                elif layer == StemLayer.AMBIENCE: amb_bus *= 0.0
+                elif layer == StemLayer.MUSIC: music_bus *= 0.0
                 continue
+            if bus.gain_db != 0.0 or bus.pan != 0.0:
+                pan_weights = compute_stem_pan_weights(bus.gain_db, bus.pan)
+                if layer == StemLayer.SFX: sfx_bus *= pan_weights
+                elif layer == StemLayer.AMBIENCE: amb_bus *= pan_weights
+                elif layer == StemLayer.MUSIC: music_bus *= pan_weights
+                elif layer == StemLayer.VOICES:
+                    voice_bus *= pan_weights
+                    voice_bus_for_ducking *= pan_weights
 
-            gain_lin = 10.0 ** (bus.gain_db / 20.0)
-            pan = max(-1.0, min(1.0, bus.pan))
-            pan_l = math.cos((pan + 1.0) * math.pi / 4.0)
-            pan_r = math.sin((pan + 1.0) * math.pi / 4.0)
-            pan_weights = np.array([pan_l, pan_r], dtype=np.float32) * (gain_lin * math.sqrt(2.0))
-
-            if layer == StemLayer.SFX and (bus.gain_db != 0.0 or bus.pan != 0.0):
-                sfx_bus *= pan_weights
-            elif layer == StemLayer.AMBIENCE and (bus.gain_db != 0.0 or bus.pan != 0.0):
-                amb_bus *= pan_weights
-            elif layer == StemLayer.MUSIC and (bus.gain_db != 0.0 or bus.pan != 0.0):
-                music_bus *= pan_weights
-            elif layer == StemLayer.VOICES and (bus.gain_db != 0.0 or bus.pan != 0.0):
-                voice_bus *= pan_weights
-                voice_bus_for_ducking *= pan_weights
-
-        # Aplica Spectral Auto-Ducking na Ambiência e na Música guiado pela Voz (somente se houver áudio na camada)
         if StemLayer.AMBIENCE in project.stems and np.any(amb_bus):
-            amb_bus = self.painter.apply_spectral_auto_ducking(
-                amb_bus, voice_bus_for_ducking, project.stems[StemLayer.AMBIENCE].ducking
-            )
+            amb_bus = self.painter.apply_spectral_auto_ducking(amb_bus, voice_bus_for_ducking, project.stems[StemLayer.AMBIENCE].ducking)
         if StemLayer.MUSIC in project.stems and np.any(music_bus):
-            music_bus = self.painter.apply_spectral_auto_ducking(
-                music_bus, voice_bus_for_ducking, project.stems[StemLayer.MUSIC].ducking
-            )
+            music_bus = self.painter.apply_spectral_auto_ducking(music_bus, voice_bus_for_ducking, project.stems[StemLayer.MUSIC].ducking)
+        if max_sidechain_duck_db < -0.1 and np.any(sfx_sidechain_bus):
+            sc_env = build_sfx_sidechain_duck_envelope(sfx_sidechain_bus, self.sr, max_sidechain_duck_db)
+            amb_bus *= sc_env; music_bus *= sc_env
 
         voice_bus = np.clip(np.nan_to_num(voice_bus, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
         bg_bus = np.clip(np.nan_to_num(sfx_bus + amb_bus + music_bus, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
-        master_mix = voice_bus + bg_bus
-        if getattr(project, "master_fx_chain", None):
-            res_m = self.vst_host.process_chain_with_auto_gain(master_mix, project.master_fx_chain)
-            master_mix = res_m[0] if isinstance(res_m, tuple) else res_m
+        return voice_bus, bg_bus, sfx_bus, amb_bus, music_bus
 
-        report = self.dsp.measure_mix_health(voice_bus, bg_bus)
-        self._cached_voice_bus = voice_bus
-        self._cached_bg_bus = bg_bus
-        self._cached_sfx_bus = sfx_bus
-        self._cached_amb_bus = amb_bus
-        self._cached_music_bus = music_bus
-        self._cached_mix_master = np.clip(master_mix, -0.98, 0.98)
-        self._cached_report = report
-        self._mix_dirty = False
+    def render_isolated_scene_master(self, project: ProjectModel, scene: Scene, s_samp: int, e_samp: int) -> np.ndarray:
+        """Renderiza apenas uma cena isolada em `[s_samp, e_samp]` sem vazamento de cenas vizinhas."""
+        win_len = max(0, int(e_samp) - int(s_samp))
+        if win_len <= 0:
+            return np.zeros((0, 2), dtype=np.float32)
+        with self._render_lock:
+            sc_sig = self._scene_mix_cache.compute_scene_signature(project, scene)
+            entry = self._scene_mix_cache.get_entry(scene.id, sc_sig)
+            if entry is None:
+                est_end = max(int(e_samp), int(self.sr * 20))
+                entry = render_single_scene_buses(self, project, scene, est_end + self.sr * 5, sc_sig)
+                self._scene_mix_cache.put(
+                    scene.id, sc_sig, entry.voice_bus, entry.sfx_bus, entry.amb_bus, entry.music_bus,
+                    start_sample=entry.start_sample, sfx_sidechain_bus=entry.sfx_sidechain_bus,
+                    max_sidechain_duck_db=entry.max_sidechain_duck_db,
+                )
+        v_buf = np.zeros((win_len, 2), dtype=np.float32)
+        s_buf = np.zeros((win_len, 2), dtype=np.float32)
+        a_buf = np.zeros((win_len, 2), dtype=np.float32)
+        m_buf = np.zeros((win_len, 2), dtype=np.float32)
+        sc_buf = np.zeros((win_len, 2), dtype=np.float32)
+        ov_s = max(int(s_samp), int(entry.start_sample))
+        ov_e = min(int(e_samp), int(entry.start_sample) + int(entry.voice_bus.shape[0]))
+        if ov_e > ov_s:
+            d0, d1 = ov_s - int(s_samp), ov_e - int(s_samp)
+            r0, r1 = ov_s - int(entry.start_sample), ov_e - int(entry.start_sample)
+            v_buf[d0:d1] += entry.voice_bus[r0:r1]
+            s_buf[d0:d1] += entry.sfx_bus[r0:r1]
+            a_buf[d0:d1] += entry.amb_bus[r0:r1]
+            m_buf[d0:d1] += entry.music_bus[r0:r1]
+            if entry.sfx_sidechain_bus is not None and entry.sfx_sidechain_bus.shape[0] >= r1:
+                sc_buf[d0:d1] += entry.sfx_sidechain_bus[r0:r1]
+        v_buf, bg_buf, _, _, _ = self._apply_stems_and_ducking(
+            project, v_buf, s_buf, a_buf, m_buf, sc_buf, entry.max_sidechain_duck_db
+        )
+        return self._apply_project_master_stage(project, v_buf + bg_buf)
 
-        if export_filename:
-            out_path = self.exports_dir / export_filename
-            sf.write(str(out_path), self._cached_mix_master, self.sr)
-            report["exported_path"] = str(out_path)
+    def render_isolated_character_bus(
+        self,
+        project: ProjectModel,
+        char_name: str,
+        lines_for_subs: List[DialogueLine],
+        target_scenes: List[Scene],
+        t_start_ms: int,
+        win_samples: int,
+    ) -> np.ndarray:
+        """Renderiza o barramento isolado de um personagem com higiene, distância, voice_cast e convolução IR."""
+        char_buf = np.zeros((max(0, int(win_samples)), 2), dtype=np.float32)
+        if char_buf.shape[0] <= 0:
+            return char_buf
+        line_scene_map = {ln.id: sc for sc in target_scenes for ln in sc.lines}
+        char_rev_by_scene: Dict[str, np.ndarray] = {}
 
-        return voice_bus, bg_bus, report
+        def _place(buf: np.ndarray, sig: np.ndarray, abs_ms: int) -> None:
+            sig_st = ensure_stereo_f32(sig)
+            if abs_ms < t_start_ms:
+                cut_s = int(self.sr * ((t_start_ms - abs_ms) / 1000.0))
+                sig_st = sig_st[cut_s:] if cut_s < sig_st.shape[0] else np.zeros((0, 2), dtype=np.float32)
+                rel_s = 0
+            else:
+                rel_s = max(0, int(self.sr * ((abs_ms - t_start_ms) / 1000.0)))
+            n_c = min(buf.shape[0] - rel_s, sig_st.shape[0])
+            if n_c > 0 and rel_s < buf.shape[0]:
+                buf[rel_s : rel_s + n_c] += sig_st[:n_c]
+
+        for line in lines_for_subs:
+            if getattr(line, "muted", False):
+                continue
+            sc_ln = line_scene_map.get(line.id)
+            sc_rev_wet = 18.0 if (sc_ln is None or getattr(sc_ln, "reverb_wet_pct", None) is None) else float(sc_ln.reverb_wet_pct)
+            is_dry_b = sc_ln is not None and str(getattr(sc_ln, "environment_preset", "")).lower().startswith(("estúdio seco", "estudio seco"))
+            tracks = [t for t in (getattr(line, "voice_tracks", None) or []) if t.enabled]
+            if getattr(line, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE") and tracks:
+                matched = [t for t in tracks if t.id == getattr(line, "active_track_id", None)]
+                tracks = matched[:1] if matched else tracks[:1]
+            units = (
+                [(trk, ti, len(tracks)) for ti, trk in enumerate(tracks) if (getattr(trk, "speaker", None) or line.speaker or "").strip().upper() == char_name]
+                if tracks
+                else ([(None, 0, 1)] if (line.speaker or "").strip().upper() == char_name else [])
+            )
+            for trk, ti, n_trks in units:
+                res_u = process_voice_unit_signal(self, project, line, trk, ti, n_trks, apply_hygiene=True)
+                if res_u is None:
+                    continue
+                sig, d_pct, abs_s_samp = res_u
+                abs_ms = int(round((abs_s_samp / float(self.sr)) * 1000.0))
+                _place(char_buf, sig, abs_ms)
+                if sc_ln is not None:
+                    _, wet_s, _ = compute_distance_acoustic_send(d_pct, sc_rev_wet)
+                    wet_s = min(wet_s, 0.04) if is_dry_b else wet_s
+                    if wet_s > 1e-4:
+                        rev_b = char_rev_by_scene.setdefault(sc_ln.id, np.zeros_like(char_buf))
+                        _place(rev_b, sig * float(wet_s), abs_ms)
+
+        for sc_id_r, send_b in char_rev_by_scene.items():
+            sc_obj = next((s for s in target_scenes if s.id == sc_id_r), None)
+            pk_s = float(np.max(np.abs(send_b))) if send_b.size else 0.0
+            if sc_obj is not None and pk_s > 1e-7:
+                c_ir = self._load_wav_cached(getattr(sc_obj, "custom_ir_path", None) or "") if getattr(sc_obj, "custom_ir_path", None) else build_synthetic_scene_ir(sc_obj.environment_preset, self.sr)
+                raw_sp = getattr(sc_obj, "spillover_tail_ms", None)
+                tail_s = max(0, int(self.sr * ((800 if raw_sp is None else int(raw_sp)) / 1000.0)))
+                k_sc = max(1.0, pk_s * 8.0)
+                conv = apply_scene_ir_convolution(send_b / k_sc, c_ir, 1.0, sample_rate=self.sr, tail_samples=tail_s)
+                n_w = min(char_buf.shape[0], conv.shape[0])
+                char_buf[:n_w] += (conv[:n_w] - (send_b[:n_w] / k_sc)) * k_sc
+        return np.clip(np.nan_to_num(char_buf, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98).astype(np.float32)
+
+    def render_full_mix(self, project: ProjectModel, export_filename: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+        """Renderiza as 4 camadas com cache local LRU por cena, envio IR individual e Auto-Ducking."""
+        with self._render_lock:
+            if (
+                not self._mix_dirty
+                and not export_filename
+                and self._cached_mix_project_id == getattr(project, "id", None)
+                and self._cached_voice_bus is not None
+                and self._cached_bg_bus is not None
+                and self._cached_report is not None
+            ):
+                return self._cached_voice_bus.copy(), self._cached_bg_bus.copy(), dict(self._cached_report)
+            self._cached_mix_project_id = getattr(project, "id", None)
+
+            self._sync_line_durations_and_prevent_overlap(project)
+
+            total_ms = 14000
+            for act in project.acts:
+                for scene in act.scenes:
+                    raw_spill = getattr(scene, "spillover_tail_ms", None)
+                    spill_ms = 800 if raw_spill is None else int(raw_spill)
+                    extra_sc = spill_ms + int(getattr(scene, "outro_postroll_ms", 0) or 0)
+                    for line in scene.lines:
+                        total_ms = max(total_ms, line.end_ms + 1000 + extra_sc)
+                    for evt in getattr(scene, "scene_events", []) or []:
+                        if not evt.muted and evt.asset_path:
+                            _, ev_end_ms = self.resolve_event_timeline_window(project, evt)
+                            total_ms = max(total_ms, ev_end_ms + 500)
+
+            total_samples = int(self.sr * (total_ms / 1000.0))
+            voice_bus = np.zeros((total_samples, 2), dtype=np.float32)
+            sfx_bus = np.zeros((total_samples, 2), dtype=np.float32)
+            sfx_sidechain_bus = np.zeros((total_samples, 2), dtype=np.float32)
+            amb_bus = np.zeros((total_samples, 2), dtype=np.float32)
+            music_bus = np.zeros((total_samples, 2), dtype=np.float32)
+            max_sidechain_duck_db = 0.0
+
+            for act in project.acts:
+                for scene in act.scenes:
+                    sc_sig = self._scene_mix_cache.compute_scene_signature(project, scene)
+                    entry = self._scene_mix_cache.get_entry(scene.id, sc_sig)
+                    if entry is None:
+                        entry = render_single_scene_buses(self, project, scene, total_samples, sc_sig)
+                        self._scene_mix_cache.put(
+                            scene.id, sc_sig, entry.voice_bus, entry.sfx_bus, entry.amb_bus, entry.music_bus,
+                            start_sample=entry.start_sample, sfx_sidechain_bus=entry.sfx_sidechain_bus,
+                            max_sidechain_duck_db=entry.max_sidechain_duck_db,
+                        )
+                    s0 = int(entry.start_sample)
+                    n_put = min(total_samples - s0, entry.voice_bus.shape[0]) if 0 <= s0 < total_samples else 0
+                    if n_put > 0:
+                        voice_bus[s0 : s0 + n_put] += entry.voice_bus[:n_put]
+                        sfx_bus[s0 : s0 + n_put] += entry.sfx_bus[:n_put]
+                        amb_bus[s0 : s0 + n_put] += entry.amb_bus[:n_put]
+                        music_bus[s0 : s0 + n_put] += entry.music_bus[:n_put]
+                        if entry.sfx_sidechain_bus is not None and entry.sfx_sidechain_bus.shape[0] >= n_put:
+                            sfx_sidechain_bus[s0 : s0 + n_put] += entry.sfx_sidechain_bus[:n_put]
+                    if entry.max_sidechain_duck_db < -0.1:
+                        max_sidechain_duck_db = min(max_sidechain_duck_db, entry.max_sidechain_duck_db)
+
+            voice_bus = np.clip(np.nan_to_num(voice_bus, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
+            voice_bus, bg_bus, sfx_bus, amb_bus, music_bus = self._apply_stems_and_ducking(
+                project, voice_bus, sfx_bus, amb_bus, music_bus, sfx_sidechain_bus, max_sidechain_duck_db
+            )
+            master_mix = self._apply_project_master_stage(project, voice_bus + bg_bus)
+
+            report = self.dsp.measure_mix_health(voice_bus, bg_bus)
+            self._cached_voice_bus = voice_bus
+            self._cached_bg_bus = bg_bus
+            self._cached_sfx_bus = sfx_bus
+            self._cached_amb_bus = amb_bus
+            self._cached_music_bus = music_bus
+            self._cached_mix_master = master_mix
+            self._cached_report = report
+            self._mix_dirty = False
+
+            if export_filename:
+                out_path = self.exports_dir / export_filename
+                sf.write(str(out_path), self._cached_mix_master, self.sr)
+                report["exported_path"] = str(out_path)
+
+            return voice_bus, bg_bus, report
 
     def _render_bg_slice_for_window(
         self,
@@ -2736,18 +2712,12 @@ class AudioEngine:
         abs_start_ms: int,
         v_slice: np.ndarray,
     ) -> np.ndarray:
-        """
-        Obtém ou renderiza apenas a fatia de fundo (SFX, Ambiência, Música) correspondente
-        à janela de `v_slice` a partir de `abs_start_ms`, evitando renderizar a história inteira
-        quando o usuário está ouvindo apenas uma fala isolada (`LINE_ONLY`).
-        """
+        """Renderiza apenas a fatia de fundo correspondente à janela de `v_slice` a partir de `abs_start_ms`."""
         n_win = v_slice.shape[0]
         if n_win <= 0:
             return np.zeros_like(v_slice)
-
         abs_start_sample = max(0, int(self.sr * (abs_start_ms / 1000.0)))
 
-        # 1. Se o cache do barramento de fundo já estiver válido, fatia direto em < 0.1ms
         if not self._mix_dirty and self._cached_bg_bus is not None:
             bg_bus = self._cached_bg_bus
             bg_slice = np.zeros_like(v_slice)
@@ -2757,14 +2727,11 @@ class AudioEngine:
                     bg_slice[:n_bg] = bg_bus[abs_start_sample : abs_start_sample + n_bg]
                     fade_len = min(n_bg, int(self.sr * 0.025))
                     if fade_len > 1:
-                        bg_slice[n_bg - fade_len : n_bg] *= np.linspace(
-                            1.0, 0.0, fade_len, dtype=np.float32
-                        )[:, None]
+                        bg_slice[n_bg - fade_len : n_bg] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)[:, None]
             return bg_slice
 
-        # 2. Caso contrário, verifica se algum evento de cena sobrepõe a janela [abs_start_ms, abs_end_ms]
         abs_end_ms = abs_start_ms + int((n_win / float(self.sr)) * 1000.0) + 50
-        overlapping_events: List[Tuple[ Any, Any, int, int ]] = []
+        overlapping_events: List[Tuple[Any, Any, int, int]] = []
         for act in project.acts:
             for scene in act.scenes:
                 for evt in scene.scene_events:
@@ -2773,8 +2740,6 @@ class AudioEngine:
                     ev_start_ms, ev_end_ms = self.resolve_event_timeline_window(project, evt)
                     if ev_end_ms > abs_start_ms and ev_start_ms < abs_end_ms:
                         overlapping_events.append((scene, evt, ev_start_ms, ev_end_ms))
-
-        # Sem eventos de cena sobrepostos -> retorna silêncio instantâneo (< 0.02ms)
         if not overlapping_events:
             return np.zeros_like(v_slice)
 
@@ -2782,80 +2747,26 @@ class AudioEngine:
         amb_slice = np.zeros((n_win, 2), dtype=np.float32)
         music_slice = np.zeros((n_win, 2), dtype=np.float32)
         win_end_sample = abs_start_sample + n_win
+        layer_map = {StemLayer.SFX: sfx_slice, StemLayer.AMBIENCE: amb_slice, StemLayer.MUSIC: music_slice}
 
         for scene, evt, ev_start_ms, ev_end_ms in overlapping_events:
-            raw_e = self._load_wav_cached(evt.asset_path)
-            if raw_e is None or raw_e.shape[0] == 0:
+            e_sig = render_scene_event_audio(self, project, scene, evt, ev_start_ms, ev_end_ms)
+            if e_sig is None or e_sig.shape[0] == 0:
                 continue
-            e_sig = raw_e.copy()
-            target_len = int(self.sr * ((ev_end_ms - ev_start_ms) / 1000.0))
-            if evt.loop_scene and e_sig.shape[0] < target_len and e_sig.shape[0] > 0:
-                repeats = (target_len // e_sig.shape[0]) + 1
-                e_sig = np.tile(e_sig, (repeats, 1))[:target_len]
-            elif target_len > 0 and e_sig.shape[0] > target_len:
-                e_sig = e_sig[:target_len]
-
-            if getattr(evt, "fx_chain", None):
-                res_ev = self.vst_host.process_chain_with_auto_gain(e_sig, evt.fx_chain)
-                e_sig = res_ev[0] if isinstance(res_ev, tuple) else res_ev
-            e_sig = self.painter.apply_spatial_preset(
-                e_sig, evt.spatial_preset, evt.pan, evt.gain_db, pan_end=getattr(evt, "pan_end", None)
-            )
-
-            e_len = e_sig.shape[0]
-            fade_in_len = max(0, int(self.sr * (getattr(evt, "fade_in_ms", 20) / 1000.0)))
-            fade_out_len = max(0, int(self.sr * (getattr(evt, "fade_out_ms", 80) / 1000.0)))
-            if fade_in_len > 0 and e_len > 0:
-                f_in = min(fade_in_len, e_len // 2)
-                in_env = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f_in, dtype=np.float32)))
-                e_sig[:f_in] *= in_env[:, None]
-            if fade_out_len > 0 and e_len > 0:
-                f_out = min(fade_out_len, e_len // 2)
-                out_env = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_out, dtype=np.float32)))
-                e_sig[-f_out:] *= out_env[:, None]
-
-            scene_xfade_ms = getattr(scene, "crossfade_ms", 1200)
-            if scene_xfade_ms > 0 and evt.layer in (StemLayer.AMBIENCE, StemLayer.MUSIC):
-                cf_len = max(0, int(self.sr * (scene_xfade_ms / 1000.0)))
-                if cf_len > 0 and e_len > cf_len:
-                    cf_in = min(cf_len, e_len // 3)
-                    cf_env_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, cf_in, dtype=np.float32)))
-                    e_sig[:cf_in] *= cf_env_in[:, None]
-                    cf_out = min(cf_len, e_len // 3)
-                    cf_env_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, cf_out, dtype=np.float32)))
-                    e_sig[-cf_out:] *= cf_env_out[:, None]
-
             ev_s_idx = int(self.sr * (ev_start_ms / 1000.0))
-            ev_e_idx = ev_s_idx + e_sig.shape[0]
             ov_start = max(abs_start_sample, ev_s_idx)
-            ov_end = min(win_end_sample, ev_e_idx)
-            if ov_end > ov_start:
-                dst_s = ov_start - abs_start_sample
-                dst_e = ov_end - abs_start_sample
+            ov_end = min(win_end_sample, ev_s_idx + e_sig.shape[0])
+            if ov_end > ov_start and evt.layer in layer_map:
+                dst_s, dst_e = ov_start - abs_start_sample, ov_end - abs_start_sample
                 src_s = ov_start - ev_s_idx
-                src_e = src_s + (dst_e - dst_s)
-                if evt.layer == StemLayer.SFX:
-                    sfx_slice[dst_s:dst_e] += e_sig[src_s:src_e]
-                elif evt.layer == StemLayer.AMBIENCE:
-                    amb_slice[dst_s:dst_e] += e_sig[src_s:src_e]
-                elif evt.layer == StemLayer.MUSIC:
-                    music_slice[dst_s:dst_e] += e_sig[src_s:src_e]
+                layer_map[evt.layer][dst_s:dst_e] += e_sig[src_s : src_s + (dst_e - dst_s)]
 
-        for layer, bus_arr in [
-            (StemLayer.SFX, sfx_slice),
-            (StemLayer.AMBIENCE, amb_slice),
-            (StemLayer.MUSIC, music_slice),
-        ]:
+        for layer, bus_arr in [(StemLayer.SFX, sfx_slice), (StemLayer.AMBIENCE, amb_slice), (StemLayer.MUSIC, music_slice)]:
             if layer in project.stems and project.stems[layer].fx_chain and np.any(bus_arr):
-                bus_arr, _ = self.vst_host.process_chain_with_auto_gain(
-                    bus_arr, project.stems[layer].fx_chain
-                )
-                if layer == StemLayer.SFX:
-                    sfx_slice = bus_arr
-                elif layer == StemLayer.AMBIENCE:
-                    amb_slice = bus_arr
-                elif layer == StemLayer.MUSIC:
-                    music_slice = bus_arr
+                bus_arr, _ = self.vst_host.process_chain_with_auto_gain(bus_arr, project.stems[layer].fx_chain)
+                if layer == StemLayer.SFX: sfx_slice = bus_arr
+                elif layer == StemLayer.AMBIENCE: amb_slice = bus_arr
+                elif layer == StemLayer.MUSIC: music_slice = bus_arr
 
         any_solo = any(bool(getattr(b, "solo", False)) for b in project.stems.values())
         for layer in (StemLayer.SFX, StemLayer.AMBIENCE, StemLayer.MUSIC):
@@ -2863,62 +2774,64 @@ class AudioEngine:
                 continue
             bus = project.stems[layer]
             if bus.muted or (any_solo and not bool(getattr(bus, "solo", False))):
-                if layer == StemLayer.SFX:
-                    sfx_slice *= 0.0
-                elif layer == StemLayer.AMBIENCE:
-                    amb_slice *= 0.0
-                elif layer == StemLayer.MUSIC:
-                    music_slice *= 0.0
+                if layer == StemLayer.SFX: sfx_slice *= 0.0
+                elif layer == StemLayer.AMBIENCE: amb_slice *= 0.0
+                elif layer == StemLayer.MUSIC: music_slice *= 0.0
                 continue
             if bus.gain_db != 0.0 or bus.pan != 0.0:
-                gain_lin = 10.0 ** (bus.gain_db / 20.0)
-                pan = max(-1.0, min(1.0, bus.pan))
-                pan_l = math.cos((pan + 1.0) * math.pi / 4.0)
-                pan_r = math.sin((pan + 1.0) * math.pi / 4.0)
-                pan_weights = np.array([pan_l, pan_r], dtype=np.float32) * (gain_lin * math.sqrt(2.0))
-                if layer == StemLayer.SFX:
-                    sfx_slice *= pan_weights
-                elif layer == StemLayer.AMBIENCE:
-                    amb_slice *= pan_weights
-                elif layer == StemLayer.MUSIC:
-                    music_slice *= pan_weights
+                pan_weights = compute_stem_pan_weights(bus.gain_db, bus.pan)
+                if layer == StemLayer.SFX: sfx_slice *= pan_weights
+                elif layer == StemLayer.AMBIENCE: amb_slice *= pan_weights
+                elif layer == StemLayer.MUSIC: music_slice *= pan_weights
 
         if StemLayer.AMBIENCE in project.stems and np.any(amb_slice):
-            amb_slice = self.painter.apply_spectral_auto_ducking(
-                amb_slice, v_slice, project.stems[StemLayer.AMBIENCE].ducking
-            )
+            amb_slice = self.painter.apply_spectral_auto_ducking(amb_slice, v_slice, project.stems[StemLayer.AMBIENCE].ducking)
         if StemLayer.MUSIC in project.stems and np.any(music_slice):
-            music_slice = self.painter.apply_spectral_auto_ducking(
-                music_slice, v_slice, project.stems[StemLayer.MUSIC].ducking
-            )
+            music_slice = self.painter.apply_spectral_auto_ducking(music_slice, v_slice, project.stems[StemLayer.MUSIC].ducking)
+        min_sc_win = min((float(getattr(ev, "sidechain_duck_db", 0.0) or 0.0) for _, ev, _, _ in overlapping_events if ev.layer == StemLayer.SFX), default=0.0)
+        if min_sc_win < -0.1 and np.any(sfx_slice):
+            sc_env_w = build_sfx_sidechain_duck_envelope(sfx_slice, self.sr, min_sc_win)
+            amb_slice *= sc_env_w; music_slice *= sc_env_w
 
         bg_slice = sfx_slice + amb_slice + music_slice
         fade_len = min(n_win, int(self.sr * 0.025))
         if fade_len > 1:
-            bg_slice[n_win - fade_len : n_win] *= np.linspace(
-                1.0, 0.0, fade_len, dtype=np.float32
-            )[:, None]
+            bg_slice[n_win - fade_len : n_win] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)[:, None]
         return bg_slice
 
-    def play_story_from_cursor(
-        self,
-        project: ProjectModel,
-        cursor_ms: Optional[int] = None,
-        duration_ms: Optional[int] = None,
-        mode: str = "LINE_ONLY",
-        line_id: Optional[str] = None,
-        word_id: Optional[str] = None,
-        loop: bool = False,
-        preserve_pos_samples: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """
-        Reproduz o áudio considerando sempre o token (palavra) selecionado pelo usuário:
-        - mode="LINE_ONLY" (Espaço): reproduz ESTRITAMENTE a fala atual da palavra selecionada até o fim
-          da fala atual (isolando o buffer de voz da fala para jamais vazar na fala seguinte, sem
-          renderizar as demais falas da história).
-        - mode="CONTINUOUS" (Ctrl+Espaço): reproduz da palavra selecionada em diante (atravessando
-          a fala atual e todas as falas e cenas seguintes da história).
-        """
+    def _render_fast_window(self, project: ProjectModel, start_ms: int, dur_ms: int) -> np.ndarray:
+        end_ms = start_ms + dur_ms
+        n_win = max(64, int(self.sr * (dur_ms / 1000.0)))
+        v_win = np.zeros((n_win, 2), dtype=np.float32)
+        s0 = int(self.sr * (start_ms / 1000.0))
+        for act in project.acts:
+            for sc in act.scenes:
+                for ln in sc.lines:
+                    if getattr(ln, "muted", False) or ln.end_ms <= start_ms or ln.start_ms >= end_ms:
+                        continue
+                    v_sig = self.precompose_line_monitoring_buffer(project, ln)
+                    if v_sig.shape[0] == 0:
+                        continue
+                    ls = int(self.sr * (ln.start_ms / 1000.0))
+                    ov_s, ov_e = max(s0, ls), min(s0 + n_win, ls + v_sig.shape[0])
+                    if ov_e > ov_s:
+                        v_win[ov_s - s0 : ov_e - s0] += v_sig[ov_s - ls : ov_e - ls]
+        if StemLayer.VOICES in project.stems:
+            vb = project.stems[StemLayer.VOICES]
+            if vb.fx_chain and np.any(v_win):
+                r_v = self.vst_host.process_chain_with_auto_gain(v_win, vb.fx_chain)
+                v_win = r_v[0] if isinstance(r_v, tuple) else r_v
+            if vb.muted:
+                v_win *= 0.0
+            elif vb.gain_db != 0.0 or vb.pan != 0.0:
+                v_win *= compute_stem_pan_weights(vb.gain_db, vb.pan)
+        bg_win = self._render_bg_slice_for_window(project, start_ms, v_win)
+        if any(bool(getattr(b, "solo", False)) for b in project.stems.values()) and not bool(getattr(project.stems.get(StemLayer.VOICES), "solo", False)):
+            v_win *= 0.0
+        return self._apply_project_master_stage(project, v_win + bg_win)
+
+    def play_story_from_cursor(self, project: ProjectModel, cursor_ms: Optional[int] = None, duration_ms: Optional[int] = None, mode: str = "LINE_ONLY", line_id: Optional[str] = None, word_id: Optional[str] = None, loop: bool = False, preserve_pos_samples: Optional[int] = None) -> Dict[str, Any]:
+        """Reproduz o áudio considerando o token selecionado nos modos isolado ou contínuo."""
         self._sync_line_durations_and_prevent_overlap(project)
 
         # 1. Resolve a fala (DialogueLine) e a palavra (WordToken) alvo
@@ -2993,104 +2906,46 @@ class AudioEngine:
                 active_tk = line.get_active_track() if hasattr(line, "get_active_track") else None
                 tracks_to_render = [active_tk] if active_tk is not None else []
             else:
-                tracks_to_render = (
-                    [t for t in line.voice_tracks if t.enabled]
-                    if getattr(line, "voice_tracks", None)
-                    else []
-                )
+                tracks_to_render = [t for t in line.voice_tracks if t.enabled] if getattr(line, "voice_tracks", None) else []
             v_composite: Optional[np.ndarray] = None
             already_sliced_per_track = False
             if tracks_to_render:
                 sel_start_idx: Optional[int] = None
                 sel_end_idx: Optional[int] = None
-                if (
-                    len(tracks_to_render) > 1
-                    and line.words
-                    and (rel_word_ms > 0 or (duration_ms is not None and duration_ms > 0))
-                ):
+                if len(tracks_to_render) > 1 and line.words and (rel_word_ms > 0 or (duration_ms is not None and duration_ms > 0)):
                     if word is not None:
-                        sel_start_idx = next(
-                            (idx for idx, lw in enumerate(line.words) if lw.id == word.id),
-                            None,
-                        )
+                        sel_start_idx = next((idx for idx, lw in enumerate(line.words) if lw.id == word.id), None)
                     if sel_start_idx is None:
-                        if rel_word_ms == 0:
-                            sel_start_idx = 0
-                        else:
-                            sel_start_idx = min(
-                                range(len(line.words)),
-                                key=lambda idx: abs(line.words[idx].start_ms - abs_start_ms),
-                            )
+                        sel_start_idx = 0 if rel_word_ms == 0 else min(range(len(line.words)), key=lambda idx: abs(line.words[idx].start_ms - abs_start_ms))
                     if duration_ms is not None and duration_ms > 0 and sel_start_idx is not None:
                         target_end_ms = abs_start_ms + duration_ms
-                        sel_end_idx = min(
-                            range(sel_start_idx, len(line.words)),
-                            key=lambda idx: abs(line.words[idx].end_ms - target_end_ms),
-                        )
+                        sel_end_idx = min(range(sel_start_idx, len(line.words)), key=lambda idx: abs(line.words[idx].end_ms - target_end_ms))
                     already_sliced_per_track = sel_start_idx is not None
 
                 max_track_samples = 0
                 track_buffers: List[Tuple[np.ndarray, int]] = []
-                for track in tracks_to_render:
-                    track_audio = (
-                        track.audio_file_path
-                        or getattr(track, "audio_path", None)
-                        or ""
-                    )
-                    raw_t = self._load_wav_cached(track_audio)
-                    if raw_t is not None and raw_t.shape[0] > 0:
-                        raw_t = np.nan_to_num(
-                            raw_t, copy=False, nan=0.0, posinf=0.98, neginf=-0.98
-                        ).astype(np.float32)
-                        track_chain = getattr(track, "fx_chain", None) or getattr(line, "fx_chain", None) or []
-                        if track_chain:
-                            res = self.vst_host.process_chain_with_auto_gain(raw_t, track_chain)
-                            raw_t = res[0] if isinstance(res, tuple) else res
-                        spk_t = (getattr(track, "speaker", None) or line.speaker or "").strip().upper()
-                        if spk_t and spk_t in project.voice_cast and project.voice_cast[spk_t].fx_chain:
-                            res_ct = self.vst_host.process_chain_with_auto_gain(raw_t, project.voice_cast[spk_t].fx_chain)
-                            raw_t = res_ct[0] if isinstance(res_ct, tuple) else res_ct
-                        preset = track.spatial_preset or line.spatial_preset
-                        gain_db = track.gain_db
-                        pan = track.pan
-                        t_sig = self.painter.apply_spatial_preset(
-                            raw_t, preset, pan, gain_db
-                        )
-                        offset_ms = getattr(
-                            track, "time_offset_ms", getattr(track, "offset_ms", 0)
-                        )
+                for trk_idx, track in enumerate(tracks_to_render):
+                    res_t = process_voice_unit_signal(self, project, line, track, trk_idx, len(tracks_to_render), apply_hygiene=False)
+                    if res_t is not None:
+                        t_sig, _, _ = res_t
+                        offset_ms = getattr(track, "time_offset_ms", getattr(track, "offset_ms", 0))
                         if already_sliced_per_track and sel_start_idx is not None:
                             tw_list = getattr(track, "words", None) or []
                             if len(tw_list) == len(line.words):
                                 t_base = line.start_ms + int(offset_ms or 0)
                                 if tw_list[0].start_ms < t_base or (tw_list[0].start_ms - t_base) > 1200:
-                                    first_rel_ref = max(
-                                        0, min(500, (line.words[0].start_ms - line.start_ms) if line.words else 80)
-                                    )
+                                    first_rel_ref = max(0, min(500, (line.words[0].start_ms - line.start_ms) if line.words else 80))
                                     t_base = tw_list[0].start_ms - first_rel_ref
-                                trk_rel_s_ms = (
-                                    0
-                                    if sel_start_idx == 0
-                                    else max(0, tw_list[sel_start_idx].start_ms - t_base)
-                                )
-                                trk_s_samp = min(
-                                    t_sig.shape[0], max(0, int(self.sr * (trk_rel_s_ms / 1000.0)))
-                                )
+                                trk_rel_s_ms = 0 if sel_start_idx == 0 else max(0, tw_list[sel_start_idx].start_ms - t_base)
+                                trk_s_samp = min(t_sig.shape[0], max(0, int(self.sr * (trk_rel_s_ms / 1000.0))))
                                 if sel_end_idx is not None:
-                                    trk_rel_e_ms = max(
-                                        trk_rel_s_ms + 40, tw_list[sel_end_idx].end_ms - t_base
-                                    )
-                                    trk_e_samp = min(
-                                        t_sig.shape[0],
-                                        max(trk_s_samp + 1, int(self.sr * (trk_rel_e_ms / 1000.0))),
-                                    )
+                                    trk_rel_e_ms = max(trk_rel_s_ms + 40, tw_list[sel_end_idx].end_ms - t_base)
+                                    trk_e_samp = min(t_sig.shape[0], max(trk_s_samp + 1, int(self.sr * (trk_rel_e_ms / 1000.0))))
                                     t_sig = t_sig[trk_s_samp:trk_e_samp]
                                 else:
                                     t_sig = t_sig[trk_s_samp:]
                             else:
-                                trk_s_samp = min(
-                                    t_sig.shape[0], max(0, int(self.sr * (rel_word_ms / 1000.0)))
-                                )
+                                trk_s_samp = min(t_sig.shape[0], max(0, int(self.sr * (rel_word_ms / 1000.0))))
                                 if duration_ms is not None and duration_ms > 0:
                                     max_s = int(self.sr * (duration_ms / 1000.0))
                                     t_sig = t_sig[trk_s_samp : min(t_sig.shape[0], trk_s_samp + max_s)]
@@ -3109,48 +2964,25 @@ class AudioEngine:
                         n_c = min(max_track_samples - offset_samp, t_sig.shape[0])
                         if n_c > 0:
                             v_composite[offset_samp : offset_samp + n_c] += t_sig[:n_c]
-                    v_composite = np.clip(
-                        np.nan_to_num(v_composite, copy=False, nan=0.0, posinf=0.98, neginf=-0.98),
-                        -0.98,
-                        0.98,
-                    )
+                    v_composite = np.clip(np.nan_to_num(v_composite, copy=False, nan=0.0, posinf=0.98, neginf=-0.98), -0.98, 0.98)
             elif line.audio_path:
-                raw_v = self._load_wav_cached(line.audio_path or "")
-                if raw_v is not None and raw_v.shape[0] > 0:
-                    raw_v = np.nan_to_num(
-                        raw_v, copy=False, nan=0.0, posinf=0.98, neginf=-0.98
-                    ).astype(np.float32)
-                    line_chain = getattr(line, "fx_chain", None) or []
-                    if line_chain:
-                        res = self.vst_host.process_chain_with_auto_gain(raw_v, line_chain)
-                        raw_v = res[0] if isinstance(res, tuple) else res
-                    spk_v = (line.speaker or "").strip().upper()
-                    if spk_v and spk_v in project.voice_cast and project.voice_cast[spk_v].fx_chain:
-                        res_c = self.vst_host.process_chain_with_auto_gain(raw_v, project.voice_cast[spk_v].fx_chain)
-                        raw_v = res_c[0] if isinstance(res_c, tuple) else res_c
-                    v_composite = self.painter.apply_spatial_preset(
-                        raw_v, line.spatial_preset, line.pan, line.gain_db
-                    )
+                res_v = process_voice_unit_signal(self, project, line, None, 0, 1, apply_hygiene=False)
+                if res_v is not None:
+                    v_composite = res_v[0]
 
-            if v_composite is not None and v_composite.shape[0] > 0:
+            no_voice = v_composite is None or v_composite.shape[0] == 0
+            if not no_voice:
                 v_sig = v_composite
                 any_solo = any(bool(getattr(b, "solo", False)) for b in project.stems.values())
                 voice_silenced_by_solo = False
                 if StemLayer.VOICES in project.stems:
                     v_bus_cfg = project.stems[StemLayer.VOICES]
                     if v_bus_cfg.fx_chain:
-                        v_sig, _ = self.vst_host.process_chain_with_auto_gain(
-                            v_sig, v_bus_cfg.fx_chain
-                        )
+                        v_sig, _ = self.vst_host.process_chain_with_auto_gain(v_sig, v_bus_cfg.fx_chain)
                     if v_bus_cfg.muted:
                         v_sig = np.zeros_like(v_sig)
                     elif v_bus_cfg.gain_db != 0.0 or v_bus_cfg.pan != 0.0:
-                        gain_lin = 10.0 ** (v_bus_cfg.gain_db / 20.0)
-                        pan_v = max(-1.0, min(1.0, v_bus_cfg.pan))
-                        pan_l = math.cos((pan_v + 1.0) * math.pi / 4.0)
-                        pan_r = math.sin((pan_v + 1.0) * math.pi / 4.0)
-                        pan_weights = np.array([pan_l, pan_r], dtype=np.float32) * (gain_lin * math.sqrt(2.0))
-                        v_sig = v_sig * pan_weights
+                        v_sig = v_sig * compute_stem_pan_weights(v_bus_cfg.gain_db, v_bus_cfg.pan)
                     if any_solo and not bool(getattr(v_bus_cfg, "solo", False)):
                         voice_silenced_by_solo = True
                 if already_sliced_per_track:
@@ -3163,70 +2995,60 @@ class AudioEngine:
                     else:
                         v_slice = v_sig[rel_start_sample:]
 
-                bg_slice = self._render_bg_slice_for_window(project, abs_start_ms, v_slice)
+                bg_start_ms = abs_start_ms
+                v_for_bg = v_slice
+                lead_samples = 0
+                if rel_word_ms == 0 and duration_ms is None and line.words:
+                    first_wid = line.words[0].id
+                    min_sfx_start_ms = abs_start_ms
+                    for act in project.acts:
+                        for sc in act.scenes:
+                            if any(ln.id == line.id for ln in sc.lines):
+                                for evt in getattr(sc, "scene_events", []) or []:
+                                    if (
+                                        not getattr(evt, "muted", False)
+                                        and evt.layer == StemLayer.SFX
+                                        and int(getattr(evt, "offset_ms", 0) or 0) == 0
+                                        and int(getattr(evt, "sync_point_ms", 0) or 0) > 0
+                                        and evt.anchor_word_id == first_wid
+                                    ):
+                                        ev_s, _ = self.resolve_event_timeline_window(project, evt)
+                                        if ev_s < min_sfx_start_ms:
+                                            min_sfx_start_ms = ev_s
+                                break
+                    lead_ms = min(1500, max(0, abs_start_ms - min_sfx_start_ms))
+                    if lead_ms > 0:
+                        lead_samples = int(self.sr * (lead_ms / 1000.0))
+                        if lead_samples > 0:
+                            bg_start_ms = abs_start_ms - lead_ms
+                            v_for_bg = np.vstack([np.zeros((lead_samples, 2), dtype=np.float32), v_slice])
+
+                bg_slice = self._render_bg_slice_for_window(project, bg_start_ms, v_for_bg)
                 if voice_silenced_by_solo:
                     v_slice = np.zeros_like(v_slice)
-                play_buf = np.clip(v_slice + bg_slice, -0.98, 0.98)
-                if getattr(project, "master_fx_chain", None):
-                    res_pb = self.vst_host.process_chain_with_auto_gain(play_buf, project.master_fx_chain)
-                    play_buf = res_pb[0] if isinstance(res_pb, tuple) else res_pb
-                    play_buf = np.clip(play_buf, -0.98, 0.98)
+                v_padded = np.vstack([np.zeros((lead_samples, 2), dtype=np.float32), v_slice]) if lead_samples > 0 else v_slice
+                play_buf = self._apply_project_master_stage(project, v_padded + bg_slice)
+                has_bg_audio = True
             else:
                 voice_bus, bg_bus, _ = self.render_full_mix(project)
-                master = np.clip(voice_bus + bg_bus, -0.98, 0.98)
-                if getattr(project, "master_fx_chain", None):
-                    res_m = self.vst_host.process_chain_with_auto_gain(master, project.master_fx_chain)
-                    master = res_m[0] if isinstance(res_m, tuple) else res_m
-                    master = np.clip(master, -0.98, 0.98)
+                master = self._apply_project_master_stage(project, voice_bus + bg_bus)
                 start_sample = min(master.shape[0], max(0, int(self.sr * (abs_start_ms / 1000.0))))
                 line_end_sample = min(master.shape[0], int(self.sr * (line.end_ms / 1000.0)))
                 if duration_ms is not None and duration_ms > 0:
                     line_end_sample = min(line_end_sample, start_sample + int(self.sr * (duration_ms / 1000.0)))
                 play_buf = master[start_sample : max(start_sample, line_end_sample)]
+                has_bg_audio = bool(play_buf.shape[0] > 0 and float(np.max(np.abs(play_buf))) > 1e-6)
 
             played_duration_ms = max(50, int((play_buf.shape[0] / float(self.sr)) * 1000.0))
             if play_buf.shape[0] > 0:
-                self._pb_context = {
-                    "cursor_ms": abs_start_ms,
-                    "duration_ms": duration_ms,
-                    "mode": "LINE_ONLY",
-                    "line_id": line.id,
-                    "word_id": word.id if word else None,
-                    "loop": bool(loop),
-                }
-                self._route_and_play_playback_buffer(
-                    play_buf=play_buf,
-                    project=project,
-                    abs_start_ms=abs_start_ms,
-                    played_duration_ms=played_duration_ms,
-                    line=line,
-                    rel_word_ms=rel_word_ms,
-                    is_line_only=True,
-                    loop=loop,
-                    preserve_pos_samples=preserve_pos_samples,
-                )
+                self._pb_context = {"cursor_ms": abs_start_ms, "duration_ms": duration_ms, "mode": "LINE_ONLY", "line_id": line.id, "word_id": word.id if word else None, "loop": bool(loop)}
+                self._route_and_play_playback_buffer(play_buf=play_buf, project=project, abs_start_ms=abs_start_ms, played_duration_ms=played_duration_ms, line=line, rel_word_ms=rel_word_ms, is_line_only=True, loop=loop, preserve_pos_samples=preserve_pos_samples)
 
-            return {
-                "ok": True,
-                "is_playing": True,
-                "mode": "LINE_ONLY",
-                "line_id": line.id,
-                "word_id": word.id if word else None,
-                "word_text": word.text if word else "",
-                "cursor_ms": abs_start_ms,
-                "line_end_ms": line.start_ms + rel_word_ms + played_duration_ms,
-                "played_duration_ms": played_duration_ms,
-                "loop": bool(loop),
-                "spoken": (
-                    f"Reproduzindo fala de {line.speaker} a partir de '{word.text}'."
-                    if word
-                    else f"Reproduzindo fala de {line.speaker}."
-                ),
-            }
+            unvoiced_msg = f"Fala de {line.speaker} ainda sem áudio gerado. Pressione G para sintetizar a voz." if no_voice else ""
+            return {"ok": True, "is_playing": True, "no_audio_generated": bool(no_voice), "has_background_audio": bool(has_bg_audio), "unvoiced_spoken": unvoiced_msg, "mode": "LINE_ONLY", "line_id": line.id, "word_id": word.id if word else None, "word_text": word.text if word else "", "cursor_ms": abs_start_ms, "line_end_ms": line.start_ms + rel_word_ms + played_duration_ms, "played_duration_ms": played_duration_ms, "loop": bool(loop), "spoken": (f"Reproduzindo fala de {line.speaker} a partir de '{word.text}'." if word else f"Reproduzindo fala de {line.speaker}.")}
 
-        # 4. Modo CONTINUOUS (Ctrl+Espaço): reproduz do token atual em diante até o fim da história.
-        # Quando o cursor está na 1ª palavra da fala (rel_word_ms == 0), inclui automaticamente
-        # qualquer antecedência (pré-roll de música/ambiência/SFX com offset_ms < 0) ancorada nesta fala!
+        # 4. Modo CONTINUOUS (Ctrl+Espaço)
+        preroll_hit = False
         if line is not None and rel_word_ms == 0:
             line_word_ids = {w.id for w in line.words}
             for act in project.acts:
@@ -3234,74 +3056,59 @@ class AudioEngine:
                     if any(ln.id == line.id for ln in sc.lines):
                         is_first_in_sc = bool(sc.lines and sc.lines[0].id == line.id)
                         for evt in getattr(sc, "scene_events", []) or []:
-                            if getattr(evt, "muted", False):
-                                continue
-                            if int(getattr(evt, "offset_ms", 0) or 0) < 0:
-                                is_attached = (evt.anchor_word_id in line_word_ids) or (
-                                    evt.anchor_word_id is None and is_first_in_sc
-                                )
-                                if is_attached:
+                            if not getattr(evt, "muted", False):
+                                has_preroll_off = int(getattr(evt, "offset_ms", 0) or 0) < 0
+                                has_scene_pre = is_first_in_sc and evt.layer in (StemLayer.AMBIENCE, StemLayer.MUSIC) and int(getattr(sc, "intro_preroll_ms", 0) or 0) > 0
+                                if (has_preroll_off or has_scene_pre) and ((evt.anchor_word_id in line_word_ids) or (evt.anchor_word_id is None and is_first_in_sc) or has_scene_pre):
                                     ev_s, _ = self.resolve_event_timeline_window(project, evt)
                                     if ev_s < abs_start_ms:
-                                        abs_start_ms = ev_s
+                                        abs_start_ms = ev_s; preroll_hit = True
                         break
+        if not preroll_hit:
+            cont_pre = int(getattr(project.settings, "continuous_preroll_ms", 0) or 0)
+            if cont_pre > 0 and cursor_ms is not None and duration_ms is None:
+                abs_start_ms = max(0, abs_start_ms - min(5000, cont_pre))
+
+        last_line_end_ms = max((ln.end_ms for act in project.acts for sc in act.scenes for ln in sc.lines), default=14000)
+        rem_story_ms = max(50, (last_line_end_ms + 350) - abs_start_ms)
+        if (self._mix_dirty or self._cached_mix_master is None) and duration_ms is None and rem_story_ms > 18000 and not getattr(self, "_headless_test_stream_disabled", False):
+            play_buf = self._render_fast_window(project, abs_start_ms, 15000)
+            played_duration_ms = rem_story_ms
+            self._pb_context = {"cursor_ms": abs_start_ms, "duration_ms": duration_ms, "mode": "CONTINUOUS", "line_id": line.id if line else None, "word_id": word.id if word else None, "loop": bool(loop)}
+            self._route_and_play_playback_buffer(play_buf=play_buf, project=project, abs_start_ms=abs_start_ms, played_duration_ms=played_duration_ms, line=line, rel_word_ms=0, is_line_only=False, loop=loop, preserve_pos_samples=preserve_pos_samples)
+            proj_snapshot = project.model_copy(deep=True)
+            def _bg_swap(target_abs: int = abs_start_ms, proj_snap: ProjectModel = proj_snapshot) -> None:
+                try:
+                    with self._render_lock:
+                        vb, bgb, _ = self.render_full_mix(proj_snap)
+                        mst = self._apply_project_master_stage(proj_snap, vb + bgb)
+                    ss = min(mst.shape[0], max(0, int(self.sr * (target_abs / 1000.0))))
+                    se = max(ss, min(mst.shape[0], int(self.sr * ((last_line_end_ms + 350) / 1000.0))))
+                    full_buf = self._resample_for_stream(np.ascontiguousarray(np.clip(mst[ss:se], -0.99, 0.99), dtype=np.float32))
+                    mon_full = self._build_split_monitor_buf(full_buf) if self.split_monitoring_enabled else None
+                    if full_buf.shape[0] > 0:
+                        with self._pb_lock:
+                            if self._pb_buffer is not None and self._pb_abs_start_ms == target_abs and self._pb_context and self._pb_context.get("mode") == "CONTINUOUS":
+                                self._pb_buffer = full_buf
+                                if self.split_monitoring_enabled and mon_full is not None:
+                                    self._monitor_buffer = mon_full
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).debug("Falha no hot-swap contínuo em segundo plano: %s", exc)
+            threading.Thread(target=_bg_swap, daemon=True).start()
+            return {"ok": True, "is_playing": True, "mode": "CONTINUOUS", "line_id": line.id if line else None, "word_id": word.id if word else None, "word_text": word.text if word else "", "cursor_ms": abs_start_ms, "played_duration_ms": played_duration_ms, "loop": bool(loop), "spoken": (f"Reproduzindo da palavra '{word.text}' em diante." if word else f"Reproduzindo em {(abs_start_ms / 1000.0):.1f}s em diante.")}
 
         voice_bus, bg_bus, _ = self.render_full_mix(project)
-        master = np.clip(voice_bus + bg_bus, -0.98, 0.98)
-        if getattr(project, "master_fx_chain", None):
-            res_m = self.vst_host.process_chain_with_auto_gain(master, project.master_fx_chain)
-            master = res_m[0] if isinstance(res_m, tuple) else res_m
-            master = np.clip(master, -0.98, 0.98)
+        master = self._apply_project_master_stage(project, voice_bus + bg_bus)
         start_sample = min(master.shape[0], max(0, int(self.sr * (abs_start_ms / 1000.0))))
-        last_line_end_ms = max(
-            (ln.end_ms for act in project.acts for sc in act.scenes for ln in sc.lines),
-            default=14000,
-        )
         story_end_sample = min(master.shape[0], int(self.sr * ((last_line_end_ms + 350) / 1000.0)))
-        if duration_ms is not None and duration_ms > 0:
-            end_sample = min(master.shape[0], start_sample + int(self.sr * (duration_ms / 1000.0)))
-        else:
-            end_sample = max(start_sample, story_end_sample)
-
+        end_sample = min(master.shape[0], start_sample + int(self.sr * (duration_ms / 1000.0))) if (duration_ms is not None and duration_ms > 0) else max(start_sample, story_end_sample)
         play_buf = master[start_sample:end_sample]
         played_duration_ms = max(50, int((play_buf.shape[0] / float(self.sr)) * 1000.0))
         if play_buf.shape[0] > 0:
-            self._pb_context = {
-                "cursor_ms": abs_start_ms,
-                "duration_ms": duration_ms,
-                "mode": "CONTINUOUS",
-                "line_id": line.id if line else None,
-                "word_id": word.id if word else None,
-                "loop": bool(loop),
-            }
-            self._route_and_play_playback_buffer(
-                play_buf=play_buf,
-                project=project,
-                abs_start_ms=abs_start_ms,
-                played_duration_ms=played_duration_ms,
-                line=line,
-                rel_word_ms=0,
-                is_line_only=False,
-                loop=loop,
-                preserve_pos_samples=preserve_pos_samples,
-            )
-
-        return {
-            "ok": True,
-            "is_playing": True,
-            "mode": "CONTINUOUS",
-            "line_id": line.id if line else None,
-            "word_id": word.id if word else None,
-            "word_text": word.text if word else "",
-            "cursor_ms": abs_start_ms,
-            "played_duration_ms": played_duration_ms,
-            "loop": bool(loop),
-            "spoken": (
-                f"Reproduzindo da palavra '{word.text}' em diante."
-                if word
-                else f"Reproduzindo em {(abs_start_ms / 1000.0):.1f}s em diante."
-            ),
-        }
+            self._pb_context = {"cursor_ms": abs_start_ms, "duration_ms": duration_ms, "mode": "CONTINUOUS", "line_id": line.id if line else None, "word_id": word.id if word else None, "loop": bool(loop)}
+            self._route_and_play_playback_buffer(play_buf=play_buf, project=project, abs_start_ms=abs_start_ms, played_duration_ms=played_duration_ms, line=line, rel_word_ms=0, is_line_only=False, loop=loop, preserve_pos_samples=preserve_pos_samples)
+        return {"ok": True, "is_playing": True, "mode": "CONTINUOUS", "line_id": line.id if line else None, "word_id": word.id if word else None, "word_text": word.text if word else "", "cursor_ms": abs_start_ms, "played_duration_ms": played_duration_ms, "loop": bool(loop), "spoken": (f"Reproduzindo da palavra '{word.text}' em diante." if word else f"Reproduzindo em {(abs_start_ms / 1000.0):.1f}s em diante.")}
 
     def get_playback_position_ms(self) -> Optional[int]:
         """
@@ -3320,7 +3127,7 @@ class AudioEngine:
             return None
         pos = int(self._pb_pos)
         pos = pos % buf_len if self._pb_loop else min(pos, buf_len)
-        return int(self._pb_abs_start_ms + (pos * 1000.0) / float(self.sr))
+        return int(self._pb_abs_start_ms + (pos * 1000.0) / float(self._stream_sr or self.sr))
 
     def is_timeline_playing(self) -> bool:
         with self._pb_lock:
@@ -3412,48 +3219,43 @@ class AudioEngine:
         self._play_buffer_nonblocking(buf)
         return buf
 
-    def _route_and_play_playback_buffer(
-        self,
-        play_buf: np.ndarray,
-        project: ProjectModel,
-        abs_start_ms: int,
-        played_duration_ms: int,
-        line: Optional[DialogueLine] = None,
-        rel_word_ms: int = 0,
-        is_line_only: bool = True,
-        loop: bool = False,
-        preserve_pos_samples: Optional[int] = None,
-    ) -> None:
-        """
-        Fiação acústica limpa: reproduz o áudio da fala/cena sem injetar bipes sintéticos em cima da voz,
-        mantendo proteção contra clipping ([-0.99, 0.99]) e roteamento Split-Monitoring.
-        """
+    def _resample_for_stream(self, buf: np.ndarray) -> np.ndarray:
+        target_sr = int(getattr(self, "_stream_sr", self.sr) or self.sr)
+        if target_sr == self.sr or buf.size == 0:
+            return buf
+        g = math.gcd(target_sr, self.sr)
+        up, down = target_sr // g, self.sr // g
+        if max(up, down) > 2048:
+            frac = Fraction(target_sr, self.sr).limit_denominator(1024)
+            up, down = frac.numerator, frac.denominator
+        if up == down:
+            return buf
+        return np.ascontiguousarray(signal.resample_poly(buf, up, down, axis=0), dtype=np.float32)
+
+    def _build_split_monitor_buf(self, out_buf: np.ndarray) -> np.ndarray:
+        mon_buf = out_buf.copy()
+        sr_eff = int(getattr(self, "_stream_sr", self.sr) or self.sr)
+        delay_samples = int(sr_eff * 0.003)
+        if delay_samples > 0 and mon_buf.shape[0] > delay_samples:
+            mon_buf[:delay_samples, 1] = 0.0
+            mon_buf[delay_samples:, 1] = out_buf[:-delay_samples, 1]
+        return mon_buf
+
+    def _route_and_play_playback_buffer(self, play_buf: np.ndarray, project: ProjectModel, abs_start_ms: int, played_duration_ms: int, line: Optional[DialogueLine] = None, rel_word_ms: int = 0, is_line_only: bool = True, loop: bool = False, preserve_pos_samples: Optional[int] = None) -> None:
+        """Fiação acústica limpa mantendo proteção contra clipping e Split-Monitoring."""
         if play_buf.shape[0] == 0:
             return
 
-        out_buf = np.clip(play_buf.copy(), -0.99, 0.99)
-        if out_buf.ndim == 1:
-            out_buf = np.column_stack([out_buf, out_buf])
-
-        # Roteamento Split-Monitoring (Gera canal secundário com offset binaural para monitoração)
+        out_buf = ensure_stereo_f32(np.clip(play_buf.copy(), -0.99, 0.99))
         if self.split_monitoring_enabled:
-            mon_buf = out_buf.copy()
-            delay_samples = int(self.sr * 0.003)
-            if mon_buf.shape[0] > delay_samples:
-                mon_buf[delay_samples:, 1] = out_buf[:-delay_samples, 1]
+            mon_buf = self._build_split_monitor_buf(out_buf)
             self._play_buffer_nonblocking(
-                out_buf,
-                monitor_buf=mon_buf,
-                abs_start_ms=abs_start_ms,
-                loop=loop,
-                preserve_pos_samples=preserve_pos_samples,
+                out_buf, monitor_buf=mon_buf, abs_start_ms=abs_start_ms,
+                loop=loop, preserve_pos_samples=preserve_pos_samples,
             )
         else:
             self._play_buffer_nonblocking(
-                out_buf,
-                abs_start_ms=abs_start_ms,
-                loop=loop,
-                preserve_pos_samples=preserve_pos_samples,
+                out_buf, abs_start_ms=abs_start_ms, loop=loop, preserve_pos_samples=preserve_pos_samples,
             )
 
     def _play_buffer_nonblocking(
@@ -3464,44 +3266,31 @@ class AudioEngine:
         loop: bool = False,
         preserve_pos_samples: Optional[int] = None,
     ) -> None:
-        """
-        Troca o buffer do OutputStream persistente (sem sd.play/sd.stop).
-        - abs_start_ms: posição na linha do tempo do sample 0 (None = áudio fora da timeline:
-          earcons, previews de SFX, micro-loops...).
-        - loop: quando True o callback volta ao início do buffer em vez de encerrar.
-        - preserve_pos_samples: quando informado, preserva a posição de reprodução exata em samples
-          para hot-swap em tempo real (ex.: ajuste de volume com a fala tocando).
-        """
+        """Troca o buffer do OutputStream persistente (sem sd.play/sd.stop)."""
         if stereo_buf.size == 0:
             return
+        if HAS_SOUNDDEVICE and not getattr(self, "_headless_test_stream_disabled", False) and self.main_output_device_id is None:
+            cur_def = sd.default.device[1] if isinstance(sd.default.device, (list, tuple)) and len(sd.default.device) > 1 else None
+            if cur_def is not None and int(cur_def) >= 0 and getattr(self, "_opened_default_out_dev", cur_def) != cur_def:
+                self._init_persistent_stream()
         if self._stream is None or not getattr(self._stream, "active", False):
             self._init_persistent_stream()
-        buf_copy = np.ascontiguousarray(
-            stereo_buf[:, :2] if stereo_buf.ndim > 1 else np.column_stack([stereo_buf, stereo_buf]),
-            dtype=np.float32,
-        )
+        buf_copy = self._resample_for_stream(ensure_stereo_f32(stereo_buf))
+        mon_copy = None
+        if self.split_monitoring_enabled:
+            if monitor_buf is not None and monitor_buf.size > 0:
+                mon_copy = self._resample_for_stream(ensure_stereo_f32(monitor_buf))
+            else:
+                mon_copy = buf_copy.copy()
         with self._pb_lock:
             self._pb_buffer = buf_copy
-            if preserve_pos_samples is not None and buf_copy.shape[0] > 0:
-                self._pb_pos = max(0, min(int(preserve_pos_samples), buf_copy.shape[0] - 1))
-            else:
-                self._pb_pos = 0
+            self._pb_pos = max(0, min(int(preserve_pos_samples), buf_copy.shape[0] - 1)) if (preserve_pos_samples is not None and buf_copy.shape[0] > 0) else 0
             self._pb_abs_start_ms = int(abs_start_ms) if abs_start_ms is not None else None
             self._pb_loop = bool(loop)
 
-            # Buffer para stream secundário de monitoração (Split-Monitoring)
-            if self.split_monitoring_enabled:
-                if monitor_buf is not None and monitor_buf.size > 0:
-                    self._monitor_buffer = np.ascontiguousarray(
-                        monitor_buf[:, :2] if monitor_buf.ndim > 1 else np.column_stack([monitor_buf, monitor_buf]),
-                        dtype=np.float32,
-                    )
-                else:
-                    self._monitor_buffer = buf_copy.copy()
-                if preserve_pos_samples is not None and self._monitor_buffer.shape[0] > 0:
-                    self._monitor_pos = max(0, min(int(preserve_pos_samples), self._monitor_buffer.shape[0] - 1))
-                else:
-                    self._monitor_pos = 0
+            if self.split_monitoring_enabled and mon_copy is not None:
+                self._monitor_buffer = mon_copy
+                self._monitor_pos = max(0, min(int(preserve_pos_samples), mon_copy.shape[0] - 1)) if (preserve_pos_samples is not None and mon_copy.shape[0] > 0) else 0
             else:
                 self._monitor_buffer = None
                 self._monitor_pos = 0
@@ -3530,22 +3319,34 @@ class AudioEngine:
             ctx = dict(self._pb_context) if self._pb_context else None
 
         if is_playing and ctx is not None:
-            res = self.play_story_from_cursor(
-                project=project,
-                cursor_ms=ctx.get("cursor_ms"),
-                duration_ms=ctx.get("duration_ms"),
-                mode=ctx.get("mode", "LINE_ONLY"),
-                line_id=ctx.get("line_id") or line_id,
-                word_id=ctx.get("word_id") or word_id,
-                loop=bool(ctx.get("loop", False)),
-                preserve_pos_samples=cur_pos_samples,
-            )
-            return {
-                "ok": True,
-                "mode": "LIVE_HOT_SWAP",
-                "preserved_pos_samples": cur_pos_samples,
-                "playback": res,
-            }
+            same_line = line_id is None or ctx.get("line_id") == line_id
+            if same_line:
+                res = self.play_story_from_cursor(
+                    project=project,
+                    cursor_ms=ctx.get("cursor_ms"),
+                    duration_ms=ctx.get("duration_ms"),
+                    mode=ctx.get("mode", "LINE_ONLY"),
+                    line_id=ctx.get("line_id") or line_id,
+                    word_id=ctx.get("word_id") or word_id,
+                    loop=bool(ctx.get("loop", False)),
+                    preserve_pos_samples=cur_pos_samples,
+                )
+                return {
+                    "ok": True,
+                    "mode": "LIVE_HOT_SWAP",
+                    "preserved_pos_samples": cur_pos_samples,
+                    "playback": res,
+                }
+            # O cursor já mudou para outra fala: limpa a reprodução anterior sem puxar a seleção para trás
+            with self._pb_lock:
+                self._pb_buffer = None
+                self._pb_pos = 0
+                self._pb_abs_start_ms = None
+                self._pb_loop = False
+                self._pb_context = None
+                self._monitor_buffer = None
+                self._monitor_pos = 0
+            project.is_playing = False
 
         # Reprodução parada: renderiza micro-preview curto (~1.2s) da fala/palavra/seleção atual
         target_line_id = line_id or project.selected_line_id
@@ -3598,7 +3399,7 @@ class AudioEngine:
 
         abs_start = line.start_ms + rel_start_ms
         bg_slice = self._render_bg_slice_for_window(project, abs_start, v_slice)
-        preview_buf = np.clip(v_slice + bg_slice, -0.98, 0.98).astype(np.float32)
+        preview_buf = self._apply_project_master_stage(project, v_slice + bg_slice)
         self._play_buffer_nonblocking(preview_buf, abs_start_ms=None, loop=False)
         return {
             "ok": True,
@@ -3797,37 +3598,8 @@ class AudioEngine:
         out[-f:] *= ramp[::-1]
         return out
 
-    _PROCLITIC_WORDS = {
-        "a", "o", "as", "os", "um", "uma", "uns", "umas",
-        "de", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos",
-        "por", "pelo", "pela", "para", "pra", "pro", "com", "sem",
-        "que", "se", "me", "te", "lhe", "ao", "aos", "à", "às", "e", "ou", "mas",
-    }
-
     def _detect_segment_acoustic_onset_samp(self, seg: np.ndarray, expected_samp: int, max_search_ms: float = 220.0) -> int:
-        n = seg.shape[0]
-        if n <= 4:
-            return 0
-        mono = 0.5 * (seg[:, 0] + seg[:, 1]) if seg.ndim > 1 else seg
-        win = max(16, int(self.sr * 0.010))
-        if n <= win:
-            return max(0, min(n - 1, expected_samp))
-        rms_env = np.sqrt(np.convolve(mono * mono, np.ones(win, dtype=np.float32) / win, mode="valid"))
-        peak_rms = float(np.max(rms_env)) if rms_env.size > 0 else 0.0
-        if peak_rms < 1e-4:
-            return max(0, min(n - 1, expected_samp))
-        search_end = min(rms_env.size, max(expected_samp + int(self.sr * 0.16), int(self.sr * (max_search_ms / 1000.0))))
-        # Limiar de fonação real (evita falso disparo em inspiração suave de 100-300ms antes da fala)
-        thresh = max(0.028, min(0.065, peak_rms * 0.22))
-        sustain_samps = max(1, int(self.sr * 0.035))
-        above = np.where(rms_env[:search_end] >= thresh)[0]
-        for idx_cand in above:
-            end_chk = min(rms_env.size, int(idx_cand) + sustain_samps)
-            if float(np.mean(rms_env[int(idx_cand) : end_chk])) >= thresh * 0.85:
-                return max(0, int(idx_cand) - int(self.sr * 0.008))
-        if above.size > 0:
-            return int(above[0])
-        return max(0, min(n - 1, expected_samp))
+        return detect_segment_acoustic_onset_samp(seg, self.sr, expected_samp, max_search_ms=max_search_ms)
 
     def _calibrate_track_words_from_cache_and_audio(
         self,
@@ -3857,8 +3629,8 @@ class AudioEngine:
                             out_w[idx].start_ms = t_base + rs
                             out_w[idx].end_ms = t_base + re_ms
                         has_valid_meta_json = True
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _ = _exc
         # Corrige atraso de timestamp da 1ª palavra causado por tags iniciais ([warm, ...]) sem esmagar a duração em respiração prévia
         if not is_offline_synth and sig.shape[0] > int(self.sr * 0.12):
             w0_rel_s = max(0, out_w[0].start_ms - t_base)
@@ -3889,41 +3661,7 @@ class AudioEngine:
         s0: int,
         w_idx: int,
     ) -> bool:
-        """
-        Verifica se existe um vale acústico genuíno (pausa/queda real de energia fonética)
-        entre a palavra w_idx e w_idx+1 em TODAS as faixas ativas.
-        Impede que o modo SUBBLOCKS corte no meio de palavras conectadas (legato).
-        """
-        if not track_raws or not track_words_list:
-            return True
-        win = max(16, int(self.sr * 0.010))
-        for ti, sig in enumerate(track_raws):
-            tw = track_words_list[ti]
-            if w_idx + 1 >= len(tw):
-                return True
-            prev_s_ms = max(0.0, float(tw[w_idx].start_ms - s0))
-            prev_e_ms = max(prev_s_ms + 30.0, float(tw[w_idx].end_ms - s0))
-            next_s_ms = max(prev_e_ms, float(tw[w_idx + 1].start_ms - s0))
-            next_e_ms = max(next_s_ms + 30.0, float(tw[w_idx + 1].end_ms - s0))
-            gap_ms = next_s_ms - prev_e_ms
-            # A ElevenLabs usa 80ms como passo padrão entre palavras coladas; se gap <= 85ms, exige vale acústico profundo no WAV
-            mono = 0.5 * (sig[:, 0] + sig[:, 1]) if sig.ndim > 1 else sig
-            n = mono.shape[0]
-            b_a = max(0, min(n - 1, int(self.sr * (prev_e_ms - 35.0) / 1000.0)))
-            b_b = max(b_a + 1, min(n, int(self.sr * (next_s_ms + 35.0) / 1000.0)))
-            w_a = max(0, min(n - 1, int(self.sr * prev_s_ms / 1000.0)))
-            w_b = max(w_a + 1, min(n, int(self.sr * next_e_ms / 1000.0)))
-            bnd_seg = mono[b_a:b_b]
-            w_seg = mono[w_a:w_b]
-            if bnd_seg.shape[0] > win and w_seg.shape[0] > win:
-                bnd_env = np.sqrt(np.convolve(bnd_seg * bnd_seg, np.ones(win, dtype=np.float32) / win, mode="valid"))
-                w_env = np.sqrt(np.convolve(w_seg * w_seg, np.ones(win, dtype=np.float32) / win, mode="valid"))
-                min_bnd_rms = float(np.min(bnd_env)) if bnd_env.size > 0 else 0.0
-                peak_w_rms = float(np.max(w_env)) if w_env.size > 0 else 1e-4
-                # Exige queda acústica real (silêncio ou oclusiva limpa <= 0.015 e <= 10% do pico das palavras adjacentes)
-                if min_bnd_rms > 0.015 or min_bnd_rms > peak_w_rms * 0.10:
-                    return False
-        return True
+        return has_clear_acoustic_valley_across_tracks(self.sr, track_raws, track_words_list, s0, w_idx)
 
     @classmethod
     def _build_chorus_word_groups(
@@ -3937,90 +3675,11 @@ class AudioEngine:
         s0: int = 0,
         engine_self: Optional["AudioEngine"] = None,
     ) -> List[Tuple[int, int]]:
-        punct_Tuple = (",", ".", "!", "?", ";", ":", "…", "—")
-        groups: List[Tuple[int, int]] = []
-        g_start = idx_a
-        if technique == "PHRASES":
-            for k in range(idx_a, idx_b + 1):
-                w_txt = (words[k].text or "").rstrip()
-                has_punct = w_txt.endswith(punct_Tuple)
-                chunk_len = k - g_start + 1
-                if k == idx_b or has_punct or chunk_len >= 10:
-                    groups.append((g_start, k))
-                    g_start = k + 1
-            if len(groups) == 1 and (idx_b - idx_a + 1) >= 5:
-                mid = (idx_a + idx_b) // 2
-                w_mid_clean = (words[mid].text or "").strip().lower().rstrip(".,!?;:…—")
-                if w_mid_clean in cls._PROCLITIC_WORDS and mid > idx_a:
-                    mid -= 1
-                groups = [(idx_a, mid), (mid + 1, idx_b)]
-            return groups
-
-        # SUBBLOCKS: unidades fonológicas curtas de 2 a 3 palavras, cortando apenas onde há pontuação ou vale acústico genuíno em todas as vozes
-        k = idx_a
-        while k <= idx_b:
-            w_txt = (words[k].text or "").rstrip()
-            w_clean = w_txt.lower().rstrip(".,!?;:…—")
-            has_punct = w_txt.endswith(punct_Tuple)
-            chunk_len = k - g_start + 1
-            remaining_after = idx_b - k
-
-            gap_to_next_ms = 999.0
-            max_gap_to_next_ms = 999.0
-            if k + 1 <= idx_b:
-                if track_words_list:
-                    gaps = [
-                        max(0.0, float(tw[k + 1].start_ms - tw[k].end_ms))
-                        for tw in track_words_list
-                        if k + 1 < len(tw)
-                    ]
-                    gap_to_next_ms = float(np.min(gaps)) if gaps else 0.0
-                    max_gap_to_next_ms = float(np.max(gaps)) if gaps else 0.0
-                else:
-                    cur_end = getattr(words[k], "end_ms", 0) or 0
-                    nxt_start = getattr(words[k + 1], "start_ms", 0) or 0
-                    gap_to_next_ms = max(0.0, float(nxt_start - cur_end))
-                    max_gap_to_next_ms = gap_to_next_ms
-
-            has_valley = True
-            if k + 1 <= idx_b and engine_self is not None and track_raws and track_words_list:
-                has_valley = engine_self._has_clear_acoustic_valley_across_tracks(
-                    track_raws, track_words_list, s0, k
-                )
-
-            if k == idx_b or has_punct:
-                groups.append((g_start, k))
-                g_start = k + 1
-            elif w_clean in cls._PROCLITIC_WORDS:
-                # Palavra proclítica ("por", "de", "ou", "em") nunca termina um sub-bloco; cola sempre na palavra seguinte
-                pass
-            elif remaining_after == 1 and not has_punct and not has_valley:
-                # Impede deixar 1 palavra final isolada se ela está acusticamente ligada à palavra anterior
-                pass
-            elif (
-                chunk_len == 1
-                and has_valley
-                and max_gap_to_next_ms >= 140.0
-                and remaining_after >= 2
-                and ((words[k + 1].text or "").strip().lower().rstrip(".,!?;:…—") in cls._PROCLITIC_WORDS)
-            ):
-                # Palavra inicial seguida de pausa respiratória real antes de locução proclítica (ex.: "seja | por escolha sua...")
-                groups.append((g_start, k))
-                g_start = k + 1
-            elif chunk_len >= 4 and has_valley:
-                groups.append((g_start, k))
-                g_start = k + 1
-            elif chunk_len >= 2 and has_valley and (gap_to_next_ms >= 80.0 or max_gap_to_next_ms >= 120.0):
-                groups.append((g_start, k))
-                g_start = k + 1
-            elif k + 1 <= idx_b and chunk_len >= 2:
-                next_clean = (words[k + 1].text or "").strip().lower().rstrip(".,!?;:…—")
-                if next_clean in cls._PROCLITIC_WORDS and (k + 2 <= idx_b) and has_valley:
-                    groups.append((g_start, k))
-                    g_start = k + 1
-            k += 1
-
-        return groups
+        sr = int(getattr(engine_self, "sr", 44100) or 44100)
+        return build_chorus_word_groups(
+            words, idx_a, idx_b, technique, sr=sr,
+            track_raws=track_raws, track_words_list=track_words_list, s0=s0,
+        )
 
     def align_multi_track_chorus(
         self,
@@ -4201,17 +3860,31 @@ class AudioEngine:
             engine_self=self,
         )
         n_groups = len(groups)
+        macro_phrases = (
+            list(groups)
+            if resolved_tech == "PHRASES"
+            else self._build_chorus_word_groups(
+                words,
+                idx_a,
+                idx_b,
+                "PHRASES",
+                track_raws=track_raws,
+                track_words_list=track_words_list,
+                s0=s0,
+                engine_self=self,
+            )
+        )
+        n_macros = len(macro_phrases)
         punct_Tuple = (",", ".", "!", "?", ";", ":", "…", "—")
 
-        # Fronteiras de corte antes de idx_a, entre os subgrupos e depois de idx_b em cada faixa
-        split_samps = [[0] * (n_groups + 1) for _ in range(n_tracks)]
+        # Cortes físicos existem SOMENTE antes de idx_a, entre macro-frases (pontuação/pausa) e após idx_b
+        split_samps = [[0] * (n_macros + 1) for _ in range(n_tracks)]
         lead_breath_segs: List[Optional[np.ndarray]] = [None] * n_tracks
         lead_breath_onsets: List[int] = [0] * n_tracks
         for ti in range(n_tracks):
             sig = track_raws[ti]
             tw = track_words_list[ti]
             if idx_a == 0:
-                # Separa o arco de respiração inicial (se existir antes da 1ª palavra) para alinhar a respiração E a 1ª palavra!
                 w0_s_ms = max(0.0, float(tw[0].start_ms - s0))
                 w0_e_ms = max(w0_s_ms + 80.0, float(tw[0].end_ms - s0))
                 mono_t = 0.5 * (sig[:, 0] + sig[:, 1]) if sig.ndim > 1 else sig
@@ -4227,11 +3900,9 @@ class AudioEngine:
                         if float(np.mean(env_t[int(c_idx) : min(env_t.size, int(c_idx) + sust_v)])) >= th_v * 0.85:
                             vowel_s = int(c_idx)
                             break
-                    # Recua da vogal até o vale silencioso para incluir a consoante inicial da 1ª palavra no bloco da palavra
                     word_cut = min(env_t.size - 1, max(0, vowel_s))
                     while word_cut > 0 and env_t[word_cut] > 0.0032:
                         word_cut -= 1
-                    # Verifica se há um arco de respiração audível antes de word_cut
                     pre_lim = max(0, word_cut - int(self.sr * 0.015))
                     b_cands = np.where(env_t[:pre_lim] >= 0.0030)[0] if pre_lim > 0 else np.array([], dtype=int)
                     if b_cands.size > 0 and word_cut > int(self.sr * 0.16):
@@ -4241,68 +3912,157 @@ class AudioEngine:
                         zc_bs = self.dsp.find_nearest_zero_crossing(sig, b_s, search_window_ms=12)
                         zc_be = min(zc_cut, self.dsp.find_nearest_zero_crossing(sig, b_e, search_window_ms=12))
                         if zc_be > zc_bs + int(self.sr * 0.06):
-                            b_seg = self._apply_fade_edges_stereo(sig[zc_bs:zc_be, :2], self.sr, fade_ms=12.0)
-                            lead_breath_segs[ti] = b_seg
+                            lead_breath_segs[ti] = self._apply_fade_edges_stereo(sig[zc_bs:zc_be, :2], self.sr, fade_ms=12.0)
                             lead_breath_onsets[ti] = max(0, int(b_cands[0]) - zc_bs)
                             split_samps[ti][0] = zc_cut
                         else:
                             split_samps[ti][0] = zc_cut
                     elif w0_s_ms > 240.0:
-                        lead_min = max(0.0, w0_s_ms - 180.0)
-                        lead_max = max(lead_min + 20.0, w0_s_ms - 40.0)
-                        split_samps[ti][0] = self._find_quiet_zero_crossing(sig, lead_min, lead_max)
+                        split_samps[ti][0] = self._find_quiet_zero_crossing(
+                            sig, max(0.0, w0_s_ms - 180.0), max(20.0, w0_s_ms - 40.0)
+                        )
                     else:
                         split_samps[ti][0] = 0
                 else:
                     split_samps[ti][0] = 0
             else:
-                prev_e_ms = max(0, tw[idx_a - 1].end_ms - s0)
-                curr_s_ms = max(0, tw[idx_a].start_ms - s0)
-                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms)) - 45.0)
-                s_max = max(s_min + 20.0, max(float(prev_e_ms), float(curr_s_ms)) + 35.0)
-                split_samps[ti][0] = self._find_quiet_zero_crossing(sig, s_min, s_max)
-
-            if idx_b >= len(words) - 1:
-                split_samps[ti][n_groups] = sig.shape[0]
-            else:
-                prev_e_ms = max(0, tw[idx_b].end_ms - s0)
-                curr_s_ms = max(0, tw[idx_b + 1].start_ms - s0)
-                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms)) - 45.0)
-                s_max = max(s_min + 20.0, max(float(prev_e_ms), float(curr_s_ms)) + 35.0)
-                split_samps[ti][n_groups] = self._find_quiet_zero_crossing(sig, s_min, s_max)
-
-            for gi in range(1, n_groups):
-                prev_e_ms = max(0, tw[groups[gi - 1][1]].end_ms - s0)
-                curr_s_ms = max(0, tw[groups[gi][0]].start_ms - s0)
-                s_min = max(0.0, min(float(prev_e_ms), float(curr_s_ms)) - 45.0)
-                s_max = max(s_min + 20.0, max(float(prev_e_ms), float(curr_s_ms)) + 35.0)
-                split_samps[ti][gi] = max(
-                    split_samps[ti][gi - 1] + 1,
-                    min(split_samps[ti][n_groups], self._find_quiet_zero_crossing(sig, s_min, s_max)),
+                split_samps[ti][0] = find_phrase_valley_cut_sample(
+                    sig, self.sr, tw[idx_a - 1].start_ms - s0, tw[idx_a - 1].end_ms - s0,
+                    tw[idx_a].start_ms - s0, tw[idx_a].end_ms - s0,
                 )
 
-        # Extrai segmentos e calcula ataques fonéticos (onset_samps) de cada grupo
-        seg_list: List[List[np.ndarray]] = [[np.zeros((0, 2), dtype=np.float32)] * n_groups for _ in range(n_tracks)]
-        onset_samps = [[0] * n_groups for _ in range(n_tracks)]
-        for gi, (g_a, _g_b) in enumerate(groups):
+            if idx_b >= len(words) - 1:
+                split_samps[ti][n_macros] = sig.shape[0]
+            else:
+                split_samps[ti][n_macros] = find_phrase_valley_cut_sample(
+                    sig, self.sr, tw[idx_b].start_ms - s0, tw[idx_b].end_ms - s0,
+                    tw[idx_b + 1].start_ms - s0, tw[idx_b + 1].end_ms - s0,
+                )
+
+            for mi in range(1, n_macros):
+                p_idx = macro_phrases[mi - 1][1]
+                n_idx = macro_phrases[mi][0]
+                cut_s = find_phrase_valley_cut_sample(
+                    sig, self.sr, tw[p_idx].start_ms - s0, tw[p_idx].end_ms - s0,
+                    tw[n_idx].start_ms - s0, tw[n_idx].end_ms - s0,
+                )
+                split_samps[ti][mi] = max(split_samps[ti][mi - 1] + 1, min(split_samps[ti][n_macros], cut_s))
+
+        # Extrai cada macro-frase contínua e aplica WSOLA sem cortes internos (em frases ou sub-blocos)
+        seg_list: List[List[np.ndarray]] = [[np.zeros((0, 2), dtype=np.float32)] * n_macros for _ in range(n_tracks)]
+        onset_samps = [[0] * n_macros for _ in range(n_tracks)]
+        macro_word_rel_spans: List[List[List[Tuple[int, int]]]] = [[[] for _ in range(n_macros)] for _ in range(n_tracks)]
+
+        for mi, (m_a, m_b) in enumerate(macro_phrases):
+            raw_segs: List[np.ndarray] = []
             for ti in range(n_tracks):
                 sig = track_raws[ti]
                 tw = track_words_list[ti]
-                sa = split_samps[ti][gi]
-                sb = max(sa + 1, split_samps[ti][gi + 1])
-                seg = self._apply_fade_edges_stereo(sig[sa:sb, :2], self.sr, fade_ms=12.0)
-                seg_list[ti][gi] = seg
-                w_start_samp = int(self.sr * max(0, tw[g_a].start_ms - s0) / 1000.0)
-                expected_rel = max(0, min(seg.shape[0] // 2, w_start_samp - sa))
+                sa = split_samps[ti][mi]
+                sb = max(sa + 1, split_samps[ti][mi + 1])
+                raw_seg = sig[sa:sb, :2].copy()
+                raw_segs.append(raw_seg)
+                w_start_samp = int(self.sr * max(0, tw[m_a].start_ms - s0) / 1000.0)
+                expected_rel = max(0, min(raw_seg.shape[0] // 2, w_start_samp - sa))
                 if not track_is_offline[ti]:
-                    ac_rel = self._detect_segment_acoustic_onset_samp(seg, expected_rel, max_search_ms=180.0)
-                    onset_samps[ti][gi] = max(0, min(seg.shape[0] // 2, ac_rel))
+                    ac_rel = self._detect_segment_acoustic_onset_samp(raw_seg, expected_rel, max_search_ms=180.0)
+                    onset_samps[ti][mi] = max(0, min(raw_seg.shape[0] // 2, ac_rel))
                 else:
-                    onset_samps[ti][gi] = expected_rel
+                    onset_samps[ti][mi] = expected_rel
 
-        # Calcula posições sincronizadas de ataque (respiração inicial + grupos fonéticos)
+            sub_groups = [g for g in groups if g[0] >= m_a and g[1] <= m_b]
+            if not sub_groups:
+                sub_groups = [(m_a, m_b)]
+
+            if resolved_tech == "PHRASES" or len(sub_groups) <= 1:
+                post_lens = [max(1, raw_segs[ti].shape[0] - onset_samps[ti][mi]) for ti in range(n_tracks)]
+                target_post_len = int(round(float(np.median(post_lens))))
+                for ti in range(n_tracks):
+                    sa = split_samps[ti][mi]
+                    on_s = onset_samps[ti][mi]
+                    lead_part = raw_segs[ti][:on_s]
+                    body_part = raw_segs[ti][on_s:]
+                    tw = track_words_list[ti]
+                    orig_body_len = max(1, body_part.shape[0])
+                    if not track_is_offline[ti] and orig_body_len >= int(self.sr * 0.14):
+                        warped_body = wsola_time_scale_stereo(
+                            body_part, self.sr, target_post_len, min_ratio=0.80, max_ratio=1.24
+                        )
+                    else:
+                        warped_body = body_part
+                    scale_r = float(warped_body.shape[0]) / float(orig_body_len)
+                    full_seg = np.vstack([lead_part, warped_body]) if lead_part.shape[0] > 0 else warped_body
+                    seg_list[ti][mi] = self._apply_fade_edges_stereo(full_seg, self.sr, fade_ms=8.0)
+                    # Mapeia posições relativas ao ataque on_s após o ajuste WSOLA
+                    w_spans: List[Tuple[int, int]] = []
+                    w0_ref_samp = max(0, min(on_s, int(self.sr * max(0, tw[m_a].start_ms - s0) / 1000.0) - sa))
+                    body_end_rel_ms = int(round(full_seg.shape[0] * 1000.0 / self.sr))
+                    for w_idx in range(m_a, m_b + 1):
+                        ws_samp = int(self.sr * max(0, tw[w_idx].start_ms - s0) / 1000.0) - sa
+                        we_samp = int(self.sr * max(0, tw[w_idx].end_ms - s0) / 1000.0) - sa
+                        ws_rel = 0 if w_idx == m_a else max(0, ws_samp - on_s)
+                        we_rel = max(ws_rel + 1, we_samp - on_s)
+                        ws_new_ms = int(round((on_s + ws_rel * scale_r) * 1000.0 / self.sr))
+                        we_new_ms = min(body_end_rel_ms, int(round((on_s + we_rel * scale_r) * 1000.0 / self.sr)))
+                        if w_idx == m_a and w0_ref_samp == on_s:
+                            ws_new_ms = int(round(on_s * 1000.0 / self.sr))
+                        w_spans.append((ws_new_ms, max(ws_new_ms + 35, we_new_ms)))
+                    macro_word_rel_spans[ti][mi] = w_spans
+            else:
+                # SUBBLOCKS: WSOLA contínuo guiado pelas âncoras exatas dos sub-blocos internos (zero cortes/buracos)
+                track_anchors: List[List[int]] = []
+                for ti in range(n_tracks):
+                    sa = split_samps[ti][mi]
+                    on_s = onset_samps[ti][mi]
+                    body_len = max(1, raw_segs[ti].shape[0] - on_s)
+                    tw = track_words_list[ti]
+                    anc = [0]
+                    for s_i in range(1, len(sub_groups)):
+                        sub_first_w = sub_groups[s_i][0]
+                        w_samp = int(self.sr * max(0, tw[sub_first_w].start_ms - s0) / 1000.0) - sa
+                        rel_b = max(anc[-1] + int(self.sr * 0.04), min(body_len - int(self.sr * 0.04), w_samp - on_s))
+                        anc.append(rel_b)
+                    anc.append(body_len)
+                    track_anchors.append(anc)
+
+                target_anchors: List[int] = [0]
+                for s_i in range(len(sub_groups)):
+                    sub_durs = [max(1, track_anchors[ti][s_i + 1] - track_anchors[ti][s_i]) for ti in range(n_tracks)]
+                    target_anchors.append(target_anchors[-1] + int(round(float(np.median(sub_durs)))))
+
+                for ti in range(n_tracks):
+                    sa = split_samps[ti][mi]
+                    on_s = onset_samps[ti][mi]
+                    lead_part = raw_segs[ti][:on_s]
+                    body_part = raw_segs[ti][on_s:]
+                    tw = track_words_list[ti]
+                    if not track_is_offline[ti] and body_part.shape[0] >= int(self.sr * 0.14):
+                        warped_body, reached = warp_phrase_by_internal_subblocks(
+                            body_part, self.sr, track_anchors[ti], target_anchors, max_ratio_dev=0.35
+                        )
+                    else:
+                        warped_body, reached = body_part, list(track_anchors[ti])
+                    full_seg = np.vstack([lead_part, warped_body]) if lead_part.shape[0] > 0 else warped_body
+                    seg_list[ti][mi] = self._apply_fade_edges_stereo(full_seg, self.sr, fade_ms=8.0)
+
+                    in_pts = np.asarray(track_anchors[ti], dtype=np.float64)
+                    out_pts = np.asarray(reached, dtype=np.float64)
+                    body_end_rel_ms = int(round(full_seg.shape[0] * 1000.0 / self.sr))
+                    w_spans = []
+                    for w_idx in range(m_a, m_b + 1):
+                        ws_raw = (int(self.sr * max(0, tw[w_idx].start_ms - s0) / 1000.0) - sa) - on_s
+                        we_raw = (int(self.sr * max(0, tw[w_idx].end_ms - s0) / 1000.0) - sa) - on_s
+                        ws_in = 0.0 if w_idx == m_a else max(0.0, float(ws_raw))
+                        we_in = max(ws_in + 10.0, float(we_raw))
+                        ws_out = float(np.interp(ws_in, in_pts, out_pts))
+                        we_out = float(np.interp(we_in, in_pts, out_pts))
+                        ws_new_ms = int(round((on_s + ws_out) * 1000.0 / self.sr))
+                        we_new_ms = min(body_end_rel_ms, int(round((on_s + we_out) * 1000.0 / self.sr)))
+                        w_spans.append((ws_new_ms, max(ws_new_ms + 35, we_new_ms)))
+                    macro_word_rel_spans[ti][mi] = w_spans
+
+        # Calcula posições sincronizadas de ataque (respiração inicial + macro-frases)
         breath_target_onset_samp = 0
-        breath_block_end_samp = 0
         has_lead_breath = idx_a == 0 and any(b is not None and b.shape[0] > 0 for b in lead_breath_segs)
         if has_lead_breath:
             breath_target_onset_samp = int(self.sr * 0.035) + int(
@@ -4321,35 +4081,27 @@ class AudioEngine:
         elif idx_a == 0:
             first_onset_samp = int(np.max([onset_samps[ti][0] for ti in range(n_tracks)]))
         else:
-            first_onset_samp = int(
-                np.max([split_samps[ti][0] + onset_samps[ti][0] for ti in range(n_tracks)])
-            )
-        group_onset_positions: List[int] = []
+            first_onset_samp = int(np.max([split_samps[ti][0] + onset_samps[ti][0] for ti in range(n_tracks)]))
+
+        macro_onset_positions: List[int] = []
         cursor_onset_samp = first_onset_samp
-        for gi in range(n_groups):
-            group_onset_positions.append(cursor_onset_samp)
-            post_lengths = [seg_list[ti][gi].shape[0] - onset_samps[ti][gi] for ti in range(n_tracks)]
-            ends_with_punct = (words[groups[gi][1]].text or "").rstrip().endswith(punct_Tuple)
-            if gi + 1 < n_groups:
+        for mi in range(n_macros):
+            macro_onset_positions.append(cursor_onset_samp)
+            post_lengths = [seg_list[ti][mi].shape[0] - onset_samps[ti][mi] for ti in range(n_tracks)]
+            if mi + 1 < n_macros:
                 raw_gaps_ms = [
-                    max(0.0, float(track_words_list[ti][groups[gi + 1][0]].start_ms - track_words_list[ti][groups[gi][1]].end_ms))
+                    max(0.0, float(track_words_list[ti][macro_phrases[mi + 1][0]].start_ms - track_words_list[ti][macro_phrases[mi][1]].end_ms))
                     for ti in range(n_tracks)
                 ]
-                min_gap_ms = float(np.min(raw_gaps_ms)) if raw_gaps_ms else 0.0
-                med_gap_ms = float(np.median(raw_gaps_ms)) if raw_gaps_ms else 0.0
-                # Em sub-blocos internos sem pontuação, usa transição enxuta (<= 35ms) pois o próprio segmento já contém a cauda acústica até o vale
-                if ends_with_punct:
-                    pause_samp = int(self.sr * min(480.0, med_gap_ms) / 1000.0)
-                else:
-                    pause_samp = int(self.sr * min(35.0, min_gap_ms * 0.25) / 1000.0)
-                next_max_lead = int(np.max([onset_samps[ti][gi + 1] for ti in range(n_tracks)]))
+                med_gap_ms = float(np.median(raw_gaps_ms)) if raw_gaps_ms else 90.0
+                pause_samp = int(self.sr * max(70.0, min(320.0, med_gap_ms)) / 1000.0)
+                next_max_lead = int(np.max([onset_samps[ti][mi + 1] for ti in range(n_tracks)]))
                 min_no_overlap_step = int(np.max(post_lengths)) + next_max_lead + int(self.sr * 0.008)
                 cursor_onset_samp += max(min_no_overlap_step, int(np.max(post_lengths)) + pause_samp)
 
-        # Fim comum do bloco alinhado
         aligned_region_end_samp = max(
-            group_onset_positions[gi] - onset_samps[ti][gi] + seg_list[ti][gi].shape[0]
-            for gi in range(n_groups)
+            macro_onset_positions[mi] - onset_samps[ti][mi] + seg_list[ti][mi].shape[0]
+            for mi in range(n_macros)
             for ti in range(n_tracks)
         )
 
@@ -4361,7 +4113,7 @@ class AudioEngine:
             sig = track_raws[ti]
             tw = [w.model_copy(deep=True) for w in track_words_list[ti]]
             pre_sig = sig[: split_samps[ti][0], :2] if idx_a > 0 else np.zeros((0, 2), dtype=np.float32)
-            post_sig = sig[split_samps[ti][n_groups] :, :2]
+            post_sig = sig[split_samps[ti][n_macros] :, :2]
             out_len = max(aligned_region_end_samp, pre_sig.shape[0]) + post_sig.shape[0]
             out_buf = np.zeros((out_len, 2), dtype=np.float32)
 
@@ -4373,24 +4125,22 @@ class AudioEngine:
                 if b_pos + b_seg.shape[0] <= out_buf.shape[0]:
                     out_buf[b_pos : b_pos + b_seg.shape[0]] += b_seg
 
-            for gi, (g_a, g_b) in enumerate(groups):
-                g_onset = group_onset_positions[gi]
-                seg = seg_list[ti][gi]
-                start_p = max(0, g_onset - onset_samps[ti][gi])
+            for mi, (m_a, m_b) in enumerate(macro_phrases):
+                g_onset = macro_onset_positions[mi]
+                seg = seg_list[ti][mi]
+                start_p = max(0, g_onset - onset_samps[ti][mi])
                 out_buf[start_p : start_p + seg.shape[0]] += seg
-
-                new_wa_rel_ms = int(round(g_onset * 1000.0 / self.sr))
-                orig_wa_rel_ms = max(0, tw[g_a].start_ms - s0)
-                shift_g_ms = new_wa_rel_ms - orig_wa_rel_ms
-                for w_idx in range(g_a, g_b + 1):
-                    tw[w_idx].start_ms = max(s0, tw[w_idx].start_ms + shift_g_ms)
-                    tw[w_idx].end_ms = max(tw[w_idx].start_ms + 40, tw[w_idx].end_ms + shift_g_ms)
+                seg_start_ms = int(round(start_p * 1000.0 / self.sr))
+                for offset_k, w_idx in enumerate(range(m_a, m_b + 1)):
+                    rel_s_ms, rel_e_ms = macro_word_rel_spans[ti][mi][offset_k]
+                    tw[w_idx].start_ms = max(s0, s0 + seg_start_ms + rel_s_ms)
+                    tw[w_idx].end_ms = max(tw[w_idx].start_ms + 35, s0 + seg_start_ms + rel_e_ms)
 
             if post_sig.shape[0] > 0:
                 out_buf[aligned_region_end_samp : aligned_region_end_samp + post_sig.shape[0]] += (
                     self._apply_fade_edges_stereo(post_sig, self.sr, fade_ms=6.0)
                 )
-                old_post_start_ms = int(round(split_samps[ti][n_groups] * 1000.0 / self.sr))
+                old_post_start_ms = int(round(split_samps[ti][n_macros] * 1000.0 / self.sr))
                 new_post_start_ms = int(round(aligned_region_end_samp * 1000.0 / self.sr))
                 post_delta_ms = new_post_start_ms - old_post_start_ms
                 for w_idx in range(idx_b + 1, len(tw)):
@@ -4411,6 +4161,9 @@ class AudioEngine:
             )
             dest_path = audio_dir / f"take_{line.id}_{trk.id}_aligned_{ts_ms + ti}.wav"
             sf.write(str(dest_path), out_buf, self.sr, subtype="FLOAT")
+            mirror_dir = self.base_dir / "assets" / "elevenlabs_cache" / "takes"
+            mirror_dir.mkdir(parents=True, exist_ok=True)
+            sf.write(str(mirror_dir / dest_path.name), out_buf, self.sr, subtype="FLOAT")
             self._wav_ram_cache[str(dest_path)] = out_buf
 
             trk.audio_file_path = str(dest_path)

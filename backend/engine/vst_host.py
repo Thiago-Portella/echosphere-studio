@@ -2,26 +2,56 @@
 from __future__ import annotations
 
 import math
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from scipy import signal
 
-from backend.engine.biquad_envelope_dsp import (
-    apply_iir_compressor,
-    apply_iir_noise_gate,
-    apply_peaking_biquad,
+from backend.engine.biquad_envelope_dsp import apply_iir_compressor, apply_iir_noise_gate, apply_peaking_biquad
+from backend.engine.spatial_stack_policy import (
+    ACOUSTIC_PAINTER_PLUGIN_ID,
+    ACOUSTIC_PAINTER_SPEC,
+    process_acoustic_painter_plugin,
 )
 from backend.engine.vst2_native_bridge import Vst2NativeBridge
+from backend.engine.vst_dsp_fallbacks_policy import (
+    apply_chorus_or_tape,
+    apply_gduckdly,
+    apply_ggrain_or_grevdly,
+    apply_gmonobass_or_basstocenter,
+    apply_gmulti_multiband,
+    apply_lookahead_limiter,
+    apply_pitch_shift_preserve_duration,
+    apply_sos_stereo,
+    apply_spatial_pan_equal_power,
+    apply_vocalrediso,
+    normalize_stereo_f32,
+    restore_stereo_shape,
+    safe_butter,
+)
 from backend.models.project import PluginInstance, PluginParameter
 
-try:
-    import pedalboard  # type: ignore
+_PROPRIETARY_HOST_ONLY_DLL_KEYS = frozenset({
+    "reaeq", "reacomp", "realimit", "reaverb", "reaverbate",
+    "readelay", "reapitch", "reavoice", "reavocode", "reasurround", "reasurround2",
+})
+_NO_AUTO_GAIN_KEYS = frozenset({
+    "ggate", "noisegate", "trimsilence", "noise-gate-debreath",
+    "glow", "gband", "acoustic-painter",
+    "reasurround", "reasurround2", "panlfo2a", "panramp",
+})
 
-    HAS_PEDALBOARD = True
-except ImportError:
-    HAS_PEDALBOARD = False
+
+def _log_norm(val: float, lo: float, hi: float) -> float:
+    v = max(lo, min(hi, float(val)))
+    return math.log10(v / lo) / math.log10(hi / lo)
+
+
+def _lin_norm(val: float, lo: float, hi: float) -> float:
+    return max(0.0, min(1.0, (float(val) - lo) / max(1e-9, hi - lo)))
+
 
 
 def _param(
@@ -114,6 +144,7 @@ class VstHostEngine:
                 _param("boost_db", "Ganho de Entrada (Drive)", "Dinâmica", 2.0, 0.0, 12.0, 0.5, 0.1, "dB"),
             ],
         },
+        ACOUSTIC_PAINTER_SPEC,
     ]
 
     # Metadados semânticos e parâmetros acessíveis para os 55 plugins importados para assets/plugins
@@ -735,14 +766,21 @@ class VstHostEngine:
         low = str(plugin_id).strip().lower()
         key = self._get_imported_key(plugin_id).replace("_", "-")
         return (
-            low == "native.master_limiter"
+            low in ("native.master_limiter", ACOUSTIC_PAINTER_PLUGIN_ID)
             or "limiter" in low
             or "limit" in low
             or key in ("glimit", "gclip", "gmax", "gsatmax", "realimit", "mga-js-limiter")
         )
 
+    def _is_auto_gain_exempt(self, plugin_id: str) -> bool:
+        """Retorna True para limitadores, gates, oclusão/distância e espaciais onde Auto-Gain distorce a intenção."""
+        if self._is_limiter_plugin(plugin_id):
+            return True
+        key = self._get_imported_key(plugin_id).replace("_", "-")
+        return key in _NO_AUTO_GAIN_KEYS or key == "clipfix"
+
     def create_plugin_instance(self, plugin_id: str) -> PluginInstance:
-        auto_gain = False if self._is_limiter_plugin(plugin_id) else True
+        auto_gain = False if self._is_auto_gain_exempt(plugin_id) else True
 
         for item in self.NATIVE_CATALOG:
             if item["plugin_id"] == plugin_id:
@@ -800,45 +838,59 @@ class VstHostEngine:
         chain: List[PluginInstance],
     ) -> Tuple[np.ndarray, float]:
         """
-        Processa a cadeia de plugins e calcula automaticamente o Auto-Gain Match (dB)
-        para que o volume percebido (LUFS/RMS) não engane o usuário nem gere clipping.
-        Mede a energia RMS na entrada de cada plugin individual e só aplica compensação
-        se o sinal de entrada for audível (> 1e-4), preservando plugins geradores.
+        Processa a cadeia de plugins e calcula o Auto-Gain Match (dB) seguro,
+        ignorando gates/oclusão/espaciais/limitadores e impedindo clipping positivo.
         """
-        if audio.size == 0 or not chain:
+        if audio is None or audio.size == 0 or not chain:
             return audio, 0.0
 
-        out = audio.copy()
+        stereo_in, was_mono_1d = normalize_stereo_f32(audio)
+        if all(inst.bypassed for inst in chain):
+            if audio.ndim == 1 or (audio.ndim == 2 and audio.shape[1] == 2):
+                return audio.copy(), 0.0
+            return stereo_in, 0.0
+
+        out: np.ndarray = stereo_in.copy()
 
         for inst in chain:
             if inst.bypassed:
                 continue
             cur_in_rms = float(np.sqrt(np.mean(out ** 2)))
-            in_ndim = out.ndim
-            out = np.nan_to_num(self._process_single_plugin(out, inst), nan=0.0, posinf=1.0, neginf=-1.0)
-            if out.ndim != in_ndim:
-                out = self._restore_shape(out if out.ndim == 2 else np.column_stack([out, out]), in_ndim == 1)
+            cur_in_peak = float(np.max(np.abs(out)))
+            raw_out = self._process_single_plugin(out, inst)
+            out_stereo, _ = normalize_stereo_f32(raw_out)
+            out = np.nan_to_num(out_stereo, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
+
+            if self._is_auto_gain_exempt(inst.plugin_id or ""):
+                inst.compensation_gain_db = 0.0
+                if cur_in_peak <= 1.0 and float(np.max(np.abs(out))) > 0.99:
+                    over = np.abs(out) > 0.99
+                    out[over] = np.sign(out[over]) * (0.99 + 0.009 * np.tanh((np.abs(out[over]) - 0.99) * 20.0))
+                continue
+
             if inst.auto_gain_match and cur_in_rms > 1e-4:
                 out_rms = float(np.sqrt(np.mean(out ** 2))) + 1e-6
                 ratio = (cur_in_rms + 1e-6) / out_rms
                 comp_db = max(-12.0, min(12.0, 20.0 * math.log10(ratio)))
-                if self._is_limiter_plugin(inst.plugin_id or ""):
-                    comp_db = min(0.0, comp_db)
+                out_peak = float(np.max(np.abs(out)))
+                if out_peak > 1e-6:
+                    max_safe_peak = max(0.99, min(1.0, cur_in_peak))
+                    max_safe_db = 20.0 * math.log10(max_safe_peak / out_peak)
+                    comp_db = min(comp_db, max_safe_db)
                 inst.compensation_gain_db = round(comp_db, 2)
                 out = (out * (10.0 ** (comp_db / 20.0))).astype(np.float32)
+            else:
+                inst.compensation_gain_db = 0.0
 
-        return out, round(float(sum(i.compensation_gain_db for i in chain if not i.bypassed)), 2)
+        final_out = restore_stereo_shape(out, was_mono_1d)
+        total_comp = round(float(sum(i.compensation_gain_db for i in chain if not i.bypassed)), 2)
+        return final_out, total_comp
 
     def _ensure_stereo(self, audio: np.ndarray) -> Tuple[np.ndarray, bool]:
-        if audio.ndim == 1:
-            return np.column_stack([audio, audio]).astype(np.float32), True
-        return audio.astype(np.float32), False
+        return normalize_stereo_f32(audio)
 
     def _restore_shape(self, stereo: np.ndarray, was_mono: bool) -> np.ndarray:
-        out = np.nan_to_num(stereo, nan=0.0, posinf=0.99, neginf=-0.99).astype(np.float32)
-        if was_mono:
-            return (0.5 * (out[:, 0] + out[:, 1])).astype(np.float32)
-        return out
+        return restore_stereo_shape(stereo, was_mono)
 
     def _delay_line(self, sig: np.ndarray, delay_ms: float, feedback: float = 0.0, wet: float = 0.3) -> np.ndarray:
         d_samples = max(1, min(len(sig) - 1, int(self.sr * (delay_ms / 1000.0)))) if len(sig) > 2 else 1
@@ -851,63 +903,142 @@ class VstHostEngine:
         return ((1.0 - wet) * sig + wet * (sig + delayed * max(0.2, feedback))).astype(np.float32)
 
     def _pitch_resample(self, sig: np.ndarray, semitones: float) -> np.ndarray:
-        if not np.isfinite(semitones) or abs(semitones) < 0.05 or len(sig) < 8:
-            return np.nan_to_num(sig, nan=0.0, posinf=1.0, neginf=-1.0)
-        factor = 2.0 ** (max(-48.0, min(48.0, float(semitones))) / 12.0)
-        n = len(sig)
-        idx = np.arange(n, dtype=np.float32) * factor
-        idx_mod = np.mod(idx, float(n - 1))
-        i0 = np.clip(idx_mod.astype(np.int32), 0, n - 2)
-        frac = (idx_mod - i0).astype(np.float32)
-        if sig.ndim == 2:
-            return (sig[i0] * (1.0 - frac[:, None]) + sig[i0 + 1] * frac[:, None]).astype(np.float32)
-        return (sig[i0] * (1.0 - frac) + sig[i0 + 1] * frac).astype(np.float32)
+        return apply_pitch_shift_preserve_duration(sig, self.sr, semitones)
 
     def _safe_butter(self, n: int, Wn: Any, btype: str = "lowpass") -> np.ndarray:
-        nyq = float(self.sr) * 0.48
-        if isinstance(Wn, (list, tuple, np.ndarray)):
-            low = max(20.0, min(nyq * 0.85, float(Wn[0])))
-            high = max(low + 20.0, min(nyq, float(Wn[1])))
-            return signal.butter(n, [low, high], btype=btype, fs=self.sr, output="sos")
-        freq = max(20.0, min(nyq, float(Wn)))
-        return signal.butter(n, freq, btype=btype, fs=self.sr, output="sos")
+        return safe_butter(self.sr, n, Wn, btype=btype)
+
+    def _resolve_local_dll_path(self, inst: PluginInstance, key: str) -> Optional[Path]:
+        if sys.platform != "win32":
+            return None
+        if inst.vst3_path and inst.vst3_path.lower().endswith(".dll"):
+            p = Path(inst.vst3_path)
+            if p.exists():
+                return p
+        pid = str(inst.plugin_id or "")
+        if not pid.startswith("vst3.") and str(inst.format or "").upper() != "VST":
+            return None
+        for entry in self.discovered_vst3:
+            if entry["plugin_id"] == pid and entry.get("vst3_path"):
+                ep = Path(str(entry["vst3_path"]))
+                if ep.suffix.lower() == ".dll" and ep.exists():
+                    return ep
+        from backend.version import resolve_base_dir, resolve_bundle_dir
+
+        for folder in (resolve_base_dir() / "assets" / "plugins", resolve_bundle_dir() / "assets" / "plugins"):
+            if not folder.exists():
+                continue
+            for dll_file in folder.glob("*.dll"):
+                if dll_file.stem.lower() == key or dll_file.stem.lower().replace("_", "-") == key:
+                    return dll_file
+        return None
+
+    def _map_params_to_vst2_norm(
+        self, key: str, p: Dict[str, float], raw_params: List[PluginParameter]
+    ) -> List[float]:
+        def _gclip(pm: Dict[str, float]) -> List[float]:
+            clip_pct = 100.0 * (10.0 ** (min(0.0, float(pm.get("clip_ceiling_db", -1.5))) / 20.0))
+            return [_lin_norm(pm.get("boost_db", 2.0), 0.0, 12.0), _lin_norm(clip_pct, 0.0, 100.0), _lin_norm(pm.get("softness", 50.0), 0.0, 100.0), 0.0]
+
+        def _ggate(pm: Dict[str, float]) -> List[float]:
+            th = max(-100.0, min(-1.0, float(pm.get("threshold_db", -40.0))))
+            return [max(0.0, min(1.0, 1.0 - 0.5 * math.log10(-th))), _lin_norm(pm.get("release_ms", 85.0), 10.0, 500.0), _lin_norm(pm.get("attack_ms", 5.0), 0.0, 30.0)]
+
+        def _gmulti(pm: Dict[str, float]) -> List[float]:
+            w = _lin_norm(pm.get("stereo_width_pct", 115.0), 0.0, 200.0)
+            return [0.5, 0.2, 0.55, 0.4, _lin_norm(pm.get("low_comp_db", -16.0), -50.0, 0.0), 0.2, 0.3, 0.5, 0.0, 0.25, 0.0, _lin_norm(pm.get("mid_comp_db", -18.0), -50.0, 0.0), 0.2, 0.1, 0.2, w, 0.25, 0.0, _lin_norm(pm.get("high_comp_db", -18.0), -50.0, 0.0), 0.25, 0.05, 0.1, w, 0.25, 0.0, 1.0]
+
+        def _gtri(pm: Dict[str, float]) -> List[float]:
+            d, f, lvl = _lin_norm(pm.get("depth_ms", 15.0), 1.0, 40.0) * 0.4, _log_norm(pm.get("rate_hz", 0.9), 0.1, 10.0), _lin_norm(pm.get("wet_mix", 40.0), 0.0, 100.0) * 0.65
+            return [0.0, 0.37, d, f, 0.0, lvl, 0.33, 0.51, d, f, 0.5, lvl, 0.49, 0.80, d, f, 1.0, lvl, 1.0]
+
+        table: Dict[str, List[float]] = {
+            "gband": [0.5, _log_norm(p.get("low_cut_hz", 350.0), 20.0, 20000.0), _log_norm(p.get("high_cut_hz", 3200.0), 20.0, 20000.0), 0.0],
+            "ghi": [0.5, _log_norm(p.get("cutoff_hz", 100.0), 20.0, 20000.0), _lin_norm(max(1.0, p.get("resonance_q", 1.2)), 1.0, 6.0) * 0.4],
+            "glow": [0.5, _log_norm(p.get("cutoff_hz", 850.0), 20.0, 20000.0), _lin_norm(max(1.0, p.get("resonance_q", 1.0)), 1.0, 5.0) * 0.4],
+            "gchorus": [_lin_norm(p.get("depth_ms", 12.0), 1.0, 35.0) * 0.4, _log_norm(p.get("rate_hz", 1.2), 0.1, 10.0), 0.5, _lin_norm(p.get("mix", 35.0), 0.0, 100.0)],
+            "gclip": _gclip(p),
+            "gcomp": [0.5, 0.5, _lin_norm(p.get("attack_ms", 10.0), 0.0, 100.0) * 0.4, _lin_norm(p.get("release_ms", 100.0), 10.0, 1000.0) * 0.5, _lin_norm(p.get("threshold_db", -18.0), -36.0, 0.0), _lin_norm(p.get("ratio", 3.5), 1.0, 15.0), 1.0, 0.5, 1.0, _lin_norm(p.get("makeup_db", 2.0), -12.0, 12.0)],
+            "gcomp2": [0.5, 0.0, 1.0, 0.0, _lin_norm(abs(p.get("threshold_db", -16.0)), 0.0, 40.0), _lin_norm(p.get("ratio", 2.5), 1.0, 15.0), _lin_norm(p.get("smoothness", 60.0), 0.0, 100.0), 0.5],
+            "gdelay": [_lin_norm(p.get("delay_ms", 240.0), 1.0, 2000.0), _lin_norm(p.get("feedback_pct", 35.0), 0.0, 100.0) * 0.85, max(0.05, _lin_norm(p.get("wet_mix", 25.0), 0.0, 100.0)), 1.0],
+            "gduckdly": [_lin_norm(p.get("delay_ms", 300.0), 1.0, 2000.0), 0.7, 0.1, 0.1, _lin_norm(abs(p.get("duck_amount_db", -14.0)), 0.0, 36.0), _lin_norm(p.get("wet_mix", 32.0), 0.0, 100.0), 1.0, 1.0],
+            "gform": [_lin_norm(p.get("formant_shift_st", -3.0), -12.0, 12.0), _lin_norm(p.get("pitch_shift_st", -2.0), -12.0, 12.0), 0.0, 0.15, 0.9, 0.0],
+            "ggate": _ggate(p),
+            "ggrain": [_lin_norm(p.get("density_pct", 70.0), 10.0, 100.0), _lin_norm(p.get("grain_size_ms", 45.0), 10.0, 200.0), 0.2, 0.5, _lin_norm(p.get("pitch_scatter", 15.0), 0.0, 100.0) * 0.5, 0.21, 0.1, 0.0, _lin_norm(p.get("wet_mix", 45.0), 0.0, 100.0)],
+            "gmax": [_lin_norm(p.get("drive_db", 3.0), 0.0, 24.0), _lin_norm(p.get("ceiling_db", -0.5), -6.0, 0.0), _lin_norm(p.get("release_ms", 60.0), 10.0, 500.0)],
+            "gmonobass": [_log_norm(p.get("crossover_hz", 140.0), 20.0, 2000.0), 0.0],
+            "gmulti": _gmulti(p),
+            "gpitchgate": [0.2, 0.8, 0.0, 0.0, 0.3, 0.1],
+            "grect": [1.0 - _lin_norm(p.get("wet_mix", 45.0), 0.0, 100.0) * 0.35, _lin_norm(p.get("rectify_amount", 65.0), 0.0, 100.0) * _lin_norm(p.get("wet_mix", 45.0), 0.0, 100.0) * 0.65],
+            "grevdly": [_lin_norm(p.get("grain_ms", 220.0), 5.0, 1000.0), 1.0, _lin_norm(p.get("wet_mix", 35.0), 0.0, 100.0), 1.0],
+            "gsatmax": [_lin_norm(p.get("warmth_pct", 55.0), 0.0, 100.0), _lin_norm(p.get("drive_db", 4.0), 0.0, 24.0), _lin_norm(p.get("ceiling_db", -0.8), -6.0, 0.0), 0.25],
+            "gsnap": [0.2, 0.7, 0.2, _lin_norm(p.get("snap_speed_pct", 90.0), 0.0, 100.0), 0.5, _lin_norm(p.get("wet_mix", 75.0), 0.0, 100.0)],
+            "gspace": [0.5, 0.5, 0.5, _lin_norm(p.get("room_size_pct", 55.0), 5.0, 100.0), _lin_norm(p.get("decay_s", 1.8), 0.2, 6.0) * 0.6, 1.0, 1.0, 1.0, 0.3, 0.7, 0.75, 0.75, _lin_norm(100.0 - p.get("damping_pct", 50.0), 0.0, 100.0) * 0.75, _lin_norm(p.get("wet_mix", 25.0), 0.0, 100.0), 1.0],
+            "gstereo": [0.5, 0.4, 0.0, _lin_norm(p.get("width_pct", 140.0), 0.0, 200.0), _lin_norm(p.get("width_pct", 140.0), 0.0, 200.0)],
+            "gtrichorus": _gtri(p),
+        }
+        return table.get(key) or [(pm.value - pm.min_value) / max(1e-6, pm.max_value - pm.min_value) for pm in raw_params]
+
+    def _try_native_dll(
+        self, inst: PluginInstance, key: str, params: Dict[str, float], stereo: np.ndarray
+    ) -> Optional[np.ndarray]:
+        dll_path = self._resolve_local_dll_path(inst, key)
+        if dll_path is None or self.vst2_bridge.is_blacklisted(dll_path):
+            return None
+        norm_vals = self._map_params_to_vst2_norm(key, params, inst.parameters)
+        vst_res = self.vst2_bridge.process_dll(dll_path, stereo, norm_vals)
+        if vst_res is None:
+            return None
+        n = stereo.shape[0]
+        if key in ("gduckdly", "grevdly") and n < int(self.sr * 0.6) and np.allclose(vst_res, stereo, atol=1e-6):
+            if float(params.get("wet_mix", 32.0)) > 1.0:
+                return None
+        if key in ("gband", "ghi", "glow"):
+            mix = max(0.0, min(1.0, float(params.get("mix", 100.0)) / 100.0))
+            if mix < 0.999:
+                return ((1.0 - mix) * stereo + mix * vst_res).astype(np.float32)
+        return vst_res
 
     def _process_single_plugin(self, audio: np.ndarray, inst: PluginInstance) -> np.ndarray:
-        if audio.size == 0:
+        if audio is None or audio.size == 0:
             return audio
+        stereo, was_mono = self._ensure_stereo(audio)
+        n = stereo.shape[0]
         params = {p.id: p.value for p in inst.parameters}
         extra_params = getattr(inst, "params", None) or (inst.__pydantic_extra__ or {}).get("params")
         if isinstance(extra_params, dict):
             for k, v in extra_params.items():
-                try:
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
                     params[str(k)] = float(v)
-                except (TypeError, ValueError):
-                    pass
         pid = inst.plugin_id
         key = self._get_imported_key(pid).replace("_", "-")
+        if pid == ACOUSTIC_PAINTER_PLUGIN_ID:
+            return self._restore_shape(process_acoustic_painter_plugin(stereo, params, self.sr), was_mono)
 
-        # --- NATIVE PLUGINS ---
+        # Prioriza execução real nas DLLs VST 2.4 locais no Windows com fallback automático para DSP Python
+        if key not in _PROPRIETARY_HOST_ONLY_DLL_KEYS or (
+            inst.vst3_path and not self.vst2_bridge.is_blacklisted(Path(inst.vst3_path))
+        ):
+            dll_out = self._try_native_dll(inst, key, params, stereo)
+            if dll_out is not None:
+                return self._restore_shape(dll_out, was_mono)
+
+        # --- NATIVE & FALLBACK PLUGINS ---
         if pid == "native.vocal_clarity_eq" or key == "reaeq":
             low_cut = max(20.0, min(500.0, params.get("low_cut_hz", params.get("hp_freq_hz", 85.0))))
-            sos_hp = self._safe_butter(2, low_cut, btype="highpass")
-            out = self._apply_sos(audio, sos_hp)
-            mud_db = params.get("mud_cut_db", -2.5)
-            out = apply_peaking_biquad(out, sr=self.sr, freq_hz=250.0, gain_db=mud_db, q=1.2)
-            presence_db = params.get("presence_boost_db", params.get("high_presence_db", 2.5))
-            out = apply_peaking_biquad(out, sr=self.sr, freq_hz=3500.0, gain_db=presence_db, q=0.9)
+            out = self._apply_sos(stereo, self._safe_butter(2, low_cut, btype="highpass"))
+            out = apply_peaking_biquad(out, sr=self.sr, freq_hz=250.0, gain_db=params.get("mud_cut_db", -2.5), q=1.2)
+            out = apply_peaking_biquad(out, sr=self.sr, freq_hz=3500.0, gain_db=params.get("presence_boost_db", params.get("high_presence_db", 2.5)), q=0.9)
             out_gain_db = params.get("output_gain_db", 0.0)
-            return (out * (10.0 ** (out_gain_db / 20.0))).astype(np.float32)
+            return self._restore_shape((out * (10.0 ** (out_gain_db / 20.0))).astype(np.float32), was_mono)
 
         if pid == "native.studio_compressor" or key in ("gcomp", "gcomp2", "reacomp"):
-            return apply_iir_compressor(
-                audio,
-                sr=self.sr,
-                threshold_db=params.get("threshold_db", -18.0),
-                ratio=max(1.1, params.get("ratio", 3.0)),
-                attack_ms=params.get("attack_ms", 15.0),
-                release_ms=params.get("release_ms", 120.0),
-                makeup_db=params.get("makeup_db", 1.5),
+            out = apply_iir_compressor(
+                stereo, sr=self.sr, threshold_db=params.get("threshold_db", -18.0),
+                ratio=max(1.1, params.get("ratio", 3.0)), attack_ms=params.get("attack_ms", 15.0),
+                release_ms=params.get("release_ms", 120.0), makeup_db=params.get("makeup_db", 1.5),
             )
+            return self._restore_shape(out, was_mono)
 
         if pid == "native.story_reverb" or key in ("gspace", "reaverb", "reaverbate"):
             room = params.get("room_size", params.get("room_size_pct", 50.0)) / 100.0
@@ -915,77 +1046,48 @@ class VstHostEngine:
             pre_ms = params.get("pre_delay_ms", 20.0)
             d1 = max(1, int(self.sr * ((pre_ms / 1000.0) + 0.025 * room)))
             d2 = max(2, int(self.sr * ((pre_ms / 1000.0) + 0.061 * room)))
-            wet_sig = np.zeros_like(audio)
-            if audio.shape[0] > d1:
-                wet_sig[d1:] += audio[:-d1] * (0.45 * room)
-            if audio.shape[0] > d2:
-                wet_sig[d2:] += audio[:-d2] * (0.28 * room)
+            wet_sig = np.zeros_like(stereo)
+            if n > d1:
+                wet_sig[d1:] += stereo[:-d1] * (0.45 * room)
+            if n > d2:
+                wet_sig[d2:] += stereo[:-d2] * (0.28 * room)
             damp_hz = max(600.0, min(14000.0, params.get("damping_hz", 5500.0)))
-            sos_lp = self._safe_butter(1, damp_hz, btype="lowpass")
-            wet_sig = self._apply_sos(wet_sig, sos_lp)
-            return ((1.0 - wet) * audio + wet * (audio + wet_sig)).astype(np.float32)
+            wet_sig = self._apply_sos(wet_sig, self._safe_butter(1, damp_hz, btype="lowpass"))
+            return self._restore_shape(((1.0 - wet) * stereo + wet * (stereo + wet_sig)).astype(np.float32), was_mono)
 
         if pid == "native.noise_gate_debreath" or key in ("ggate", "noisegate", "trimsilence"):
             out = apply_iir_noise_gate(
-                audio,
-                sr=self.sr,
+                stereo, sr=self.sr,
                 threshold_db=params.get("threshold_db", params.get("gate_thresh_db", -40.0)),
                 reduction_db=params.get("reduction_db", params.get("floor_db", params.get("level_reduction_db", -20.0))),
-                attack_ms=params.get("attack_ms", 4.0),
-                release_ms=params.get("release_ms", 90.0),
+                attack_ms=params.get("attack_ms", 4.0), release_ms=params.get("release_ms", 90.0),
             )
             if "low_cut_hz" in params:
-                lc = max(20.0, min(400.0, params["low_cut_hz"]))
-                sos_hp = self._safe_butter(2, lc, btype="highpass")
-                out = self._apply_sos(out, sos_hp)
-            return out.astype(np.float32)
+                out = self._apply_sos(out, self._safe_butter(2, max(20.0, min(400.0, params["low_cut_hz"])), btype="highpass"))
+            return self._restore_shape(out, was_mono)
 
         if pid == "native.master_limiter" or key in ("gclip", "gmax", "gsatmax", "realimit"):
-            ceiling_db = params.get("ceiling_db", params.get("clip_ceiling_db", -1.0))
-            boost_db = params.get("boost_db", params.get("drive_db", abs(params.get("threshold_db", -2.0))))
-            ceiling_lin = 10.0 ** (ceiling_db / 20.0)
-            boost_lin = 10.0 ** (boost_db / 20.0)
-            driven = audio * boost_lin
-            if key in ("gclip", "gsatmax"):
-                driven = np.tanh(driven * 1.2) * ceiling_lin
-            return np.clip(driven, -ceiling_lin, ceiling_lin).astype(np.float32)
-
-        # --- IMPORTED GVST, REAPLUGS & NYQUIST PLUGINS ---
-        stereo, was_mono = self._ensure_stereo(audio)
-        n = stereo.shape[0]
+            return self._restore_shape(apply_lookahead_limiter(stereo, self.sr, key, params), was_mono)
 
         if key == "gband":
             low_c = max(30.0, min(3000.0, params.get("low_cut_hz", 350.0)))
             high_c = max(low_c + 200.0, min(18000.0, params.get("high_cut_hz", 3200.0)))
             mix = params.get("mix", 100.0) / 100.0
-            sos = self._safe_butter(2, [low_c, high_c], btype="bandpass")
-            filtered = self._apply_sos(stereo, sos)
+            filtered = self._apply_sos(stereo, self._safe_butter(2, [low_c, high_c], btype="bandpass"))
             return self._restore_shape((1.0 - mix) * stereo + mix * filtered, was_mono)
 
         if key == "ghi":
-            cut = max(20.0, min(2000.0, params.get("cutoff_hz", 100.0)))
             mix = params.get("mix", 100.0) / 100.0
-            sos = self._safe_butter(2, cut, btype="highpass")
-            filtered = self._apply_sos(stereo, sos)
+            filtered = self._apply_sos(stereo, self._safe_butter(2, max(20.0, min(2000.0, params.get("cutoff_hz", 100.0))), btype="highpass"))
             return self._restore_shape((1.0 - mix) * stereo + mix * filtered, was_mono)
 
         if key == "glow":
-            cut = max(100.0, min(12000.0, params.get("cutoff_hz", 850.0)))
             mix = params.get("mix", 100.0) / 100.0
-            sos = self._safe_butter(2, cut, btype="lowpass")
-            filtered = self._apply_sos(stereo, sos)
+            filtered = self._apply_sos(stereo, self._safe_butter(2, max(100.0, min(12000.0, params.get("cutoff_hz", 850.0))), btype="lowpass"))
             return self._restore_shape((1.0 - mix) * stereo + mix * filtered, was_mono)
 
-        if key in ("gchorus", "gtrichorus"):
-            depth_ms = params.get("depth_ms", 12.0)
-            rate_hz = params.get("rate_hz", 1.1)
-            mix = params.get("mix", params.get("wet_mix", 35.0)) / 100.0
-            t = np.arange(n, dtype=np.float32) / float(self.sr)
-            mod_samples = ((depth_ms / 1000.0) * self.sr * (0.5 + 0.5 * np.sin(2.0 * np.pi * rate_hz * t))).astype(np.int32)
-            idx_l = np.clip(np.arange(n) - mod_samples, 0, n - 1)
-            idx_r = np.clip(np.arange(n) - np.roll(mod_samples, max(1, n // 3)), 0, n - 1)
-            wet_sig = np.column_stack([stereo[idx_l, 0], stereo[idx_r, 1]])
-            return self._restore_shape((1.0 - mix) * stereo + mix * wet_sig, was_mono)
+        if key in ("gchorus", "gtrichorus", "dualtapedecks"):
+            return self._restore_shape(apply_chorus_or_tape(stereo, self.sr, key, params), was_mono)
 
         if key in ("gdelay", "readelay", "delayreb"):
             d_ms = params.get("delay_ms", params.get("tap1_ms", 220.0))
@@ -997,17 +1099,7 @@ class VstHostEngine:
             return self._restore_shape(out, was_mono)
 
         if key == "gduckdly":
-            d_ms = params.get("delay_ms", 300.0)
-            thresh_lin = 10.0 ** (params.get("duck_threshold_db", -24.0) / 20.0)
-            duck_lin = 10.0 ** (params.get("duck_amount_db", -14.0) / 20.0)
-            wet = params.get("wet_mix", 32.0) / 100.0
-            d_samples = max(1, min(n - 1, int(self.sr * (d_ms / 1000.0)))) if n > 2 else 1
-            echo = np.zeros_like(stereo)
-            if n > d_samples:
-                echo[d_samples:] = stereo[:-d_samples]
-            speaking = np.abs(stereo) > thresh_lin
-            echo[speaking] *= duck_lin
-            return self._restore_shape(stereo + wet * echo, was_mono)
+            return self._restore_shape(apply_gduckdly(stereo, self.sr, params), was_mono)
 
         if key in ("gform", "reapitch", "gpitchgate"):
             shift_st = params.get("pitch_shift_st", params.get("shift_semitones", -3.0))
@@ -1020,64 +1112,39 @@ class VstHostEngine:
             return self._restore_shape((1.0 - mix) * stereo + mix * formant_layer, was_mono)
 
         if key == "reavoice":
-            s1 = params.get("voice1_shift_st", 4.0)
-            s2 = params.get("voice2_shift_st", -5.0)
             wet = params.get("wet_mix", 45.0) / 100.0
-            v1 = self._pitch_resample(stereo[:, 0], s1)
-            v2 = self._pitch_resample(stereo[:, 1], s2)
-            harm = np.column_stack([v1, v2])
-            return self._restore_shape((1.0 - wet * 0.5) * stereo + wet * harm, was_mono)
+            v1 = self._pitch_resample(stereo[:, 0], params.get("voice1_shift_st", 4.0))
+            v2 = self._pitch_resample(stereo[:, 1], params.get("voice2_shift_st", -5.0))
+            return self._restore_shape((1.0 - wet * 0.5) * stereo + wet * np.column_stack([v1, v2]), was_mono)
 
         if key in ("ggrain", "grevdly"):
-            g_ms = params.get("grain_size_ms", params.get("grain_ms", 120.0))
-            wet = params.get("wet_mix", 40.0) / 100.0
-            g_len = max(16, min(n, int(self.sr * (g_ms / 1000.0))))
-            wet_sig = stereo.copy()
-            for start in range(0, n - g_len + 1, g_len):
-                wet_sig[start : start + g_len] = stereo[start : start + g_len][::-1]
-            return self._restore_shape((1.0 - wet) * stereo + wet * wet_sig, was_mono)
+            return self._restore_shape(apply_ggrain_or_grevdly(stereo, self.sr, key, params), was_mono)
 
         if key in ("gmonobass", "basstocenter"):
-            fc = max(40.0, min(500.0, params.get("crossover_hz", params.get("cutoff_hz", 140.0))))
-            sub_db = params.get("sub_gain_db", 1.2)
-            sub_lin = 10.0 ** (sub_db / 20.0)
-            sos_lp = self._safe_butter(2, fc, btype="lowpass")
-            sos_hp = self._safe_butter(2, fc, btype="highpass")
-            low = self._apply_sos(stereo, sos_lp)
-            high = self._apply_sos(stereo, sos_hp)
-            mono_low = 0.5 * (low[:, 0] + low[:, 1]) * sub_lin
-            out = high + np.column_stack([mono_low, mono_low])
-            return self._restore_shape(out, was_mono)
+            return self._restore_shape(apply_gmonobass_or_basstocenter(stereo, self.sr, key, params), was_mono)
 
-        if key in ("gmulti", "gstereo", "widener"):
-            width = params.get("width_pct", params.get("stereo_width_pct", params.get("width_factor_pct", 135.0))) / 100.0
+        if key == "gmulti":
+            return self._restore_shape(apply_gmulti_multiband(stereo, self.sr, params), was_mono)
+
+        if key in ("gstereo", "widener"):
+            width = params.get("width_pct", params.get("width_factor_pct", 135.0)) / 100.0
             mid = 0.5 * (stereo[:, 0] + stereo[:, 1])
             side = 0.5 * (stereo[:, 0] - stereo[:, 1]) * width
             if side.max() == 0.0 and width > 1.0 and n > 32:
-                # Se o sinal de entrada for dual-mono idêntico, cria micro-decorrelação lateral
                 side = np.roll(mid, 18) * 0.18 * (width - 1.0)
-            out = np.column_stack([mid + side, mid - side])
-            return self._restore_shape(out, was_mono)
+            return self._restore_shape(np.column_stack([mid + side, mid - side]), was_mono)
 
         if key in ("grect", "gsnap", "vocoder", "reavocode"):
             freq = max(50.0, min(600.0, params.get("quantize_hz", params.get("carrier_hz", params.get("carrier_freq_hz", 140.0)))))
             wet = params.get("wet_mix", params.get("radar_mix_pct", 75.0)) / 100.0
             t = np.arange(n, dtype=np.float32) / float(self.sr)
             carrier = np.sign(np.sin(2.0 * np.pi * freq * t)) * 0.5 + 0.5 * np.sin(2.0 * np.pi * freq * 2.0 * t)
-            env = np.abs(stereo)
-            sos_env = signal.butter(2, 120.0, btype="lowpass", fs=self.sr, output="sos")
-            smooth_env = self._apply_sos(env, sos_env) * 2.2
+            smooth_env = self._apply_sos(np.abs(stereo), signal.butter(2, 120.0, btype="lowpass", fs=self.sr, output="sos")) * 2.2
             mod = np.column_stack([smooth_env[:, 0] * carrier, smooth_env[:, 1] * carrier])
             return self._restore_shape((1.0 - wet) * stereo + wet * mod, was_mono)
 
-        if key in ("reasurround", "reasurround2"):
-            az = params.get("azimuth_deg", params.get("x_pan", -35.0))
-            dist = params.get("distance_pct", params.get("y_depth", 30.0)) / 100.0
-            pan_norm = max(-1.0, min(1.0, az / 100.0))
-            angle = (pan_norm + 1.0) * (math.pi / 4.0)
-            atten = max(0.25, 1.0 - 0.5 * abs(dist))
-            out = np.column_stack([stereo[:, 0] * math.cos(angle) * atten, stereo[:, 1] * math.sin(angle) * atten])
-            return self._restore_shape(out, was_mono)
+        if key in ("reasurround", "reasurround2", "panlfo2a", "panramp"):
+            return self._restore_shape(apply_spatial_pan_equal_power(stereo, self.sr, key, params), was_mono)
 
         if key == "clipfix":
             thresh = params.get("threshold_pct", 95.0) / 100.0
@@ -1086,8 +1153,7 @@ class VstHostEngine:
             clipped = np.abs(stereo) >= (peak * thresh)
             out = stereo.copy()
             if np.any(clipped):
-                sos_lp = signal.butter(2, 6000.0, btype="lowpass", fs=self.sr, output="sos")
-                smoothed = self._apply_sos(out, sos_lp)
+                smoothed = self._apply_sos(out, signal.butter(2, 6000.0, btype="lowpass", fs=self.sr, output="sos"))
                 out[clipped] = smoothed[clipped]
             return self._restore_shape(out * headroom, was_mono)
 
@@ -1096,17 +1162,13 @@ class VstHostEngine:
             blend = max(0.0, min(1.0, params.get("blend_pct", 100.0) / 100.0))
             out = stereo.copy()
             if mode == 1:
-                repaired_r = out[:, 0]
-                out[:, 1] = (1.0 - blend) * out[:, 1] + blend * repaired_r
+                out[:, 1] = (1.0 - blend) * out[:, 1] + blend * out[:, 0]
             elif mode == 2:
-                repaired_l = out[:, 1]
-                out[:, 0] = (1.0 - blend) * out[:, 0] + blend * repaired_l
+                out[:, 0] = (1.0 - blend) * out[:, 0] + blend * out[:, 1]
             else:
                 avg = 0.5 * (out[:, 0] + out[:, 1])
-                target_l = 0.7 * out[:, 0] + 0.3 * avg
-                target_r = 0.7 * out[:, 1] + 0.3 * avg
-                out[:, 0] = (1.0 - blend) * out[:, 0] + blend * target_l
-                out[:, 1] = (1.0 - blend) * out[:, 1] + blend * target_r
+                out[:, 0] = (1.0 - blend) * out[:, 0] + blend * (0.7 * out[:, 0] + 0.3 * avg)
+                out[:, 1] = (1.0 - blend) * out[:, 1] + blend * (0.7 * out[:, 1] + 0.3 * avg)
             return self._restore_shape(out, was_mono)
 
         if key == "pseudostereo":
@@ -1114,72 +1176,22 @@ class VstHostEngine:
             mix = params.get("effect_mix_pct", 65.0) / 100.0
             d_samp = max(1, min(n - 1, int(self.sr * (d_ms / 1000.0)))) if n > 2 else 1
             side = np.roll(stereo[:, 0], d_samp) * mix * 0.45
-            out = np.column_stack([stereo[:, 0] + side, stereo[:, 1] - side])
-            return self._restore_shape(out, was_mono)
+            return self._restore_shape(np.column_stack([stereo[:, 0] + side, stereo[:, 1] - side]), was_mono)
 
         if key == "channel-mixer":
             ll = params.get("left_to_left_pct", 100.0) / 100.0
             rl = params.get("right_to_left_pct", 0.0) / 100.0
             lr = params.get("left_to_right_pct", 0.0) / 100.0
             rr = params.get("right_to_right_pct", 100.0) / 100.0
-            new_l = stereo[:, 0] * ll + stereo[:, 1] * rl
-            new_r = stereo[:, 0] * lr + stereo[:, 1] * rr
-            return self._restore_shape(np.column_stack([new_l, new_r]), was_mono)
-
-        if key == "panlfo2a":
-            freq = params.get("lfo_freq_hz", 0.6)
-            width = params.get("pan_width_pct", 80.0) / 100.0
-            t = np.arange(n, dtype=np.float32) / float(self.sr)
-            pan = np.sin(2.0 * np.pi * freq * t) * width
-            gain_l = 0.5 * (1.0 - pan)
-            gain_r = 0.5 * (1.0 + pan)
-            return self._restore_shape(np.column_stack([stereo[:, 0] * gain_l, stereo[:, 1] * gain_r]) * 1.4, was_mono)
-
-        if key == "panramp":
-            p0 = params.get("start_pan", -80.0) / 100.0
-            p1 = params.get("end_pan", 80.0) / 100.0
-            ramp = np.linspace(p0, p1, n, dtype=np.float32)
-            gain_l = 0.5 * (1.0 - ramp)
-            gain_r = 0.5 * (1.0 + ramp)
-            return self._restore_shape(np.column_stack([stereo[:, 0] * gain_l, stereo[:, 1] * gain_r]) * 1.4, was_mono)
+            return self._restore_shape(np.column_stack([stereo[:, 0] * ll + stereo[:, 1] * rl, stereo[:, 0] * lr + stereo[:, 1] * rr]), was_mono)
 
         if key == "vocalrediso":
-            strength = params.get("isolation_strength_pct", 75.0) / 100.0
-            action_mode = int(round(params.get("action_mode", 0.0)))
-            nyq = float(self.sr) * 0.48
-            low_c = max(30.0, min(nyq * 0.5, float(params.get("low_cut_hz", 120.0))))
-            high_c = max(low_c + 50.0, min(nyq, float(params.get("high_cut_hz", 8000.0))))
-            sos_voice = signal.butter(2, [low_c, high_c], btype="bandpass", fs=self.sr, output="sos")
-            voice_band = self._apply_sos(stereo, sos_voice)
-            out_band = stereo - voice_band
-
-            mid = 0.5 * (voice_band[:, 0] + voice_band[:, 1])
-            side = 0.5 * (voice_band[:, 0] - voice_band[:, 1])
-            eff_strength = abs(strength) if action_mode == 1 else strength
-            if eff_strength >= 0 and action_mode == 0:
-                out_mid = mid * (1.0 - max(0.15, eff_strength) * 0.85)
-                out_side = side
-            else:
-                out_mid = mid
-                out_side = side * (1.0 - max(0.15, abs(eff_strength)) * 0.85)
-            processed = np.column_stack([out_mid + out_side, out_mid - out_side])
-            return self._restore_shape(out_band * 0.35 + processed, was_mono)
-
-        if key == "dualtapedecks":
-            wow_hz = params.get("wow_rate_hz", 1.5)
-            depth_ms = params.get("flutter_depth_ms", 3.5)
-            warmth = params.get("warmth_pct", 50.0) / 100.0
-            t = np.arange(n, dtype=np.float32) / float(self.sr)
-            mod = ((depth_ms / 1000.0) * self.sr * (0.5 + 0.5 * np.sin(2.0 * np.pi * wow_hz * t))).astype(np.int32)
-            idx = np.clip(np.arange(n) - mod, 0, n - 1)
-            taped = np.tanh(stereo[idx] * (1.0 + warmth))
-            return self._restore_shape(taped, was_mono)
+            return self._restore_shape(apply_vocalrediso(stereo, self.sr, params), was_mono)
 
         if key == "delaypit":
             d_ms = params.get("delay_ms", 220.0)
-            st = params.get("pitch_step_st", 2.0)
             fb = params.get("feedback_pct", 40.0) / 100.0
-            pitched = self._pitch_resample(stereo, st)
+            pitched = self._pitch_resample(stereo, params.get("pitch_step_st", 2.0))
             d_samp = max(1, min(n - 1, int(self.sr * (d_ms / 1000.0)))) if n > 2 else 1
             out = stereo.copy()
             if n > d_samp:
@@ -1190,14 +1202,10 @@ class VstHostEngine:
             init_ms = params.get("initial_delay_ms", 280.0)
             bounces = int(max(2, min(12, round(params.get("bounces", 6.0)))))
             decay = params.get("decay_pct", 75.0) / 100.0
-            out = stereo.copy()
-            offset = 0
-            cur_ms = init_ms
-            amp = decay
+            out, offset, cur_ms, amp = stereo.copy(), 0, init_ms, decay
             max_step = max(1, n // (bounces + 1))
             for _ in range(bounces):
-                step = min(max_step, max(1, int(self.sr * (cur_ms / 1000.0))))
-                offset += step
+                offset += min(max_step, max(1, int(self.sr * (cur_ms / 1000.0))))
                 if offset >= n:
                     break
                 out[offset:] += stereo[:-offset] * amp
@@ -1213,9 +1221,7 @@ class VstHostEngine:
             out = stereo.copy()
             base_curve = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, tail_len, dtype=np.float32)))
             curve = np.power(np.clip(base_curve, 0.0, 1.0), max(0.25, 1.0 + curve_shape * 0.5)).astype(np.float32)
-            sos_tail = signal.butter(1, high_cut, btype="lowpass", fs=self.sr, output="sos")
-            tail_filt = self._apply_sos(out[-tail_len:], sos_tail)
-            out[-tail_len:] = tail_filt * curve[:, None]
+            out[-tail_len:] = self._apply_sos(out[-tail_len:], signal.butter(1, high_cut, btype="lowpass", fs=self.sr, output="sos")) * curve[:, None]
             return self._restore_shape(out, was_mono)
 
         if key in ("firex", "surf-lfo", "surf-oxy", "chimesdelay3"):
@@ -1223,52 +1229,27 @@ class VstHostEngine:
             rng = np.random.default_rng(42)
             t = np.arange(n, dtype=np.float32) / float(self.sr)
             if key == "firex":
-                noise = rng.normal(0.0, 0.08, size=(n, 2)).astype(np.float32)
-                sparks = (rng.random((n, 2)) > 0.992).astype(np.float32) * 0.35
-                tex = noise * 0.3 + sparks
+                tex = rng.normal(0.0, 0.08, size=(n, 2)).astype(np.float32) * 0.3 + (rng.random((n, 2)) > 0.992).astype(np.float32) * 0.35
             elif key == "surf-oxy":
-                surf_db = float(params.get("surf_level_db", -12.0))
-                surf_gain = 10.0 ** ((surf_db + 12.0) / 20.0)
+                surf_gain = 10.0 ** ((float(params.get("surf_level_db", -12.0)) + 12.0) / 20.0)
                 wind_f = max(100.0, min(float(self.sr) * 0.45, float(params.get("wind_sweep_hz", 900.0))))
                 spread = max(0.0, min(1.0, float(params.get("stereo_spread_pct", 90.0)) / 100.0))
-                low_w = max(40.0, wind_f * 0.4)
-                high_w = min(float(self.sr) * 0.48, max(low_w + 50.0, wind_f * 1.6))
-                sos_wind = signal.butter(2, [low_w, high_w], btype="bandpass", fs=self.sr, output="sos")
-                pink1 = rng.normal(0.0, 0.12, size=n).astype(np.float32)
-                pink2 = rng.normal(0.0, 0.12, size=n).astype(np.float32)
-                tex_l = signal.sosfilt(sos_wind, pink1)
-                tex_r = signal.sosfilt(sos_wind, (1.0 - spread) * pink1 + spread * pink2)
-                tex = np.column_stack([tex_l, tex_r]).astype(np.float32) * surf_gain
+                sos_wind = signal.butter(2, [max(40.0, wind_f * 0.4), min(float(self.sr) * 0.48, max(max(40.0, wind_f * 0.4) + 50.0, wind_f * 1.6))], btype="bandpass", fs=self.sr, output="sos")
+                p1, p2 = rng.normal(0.0, 0.12, size=n).astype(np.float32), rng.normal(0.0, 0.12, size=n).astype(np.float32)
+                tex = np.column_stack([signal.sosfilt(sos_wind, p1), signal.sosfilt(sos_wind, (1.0 - spread) * p1 + spread * p2)]).astype(np.float32) * surf_gain
             elif key == "surf-lfo":
-                period = max(1.0, params.get("wave_period_s", 5.0))
-                lfo = (0.5 + 0.5 * np.sin(2.0 * np.pi * (1.0 / period) * t))[:, None]
-                pink = rng.normal(0.0, 0.12, size=(n, 2)).astype(np.float32)
+                lfo = (0.5 + 0.5 * np.sin(2.0 * np.pi * (1.0 / max(1.0, params.get("wave_period_s", 5.0))) * t))[:, None]
                 nyq = float(self.sr) * 0.48
-                sos_bp = signal.butter(2, [min(200.0, nyq * 0.4), min(1800.0, nyq)], btype="bandpass", fs=self.sr, output="sos")
-                tex = self._apply_sos(pink, sos_bp) * lfo
+                tex = self._apply_sos(rng.normal(0.0, 0.12, size=(n, 2)).astype(np.float32), signal.butter(2, [min(200.0, nyq * 0.4), min(1800.0, nyq)], btype="bandpass", fs=self.sr, output="sos")) * lfo
             else:
                 freq = params.get("shimmer_freq_hz", 2200.0)
-                shimmer = (
-                    0.12 * np.sin(2.0 * np.pi * freq * t)
-                    + 0.08 * np.sin(2.0 * np.pi * (freq * 1.498) * t)
-                ) * np.exp(-2.5 * np.mod(t, 0.45))
+                shimmer = (0.12 * np.sin(2.0 * np.pi * freq * t) + 0.08 * np.sin(2.0 * np.pi * (freq * 1.498) * t)) * np.exp(-2.5 * np.mod(t, 0.45))
                 tex = np.column_stack([shimmer, np.roll(shimmer, max(1, int(0.04 * self.sr)))])
             return self._restore_shape((1.0 - mix * 0.3) * stereo + mix * tex.astype(np.float32), was_mono)
 
-        # Ponte C ABI VST2 64-bit se o plugin apontar para uma DLL local sem rota matemática dedicada
-        if inst.vst3_path and inst.vst3_path.lower().endswith(".dll") and Path(inst.vst3_path).exists():
-            norm_vals = [
-                (p.value - p.min_value) / max(1e-6, p.max_value - p.min_value)
-                for p in inst.parameters
-            ]
-            vst_res = self.vst2_bridge.process_dll(Path(inst.vst3_path), stereo, norm_vals)
-            if vst_res is not None:
-                return self._restore_shape(vst_res, was_mono)
-
         mix_val = params.get("mix", params.get("wet_mix", 50.0)) / 100.0
         gain_lin = 10.0 ** (params.get("output_gain_db", 0.0) / 20.0)
-        sos_gentle = signal.butter(1, 100.0, btype="highpass", fs=self.sr, output="sos")
-        wet_sig = self._apply_sos(stereo, sos_gentle) * gain_lin
+        wet_sig = self._apply_sos(stereo, signal.butter(1, 100.0, btype="highpass", fs=self.sr, output="sos")) * gain_lin
         return self._restore_shape((1.0 - mix_val) * stereo + mix_val * wet_sig, was_mono)
 
     def _inspect_vst3_parameters(self, vst3_path: Optional[str], plugin_id: Optional[str] = None) -> List[PluginParameter]:
@@ -1289,6 +1270,8 @@ class VstHostEngine:
         ]
 
     def _apply_sos(self, audio: np.ndarray, sos: np.ndarray) -> np.ndarray:
-        if audio.ndim > 1:
-            return np.column_stack([signal.sosfilt(sos, audio[:, 0]), signal.sosfilt(sos, audio[:, 1])]).astype(np.float32)
-        return signal.sosfilt(sos, audio).astype(np.float32)
+        if audio.ndim == 2 and audio.shape[1] >= 2:
+            return apply_sos_stereo(audio, sos)
+        stereo, was_mono = self._ensure_stereo(audio)
+        out = apply_sos_stereo(stereo, sos)
+        return self._restore_shape(out, was_mono)

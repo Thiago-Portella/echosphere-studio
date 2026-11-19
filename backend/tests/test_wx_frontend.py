@@ -167,6 +167,23 @@ def test_script_panel_navigation_selection_and_surgical_silence(studio_env) -> N
     assert "Volume:" in ctrl.speaker.last_announcement
     assert "Detalhes da fala" in ctrl.speaker.last_announcement
 
+    # Shift+H lê apenas o comentário do editor (//) da fala atual
+    orig_notes = list(getattr(sp.current_line, "editor_notes", []) or [])
+    try:
+        sp.current_line.editor_notes = []
+        sp.handle_key_event(ord("H"), unicode_key=ord("h"), shift=True)
+        assert ctrl.speaker.last_announcement == "Nenhum comentário nesta fala."
+        assert "Detalhes da fala" not in ctrl.speaker.last_announcement
+
+        sp.current_line.editor_notes = ["respirar fundo antes de falar"]
+        sp.handle_key_event(ord("H"), unicode_key=ord("h"), shift=True)
+        assert ctrl.speaker.last_announcement == "Comentário: respirar fundo antes de falar."
+        assert "Detalhes da fala" not in ctrl.speaker.last_announcement
+        timeline_evts = bm.state.telemetry.get_timeline(last_n=10)
+        assert any(ev.get("category") == "LINE_COMMENT_READ" for ev in timeline_evts)
+    finally:
+        sp.current_line.editor_notes = orig_notes
+
     # Regra 2: Silêncio absoluto do NVDA na tecla P (Micro-Loop de Fronteira)
     ctrl.speaker.last_announcement = "TEXTO_ANTERIOR"
     sp.handle_key_event(ord("P"), unicode_key=ord("p"))
@@ -281,7 +298,8 @@ def test_settings_panel_and_dialogs(studio_env) -> None:
     frame.switch_to_panel("SETTINGS", announce=False)
 
     items = settings._build_items_model()
-    assert len(items) == 14
+    assert len(items) == 15
+    assert items[14]["id"] == "CONTINUOUS_PREROLL"
     assert all(it["id"] != "SFX_LIBRARY_FOLDER" for it in items)
 
     # Testa ativação de Smart Ducking e Tema Visual
@@ -966,6 +984,598 @@ def test_batch_2_fixes_and_accessibility(studio_env) -> None:
     assert len(dlg_vc.my_voices) > 0
     assert dlg_vc.my_list_ctrl.GetItemCount() == len(dlg_vc.my_voices)
     dlg_vc.Destroy()
+
+
+def test_vst_rack_regression_v1_13_2(studio_env, monkeypatch) -> None:
+    """Garante UX limpa do Rack VST: filtro semântico, remoção herdada, A->catálogo, Backspace/Del, Esc e simulador."""
+    frame, ctrl = studio_env
+    sp = frame.script_panel
+    vst = frame.vst_panel
+
+    class _FakeKeyEvent:
+        def __init__(self, code: int, ctrl_down: bool = False, shift_down: bool = False, alt_down: bool = False) -> None:
+            self._code = code
+            self._ctrl = ctrl_down
+            self._shift = shift_down
+            self._alt = alt_down
+
+        def GetKeyCode(self) -> int:
+            return self._code
+
+        def GetUnicodeKey(self) -> int:
+            return self._code
+
+        def ControlDown(self) -> bool:
+            return self._ctrl
+
+        def ShiftDown(self) -> bool:
+            return self._shift
+
+        def AltDown(self) -> bool:
+            return self._alt
+
+        def Skip(self) -> None:
+            return None
+
+    # 1. Filtro de categoria (ex.: '3' = Frequências) não pode esconder parâmetros de plugin de Espaço (ex.: GRevDly)
+    frame.switch_to_panel("VST_RACK", announce=False)
+    vst.selected_layer_idx = 0  # VOICES
+    vst.selected_category_idx = 3  # Frequências
+    vst.sync_from_project()
+    chain_initial_count = len(vst.current_chain)
+
+    rev_idx = next(
+        (i for i, p in enumerate(ctrl.available_plugins) if "revdly" in str(p.get("plugin_id") or p.get("id") or "").lower()),
+        0,
+    )
+    vst.add_plugin_by_catalog_index(rev_idx)
+    assert vst.current_plugin is not None
+    assert vst.selected_category_idx == 0
+    assert len(vst.filtered_parameters) > 0
+    assert len(vst.current_chain) == chain_initial_count + 1
+    assert "Delete remove" in ctrl.speaker.last_announcement
+
+    # Se usuário filtrar explicitamente para categoria sem parâmetros de propósito, setas não mentem "Cadeia vazia"
+    vst.selected_category_idx = 3
+    vst.sync_from_project()
+    vst._on_key_down(_FakeKeyEvent(wx.WXK_DOWN))
+    assert "Nenhum parâmetro na categoria" in ctrl.speaker.last_announcement
+    assert "Cadeia de efeitos vazia" not in ctrl.speaker.last_announcement
+
+    # 2. Tecla A abre o catálogo pesquisável
+    opened_dropdown = {"called": False}
+    monkeypatch.setattr(vst, "open_add_plugin_dropdown", lambda: opened_dropdown.__setitem__("called", True))
+    vst._on_key_down(_FakeKeyEvent(ord("A")))
+    assert opened_dropdown["called"] is True
+
+    # 3. Delete remove plugin da cadeia e anuncia próximo ou cadeia vazia
+    vst._on_key_down(_FakeKeyEvent(wx.WXK_DELETE))
+    assert len(vst.current_chain) == chain_initial_count
+    if len(vst.current_chain) > 0:
+        vst._on_key_down(_FakeKeyEvent(wx.WXK_DELETE, ctrl_down=True))
+    assert len(vst.current_chain) == 0
+
+    # 4. Atalho S no Roteiro abre o Rack VST em LINE sem vazar line.id e orienta sobre camada herdada ativa
+    vst.selected_layer_idx = 0  # BUS VOICES
+    vst.add_plugin_by_catalog_index(rev_idx)
+    assert len(vst.current_chain) == 1
+    assert any("[1 plugin ativo]" in t.label for t in vst.available_targets)
+
+    frame.switch_to_panel("SCRIPT", announce=False)
+    cur_line = sp.current_line
+    assert cur_line is not None
+    sp.focus_vst_for_line(select_painter=True)
+    assert ctrl.active_panel == "VST_RACK"
+    assert vst.current_target.target_type == "LINE"
+    assert vst.current_target.target_id == cur_line.id
+    assert cur_line.id not in ctrl.speaker.last_announcement
+    assert "Camada superior ativa" in ctrl.speaker.last_announcement
+
+    # Pressionar Delete na LINE vazia ajusta automaticamente para a camada herdada ativa e remove o plugin
+    vst._on_key_down(_FakeKeyEvent(wx.WXK_DELETE))
+    assert "Alvo ajustado" in ctrl.speaker.last_announcement
+
+    # Ctrl+Delete limpa toda a cadeia de uma vez
+    vst.selected_layer_idx = 0
+    vst.add_plugin_by_catalog_index(0)
+    vst.add_plugin_by_catalog_index(1)
+    assert len(vst.current_chain) >= 2
+    vst._on_key_down(_FakeKeyEvent(wx.WXK_DELETE, ctrl_down=True))
+    assert len(vst.current_chain) == 0
+
+    # Escape no Rack VST retorna ao Roteiro Vivo
+    vst._on_key_down(_FakeKeyEvent(wx.WXK_ESCAPE))
+    assert ctrl.active_panel == "SCRIPT"
+
+    # 5. Simulador de telemetria valida teclas do Rack VST com zero anomalias
+    sim_res = bm.state.telemetry.simulate_steps(
+        project=bm.state.project,
+        audio_engine=bm.state.audio_engine,
+        command_parser=bm.state.cmd_parser,
+        steps=[
+            {"action": "KEY", "key": "Alt+4", "active_panel": "SCRIPT"},
+            {"action": "KEY", "key": "A", "active_panel": "VST_RACK"},
+            {"action": "KEY", "key": "Escape", "active_panel": "VST_RACK"},
+            {"action": "KEY", "key": "Backspace", "active_panel": "VST_RACK"},
+            {"action": "KEY", "key": "Ctrl+Delete", "active_panel": "VST_RACK"},
+            {"action": "KEY", "key": "Escape", "active_panel": "VST_RACK"},
+        ],
+        scenario_name="Regressão Rack VST v1.13.2",
+        app_state=bm.state,
+    )
+    assert sim_res["anomalies_detected"] == 0
+
+
+def test_multitrack_chorus_pan_targets_batch_and_voice_tracks_ui(studio_env, tmp_path) -> None:
+    """Valida alvos TRACK no Rack VST, foco em Seleção ao pressionar S, Espaço no Rack VST tocando seleção inteira e Shift+L."""
+    import numpy as np
+    import soundfile as sf
+    from backend.models.project import DialogueLine, VoiceTrack
+
+    frame, ctrl = studio_env
+    sp = frame.script_panel
+    vst = frame.vst_panel
+    bm.state.open_project("demo")
+    bm.state.current_project_path = None
+    sc0 = bm.state.project.acts[0].scenes[0]
+    sr = bm.state.audio_engine.sr
+    tone1 = (0.25 * np.sin(2.0 * np.pi * 330.0 * np.arange(int(sr * 0.9), dtype=np.float32) / float(sr))).astype(np.float32)
+    tone2 = (0.25 * np.sin(2.0 * np.pi * 330.0 * np.arange(int(sr * 1.0), dtype=np.float32) / float(sr))).astype(np.float32)
+    wav_duo1, wav_duo2 = tmp_path / "duo1.wav", tmp_path / "duo2.wav"
+    sf.write(str(wav_duo1), np.column_stack([tone1, tone1]), sr)
+    sf.write(str(wav_duo2), np.column_stack([tone2, tone2]), sr)
+
+    l_solo = DialogueLine(id="l-j-solo", speaker="JOSEFA", text="Solo de Josefa.", start_ms=0, end_ms=900)
+    l_duo1 = DialogueLine(
+        id="l-duo-1",
+        speaker="JOSEFA, RENATA",
+        speakers=["JOSEFA", "RENATA"],
+        text="Bom dia.",
+        start_ms=1200,
+        end_ms=2100,
+        is_multi_track=True,
+        audio_path=str(wav_duo1),
+        voice_tracks=[
+            VoiceTrack(id="t1-j", speaker="JOSEFA", label="JOSEFA", audio_file_path=str(wav_duo1), enabled=True, pan=0.0),
+            VoiceTrack(id="t1-r", speaker="RENATA", label="RENATA", audio_file_path=str(wav_duo1), enabled=True, pan=0.0),
+        ],
+    )
+    l_duo2 = DialogueLine(
+        id="l-duo-2",
+        speaker="JOSEFA, RENATA",
+        speakers=["JOSEFA", "RENATA"],
+        text="Vamos juntas.",
+        start_ms=2400,
+        end_ms=3400,
+        is_multi_track=True,
+        audio_path=str(wav_duo2),
+        voice_tracks=[
+            VoiceTrack(id="t2-j", speaker="JOSEFA", label="JOSEFA", audio_file_path=str(wav_duo2), enabled=True, pan=0.0),
+            VoiceTrack(id="t2-r", speaker="RENATA", label="RENATA", audio_file_path=str(wav_duo2), enabled=True, pan=0.0),
+        ],
+    )
+    sc0.lines = [l_solo, l_duo1, l_duo2]
+    sp.sync_from_project()
+    sp.move_to_global(1)
+    sp.apply_selection({"kind": "lines", "anchor_line_id": l_duo1.id, "focus_line_id": l_duo2.id}, "SELECTION_START")
+    assert ctrl.selected_line_ids == [l_duo1.id, l_duo2.id]
+
+    # 1. Alvos do Rack VST focam na Seleção ao pressionar S dentro dela + listam [Faixa 1/2 da Fala]
+    sp.focus_vst_for_line(select_painter=True)
+    targets = vst.available_targets
+    assert vst.current_target.target_type == "LINE"
+    assert "[Seleção: 2 falas]" in vst.current_target.label
+    assert "seleção de 2 falas" in ctrl.speaker.last_announcement
+    track_targets = [t for t in targets if t.target_type == "TRACK"]
+    assert len(track_targets) == 2
+    assert "JOSEFA" in track_targets[0].label and "RENATA" in track_targets[1].label
+
+    # 1b. Pressionar Espaço dentro do Rack VST reproduz TODA a seleção (1200ms -> 3400ms, CONTINUOUS)
+    ctrl.pause_playback() if ctrl.is_currently_playing() else None
+    expected_dur = l_duo2.end_ms - l_duo1.start_ms
+    assert sp.trigger_contextual_space_playback() is True
+    assert ctrl.is_currently_playing() is True
+    assert bm.state.audio_engine._pb_context["mode"] == "CONTINUOUS"
+    assert bm.state.audio_engine._pb_context["cursor_ms"] == l_duo1.start_ms
+    assert bm.state.audio_engine._pb_context["duration_ms"] == expected_dur
+    assert sp.trigger_contextual_space_playback() is True  # Pausa novamente
+
+    # 1c. Fora da seleção (l_solo), S foca em [Fala Atual] individual
+    sp.move_to_global(0)
+    sp.focus_vst_for_line(select_painter=True)
+    assert "[Fala Atual]" in vst.current_target.label
+    assert ctrl.selected_line_ids == []
+    sp.move_to_global(1)
+    sp.focus_vst_for_line(select_painter=True)
+
+    # 2. Adicionar plugin no alvo LINE propaga para l_duo1 e l_duo2, e Undo desfaz tudo junto
+    painter_idx = next(i for i, p in enumerate(ctrl.available_plugins) if p.get("plugin_id") == "native.acoustic_painter")
+    vst.add_plugin_by_catalog_index(painter_idx)
+    assert len(l_duo1.fx_chain) == 1 and len(l_duo2.fx_chain) == 1
+    assert ctrl.undo()["ok"] is True
+    sc0 = bm.state.project.acts[0].scenes[0]
+    l_solo, l_duo1, l_duo2 = sc0.lines[0], sc0.lines[1], sc0.lines[2]
+    assert len(l_duo1.fx_chain) == 0 and len(l_duo2.fx_chain) == 0
+
+    # 3. Adicionar plugin exclusivo no alvo TRACK de JOSEFA não altera RENATA
+    vst.set_target("TRACK", track_targets[0].target_id, announce=False)
+    vst.add_plugin_by_catalog_index(painter_idx)
+    assert len(l_duo1.voice_tracks[0].fx_chain) == 1
+    assert len(l_duo1.voice_tracks[1].fx_chain) == 0
+
+    # 4. VoiceTracksDialog (Shift+L): ajuste manual de Pan em silêncio de NVDA, propagado para seleção, sem sujar cast
+    vt = VoiceTracksDialog(parent=frame, controller=ctrl, line_id=l_duo1.id, selected_line_ids=[l_duo1.id, l_duo2.id])
+    ctrl.speaker.last_announcement = "SENTINELA"
+    vt.action_adjust_pan(-0.2)
+    assert l_duo1.voice_tracks[0].pan == -0.2
+    assert l_duo2.voice_tracks[0].pan == -0.2
+    assert l_solo.pan == 0.0
+    assert ctrl.speaker.last_announcement == ""
+
+    # Ao atingir -100% Esquerda anuncia o limite máximo
+    for _ in range(8):
+        vt.action_adjust_pan(-0.1)
+    assert l_duo1.voice_tracks[0].pan == -1.0
+    assert "100% Esquerda" in ctrl.speaker.last_announcement
+
+    # Tecla E cicla Auto-Espalhamento Estéreo nas duas falas selecionadas
+    vt.action_spread_stereo(reverse=False)
+    assert l_duo1.voice_tracks[0].pan == -0.45 and l_duo1.voice_tracks[1].pan == 0.45
+    assert l_duo2.voice_tracks[0].pan == -0.45 and l_duo2.voice_tracks[1].pan == 0.45
+    assert "±45%" in ctrl.speaker.last_announcement
+
+    # Tecla V prepara abertura direta do Rack VST na faixa selecionada
+    vt.action_open_track_vst()
+    assert vt.open_vst_for_track_target_id == f"{l_duo1.id}::t1-j"
+    vt.Destroy()
+
+    # Espaço em fala sem áudio gerado anuncia aviso no NVDA e não inicia reprodução muda
+    sp.move_to_global(0)
+    ctrl.speaker.last_announcement = ""
+    sp.handle_key_event(wx.WXK_SPACE)
+    assert ctrl.is_currently_playing() is False
+    assert "ainda sem áudio gerado. Pressione G para sintetizar a voz." in ctrl.speaker.last_announcement
+
+
+def test_consecutive_character_volume_adjustments_do_not_leak_first_value(studio_env, tmp_path) -> None:
+    """Garante que ajustar o volume do 1º personagem e depois do 2º exiba/aplique o valor do 2º (UI, H, coro e hot-swap)."""
+    import numpy as np
+    import soundfile as sf
+    from backend.models.project import DialogueLine, VoiceTrack
+
+    frame, ctrl = studio_env
+    sp = frame.script_panel
+    bm.state.open_project("demo")
+    bm.state.current_project_path = None
+    sc0 = bm.state.project.acts[0].scenes[0]
+    sr = bm.state.audio_engine.sr
+    tone = (0.25 * np.sin(2.0 * np.pi * 220.0 * np.arange(int(sr * 1.0), dtype=np.float32) / float(sr))).astype(np.float32)
+    wav_p = tmp_path / "vol_regression.wav"
+    sf.write(str(wav_p), np.column_stack([tone, tone]), sr)
+
+    l_rai = DialogueLine(
+        id="l-vol-rai",
+        speaker="RAIMUNDA",
+        text="Fala de Raimunda.",
+        start_ms=0,
+        end_ms=1000,
+        audio_path=str(wav_p),
+        voice_tracks=[VoiceTrack(id="trk-rai", speaker="RAIMUNDA", label="RAIMUNDA", audio_file_path=str(wav_p), enabled=True)],
+    )
+    l_kle = DialogueLine(
+        id="l-vol-kle",
+        speaker="KLEBERSON",
+        text="Fala de Kleberson.",
+        start_ms=1200,
+        end_ms=2200,
+        audio_path=str(wav_p),
+        voice_tracks=[VoiceTrack(id="trk-kle", speaker="KLEBERSON", label="KLEBERSON", audio_file_path=str(wav_p), enabled=True)],
+    )
+    l_chorus = DialogueLine(
+        id="l-vol-chorus",
+        speaker="RAIMUNDA, KLEBERSON",
+        speakers=["RAIMUNDA", "KLEBERSON"],
+        is_chorus=True,
+        is_multi_track=True,
+        text="Coro juntos.",
+        start_ms=2400,
+        end_ms=3400,
+        audio_path=str(wav_p),
+        voice_tracks=[
+            VoiceTrack(id="trk-ch-rai", speaker="RAIMUNDA", label="RAIMUNDA", audio_file_path=str(wav_p), enabled=True),
+            VoiceTrack(id="trk-ch-kle", speaker="KLEBERSON", label="KLEBERSON", audio_file_path=str(wav_p), enabled=True),
+        ],
+    )
+    sc0.lines = [l_rai, l_kle, l_chorus]
+    sp.sync_from_project()
+
+    # 1. Aumenta RAIMUNDA para +12.0 dB enquanto a fala de RAIMUNDA está em reprodução
+    sp.move_to_global(0)
+    ctrl.start_playback(cursor_ms=0, mode="LINE_ONLY", line_id=l_rai.id)
+    for _ in range(4):
+        sp.handle_key_event(wx.WXK_UP, alt=True, shift=True)
+    assert l_rai.gain_db == 12.0
+    assert sp.list_ctrl.GetItemText(0, 6) == "+12.0 dB"
+
+    # 2. Move para KLEBERSON (sem pausar manualmente) e aumenta para +3.0 dB
+    sp.move_to_global(1)
+    sp.handle_key_event(wx.WXK_UP, alt=True, shift=True)
+    assert ctrl.project.selected_line_id == l_kle.id
+    assert l_kle.gain_db == 3.0
+    assert ctrl.project.voice_cast["KLEBERSON"].gain_db == 3.0
+    assert sp.list_ctrl.GetItemText(1, 6) == "+3.0 dB"
+
+    # 3. Na fala de coro, ajustar KLEBERSON atualiza ln.gain_db e exibe os dois volumes no detalhe (H)
+    assert l_chorus.gain_db == 3.0
+    assert sp.list_ctrl.GetItemText(2, 6) == "+3.0 dB"
+    det_chorus = sp.line_details(l_chorus, 2, len(sc0.lines), sc0)
+    assert "RAIMUNDA: +12.0 dB" in det_chorus
+    assert "KLEBERSON: +3.0 dB" in det_chorus
+
+    # 4. Para fala solo, line_details mantém o formato limpo "Volume: +X.X dB"
+    det_kle = sp.line_details(l_kle, 1, len(sc0.lines), sc0)
+    assert "Volume: +3.0 dB." in det_kle
+
+
+def test_nvda_concise_announcements_and_anti_repetition(studio_env, tmp_path) -> None:
+    """Valida as 6 melhorias de redução de repetição e verbosidade do NVDA baseadas em telemetria."""
+    import numpy as np
+    import soundfile as sf
+    from backend.models.project import AnchoredEvent, DialogueLine, StemLayer, VoiceTrack, WordToken
+    from ui_wx.dialogs.fx_presets_dialog import FxChainPresetsDialog
+    from ui_wx.dialogs.scene_events_dialog import SceneEventsManagerDialog
+    from ui_wx.script_text import (
+        clean_spoken_parameter_name,
+        clean_voice_track_label,
+        format_speaker_group_short,
+    )
+
+    frame, ctrl = studio_env
+    sp = frame.script_panel
+    vst = frame.vst_panel
+    bm.state.open_project("demo")
+    bm.state.current_project_path = None
+
+    # 1. Políticas puras de limpeza de parâmetros, faixas e abreviação de coro (3+ vozes)
+    assert clean_spoken_parameter_name("Abertura de Palco do Coro / Dueto (-100=Inv, +100=Esq/Dir)") == "Abertura de Palco do Coro / Dueto"
+    assert clean_voice_track_label("Voz (Gabriel - Calm and Direct)") == "Voz (Gabriel)"
+    assert format_speaker_group_short("RAIMUNDA, SEVERINO, KLEBERSON, DENISE, GABI") == "Coro (RAIMUNDA e mais 4)"
+    assert format_speaker_group_short("JOSEFA, RENATA") == "JOSEFA, RENATA"
+
+    # 2. Rack VST: navegação vertical limpa parênteses e anuncia categoria só quando muda; ajuste fala só valor (ou silencia tocando)
+    frame.switch_to_panel("VST_RACK", announce=False)
+    vst.selected_layer_idx = 0
+    vst.sync_from_project()
+    painter_idx = next(i for i, p in enumerate(ctrl.available_plugins) if p.get("plugin_id") == "native.acoustic_painter")
+    vst.add_plugin_by_catalog_index(painter_idx)
+    vst.selected_category_idx = 0
+    vst.selected_param_idx = 0
+    vst._last_announced_param_category = None
+    vst.sync_from_project()
+
+    vst.announce_current_parameter()
+    first_param_msg = ctrl.speaker.last_announcement
+    assert "(" not in first_param_msg
+    first_cat = vst.current_parameter.category or "Principais"
+    assert first_cat in first_param_msg
+
+    # Próximo parâmetro na mesma categoria não repete o nome da categoria
+    same_cat_idx = next(
+        (i for i in range(1, len(vst.filtered_parameters)) if (vst.filtered_parameters[i].category or "Principais") == first_cat),
+        None,
+    )
+    if same_cat_idx is not None:
+        vst.selected_param_idx = same_cat_idx
+        vst.announce_current_parameter()
+        assert f", {first_cat}" not in ctrl.speaker.last_announcement
+
+    # Ajuste com reprodução parada anuncia só o novo valor (sem repetir nome do parâmetro)
+    param_name_clean = clean_spoken_parameter_name(vst.current_parameter.name)
+    vst.adjust_current_parameter(1)
+    assert param_name_clean not in ctrl.speaker.last_announcement
+    assert vst.current_parameter.unit in ctrl.speaker.last_announcement or any(c.isdigit() for c in ctrl.speaker.last_announcement)
+
+    # Ajuste durante reprodução ativa aplica silêncio cirúrgico (fora dos limites)
+    ctrl.speaker.last_announcement = "SENTINELA"
+    ctrl.project.is_playing = True
+    ctrl._play_start_info = None
+    try:
+        vst.adjust_current_parameter(1)
+        assert ctrl.speaker.last_announcement == ""
+    finally:
+        ctrl.project.is_playing = False
+
+    # Tecla H / Enter (announce_parameter_details) continua trazendo nome completo e faixa operacional
+    vst.announce_parameter_details()
+    assert "Faixa:" in ctrl.speaker.last_announcement
+
+    # 3. Seleção de palavras no Roteiro Vivo não relê o parágrafo inteiro acumulado
+    frame.switch_to_panel("SCRIPT", announce=False)
+    sc0 = bm.state.project.acts[0].scenes[0]
+    sr = bm.state.audio_engine.sr
+    wav_p = tmp_path / "concise_test.wav"
+    tone = (0.2 * np.sin(2.0 * np.pi * 220.0 * np.arange(int(sr * 1.0), dtype=np.float32) / float(sr))).astype(np.float32)
+    sf.write(str(wav_p), np.column_stack([tone, tone]), sr)
+
+    chorus_words_txt = ["Precisamos", "nos", "juntar", "porque", "somos", "muitos", "trabalhadores", "unidos", "hoje."]
+    chorus_tokens = [
+        WordToken(id=f"w-conc-{i}", text=w_txt, start_ms=i * 100, end_ms=(i + 1) * 100)
+        for i, w_txt in enumerate(chorus_words_txt)
+    ]
+    ln_chorus = DialogueLine(
+        id="l-concise-1",
+        speaker="RAIMUNDA, SEVERINO, KLEBERSON, DENISE, GABI",
+        speakers=["RAIMUNDA", "SEVERINO", "KLEBERSON", "DENISE", "GABI"],
+        is_chorus=True,
+        is_multi_track=True,
+        text=" ".join(chorus_words_txt),
+        words=chorus_tokens,
+        editor_notes=["Som de vento forte"],
+        start_ms=0,
+        end_ms=1000,
+        audio_path=str(wav_p),
+        voice_tracks=[
+            VoiceTrack(id="trk-c1", speaker="RAIMUNDA", label="Voz (Gabriel - Calm and Direct)", source_type="elevenlabs", enabled=True, gain_db=4.0, pan=0.0, is_primary=True),
+            VoiceTrack(id="trk-c2", speaker="SEVERINO", label="Voz (Edna - Warm)", source_type="elevenlabs", enabled=False, gain_db=-2.0, pan=-0.5, is_primary=False),
+        ],
+    )
+    ln_next = DialogueLine(
+        id="l-concise-2",
+        speaker="RAIMUNDA",
+        text="Seguimos em frente juntos.",
+        words=[WordToken(id="w-next-0", text="Seguimos", start_ms=1100, end_ms=1400)],
+        editor_notes=["Som de vento forte"],
+        start_ms=1100,
+        end_ms=2000,
+        audio_path=str(wav_p),
+    )
+    sc0.lines = [ln_chorus, ln_next]
+    sc0.scene_events = [
+        AnchoredEvent(
+            id="evt-concise-1",
+            name="Porta Pesada",
+            layer=StemLayer.SFX,
+            asset_path=str(wav_p),
+            anchor_word_id=ln_chorus.words[0].id,
+            gain_db=-3.0,
+            pan=0.0,
+            offset_ms=0,
+            muted=False,
+        )
+    ]
+    sp.sync_from_project()
+    sp.move_to_global(0)
+
+    # Navegação de fala: coro abreviado, comentário reduzido a '(com nota)' e nome limpo da voz
+    ann_1 = sp.line_announcement(ln_chorus, 0, 2, sc0, prev_line=None)
+    assert "Coro (RAIMUNDA e mais 4)" in ann_1
+    assert "KLEBERSON" not in ann_1
+    assert "Comentário do editor:" not in ann_1
+    assert "(com nota)" in ann_1
+    det_1 = sp.line_details(ln_chorus, 0, 2, sc0)
+    assert "Comentário do editor: Som de vento forte." in det_1
+
+    ann_2 = sp.line_announcement(ln_next, 1, 2, sc0, prev_line=ln_chorus)
+    assert "Comentário do editor:" not in ann_2
+    assert "(com nota)" in ann_2
+
+    orig_cast_r = bm.state.project.voice_cast.get("RAIMUNDA")
+    try:
+        from backend.models.project import VoiceCastMember
+
+        bm.state.project.voice_cast["RAIMUNDA"] = VoiceCastMember(
+            speaker="RAIMUNDA",
+            voice_id="v-gab",
+            voice_name="Gabriel - Calm and Direct (Voz Oficial)",
+        )
+        sp.last_voice_by_speaker.pop("RAIMUNDA", None)
+        assert sp.get_speaker_cast_label("RAIMUNDA") == "Gabriel"
+        ann_voice = sp.line_announcement(ln_next, 1, 2, sc0, prev_line=None)
+        assert "Voz: Gabriel" in ann_voice
+        assert "Calm and Direct" not in ann_voice
+    finally:
+        if orig_cast_r is not None:
+            bm.state.project.voice_cast["RAIMUNDA"] = orig_cast_r
+        else:
+            bm.state.project.voice_cast.pop("RAIMUNDA", None)
+
+    # Smart Ducking preserva prefixos numéricos de lista e set_active_panel anuncia só o nome limpo
+    ctrl.speaker.set_context(is_playing=True, smart_ducking=True)
+    assert ctrl.speaker.apply_smart_ducking("2. Mixer de 4 Camadas. Outra frase.") == "2. Mixer de 4 Camadas."
+    ctrl.speaker.set_context(is_playing=False, smart_ducking=True)
+    ctrl.set_active_panel("MIXER", announce_switch=True)
+    assert ctrl.speaker.last_announcement == "Mixer de 4 Camadas."
+    assert "Painel alterado para:" not in ctrl.speaker.last_announcement
+
+    # Mixer (Alt+3) enxuto na navegação e curto ao atingir limites (+12.0 dB / -48.0 dB)
+    mixer = frame.mixer_panel
+    mixer.selected_idx = 2
+    mixer.sync_from_project()
+    mixer.announce_current_layer()
+    assert "Camada " not in ctrl.speaker.last_announcement
+    assert "Pan Centro (C)" not in ctrl.speaker.last_announcement
+    assert "Ducking DESATIVADO" not in ctrl.speaker.last_announcement
+    music_bus = bm.state.project.stems[StemLayer.MUSIC]
+    orig_music_gain = music_bus.gain_db
+    try:
+        music_bus.gain_db = 12.0
+        mixer.selected_idx = 3
+        mixer.adjust_selected_gain(1.5)
+        assert ctrl.speaker.last_announcement == "+12.0 dB (máximo)."
+        fake_down = type("FakeEvt", (), {"GetKeyCode": lambda s: wx.WXK_DOWN, "ControlDown": lambda s: False, "ShiftDown": lambda s: False, "AltDown": lambda s: False, "Skip": lambda s: None})
+        mixer._on_key_down(fake_down())
+        assert mixer.selected_idx == 4
+        assert "Master Bus (5 de 5)" in ctrl.speaker.last_announcement
+        mixer._on_key_down(fake_down())
+        assert mixer.selected_idx == 4
+        assert "Master Bus (5 de 5)" in ctrl.speaker.last_announcement
+    finally:
+        music_bus.gain_db = orig_music_gain
+        mixer.sync_from_project()
+
+    frame.switch_to_panel("SCRIPT", announce=False)
+    sp.sync_from_project()
+    sp.move_to_global(0)
+    sp.handle_key_event(ord("C"), unicode_key=ord("c"))
+    assert "10000 de 10000 créditos" in ctrl.speaker.last_announcement
+    assert "Sessão atual economizou" not in ctrl.speaker.last_announcement
+
+    # Seleção com Shift+End anuncia apenas borda + total (não relê as palavras intermediárias)
+    sp.handle_key_event(wx.WXK_END, shift=True)
+    assert "seleção: 9 palavras" in ctrl.speaker.last_announcement
+    assert "trabalhadores" not in ctrl.speaker.last_announcement
+    sp.handle_key_event(wx.WXK_ESCAPE)
+
+    # 4. VoiceTracksDialog (Shift+L) enxuto (omite Ativa, Centro, ElevenLabs TTS) e abreviado na abertura
+    vt = VoiceTracksDialog(parent=frame, controller=ctrl, line_id=ln_chorus.id)
+    assert "Coro (RAIMUNDA e mais 4)" in ctrl.speaker.last_announcement
+    assert "Setas navegam" not in ctrl.speaker.last_announcement
+    vt.announce_track(0)
+    assert "1 de 2: Voz (Gabriel), +4.0 dB, Principal." == ctrl.speaker.last_announcement
+    vt.announce_track(1)
+    assert "Muda" in ctrl.speaker.last_announcement
+    assert "Pan 50% Esq" in ctrl.speaker.last_announcement
+    vt.selected_idx = 0
+    vt.announce_track_details()
+    assert "[ElevenLabs TTS]" in ctrl.speaker.last_announcement
+    vt.Destroy()
+
+    # 5. SceneEventsManagerDialog (E) enxuto (omite Fade padrão / Centro / Ativo) e detalhes na tecla H
+    ev_dlg = SceneEventsManagerDialog(parent=frame, controller=ctrl, scene=sc0)
+    assert "Setas navegam" not in ctrl.speaker.last_announcement
+    short_ev = ev_dlg.format_event_speech(sc0.scene_events[0], 0)
+    assert "Fade" not in short_ev
+    assert "Centro" not in short_ev
+    assert "Coro (RAIMUNDA e mais 4)" in short_ev
+    full_ev = ev_dlg.format_event_details_speech(sc0.scene_events[0], 0)
+    assert "Fade" in full_ev
+    ev_dlg.Destroy()
+
+    # 6. FxChainPresetsDialog (P) e CycleDropdownDialog enxutos sem descrições longas a cada seta
+    fx_dlg = FxChainPresetsDialog(parent=vst, controller=ctrl, layer=StemLayer.VOICES)
+    assert "Setas navegam" not in ctrl.speaker.last_announcement
+    fx_dlg.selected_index = 0
+    fx_dlg._announce_current()
+    assert "Preset de Fábrica" not in ctrl.speaker.last_announcement
+    fx_dlg._announce_current_details()
+    assert "plugins)" in ctrl.speaker.last_announcement
+    fx_dlg.Destroy()
+
+    dd_dlg = CycleDropdownDialog(
+        parent=frame,
+        controller=ctrl,
+        title="Teste Enxuto",
+        items=[CycleDropdownItem(id="a", label="Item Alfa", description="Descrição longa explicativa", is_current=True)],
+    )
+    assert "Digite para filtrar" not in ctrl.speaker.last_announcement
+    dd_dlg._announce_current()
+    assert "Descrição longa explicativa" not in ctrl.speaker.last_announcement
+    dd_dlg._announce_current_details()
+    assert "Descrição longa explicativa" in ctrl.speaker.last_announcement
+    dd_dlg.Destroy()
+
+
+
 
 
 

@@ -59,6 +59,21 @@ class TelemetrySimulatorCmds:
         k_lower: str, project: Any, audio_engine: Any, app_state: Any, panel: str,
         sel_line_anchor: Optional[int], sel_line_focus: Optional[int],
     ) -> Tuple[bool, str, Optional[int], Optional[int]]:
+        if panel == "VST_RACK" and k_lower in ("delete", "backspace", "ctrl+delete", "control+delete", "ctrl+backspace", "control+backspace"):
+            from backend.models.project import StemLayer
+            from backend.main import VstRemovePluginRequest, remove_plugin_from_layer
+            if project and hasattr(project, "stems"):
+                voices_bus = project.stems.get(StemLayer.VOICES)
+                chain = voices_bus.fx_chain if voices_bus else []
+                if k_lower in ("ctrl+delete", "control+delete") and chain:
+                    cnt = len(chain)
+                    for p in list(reversed(chain)):
+                        remove_plugin_from_layer(VstRemovePluginRequest(layer=StemLayer.VOICES, instance_id=p.instance_id, active_panel="VST_RACK"))
+                    return True, f"{cnt} plugins removidos da camada VOICES.", sel_line_anchor, sel_line_focus
+                if chain:
+                    res = remove_plugin_from_layer(VstRemovePluginRequest(layer=StemLayer.VOICES, instance_id=chain[0].instance_id, active_panel="VST_RACK"))
+                    return True, res.get("spoken", "Plugin removido da cadeia."), sel_line_anchor, sel_line_focus
+            return True, "Nenhum plugin na cadeia desta camada nem em camadas superiores para remover.", sel_line_anchor, sel_line_focus
         if k_lower in ("ctrl+backspace", "control+backspace", "delete", "backspace") and sel_line_anchor is not None and sel_line_focus is not None and project and hasattr(project, "acts"):
             from backend.main import delete_lines_from_project
             flat = [ln for a in project.acts for sc in a.scenes for ln in sc.lines]

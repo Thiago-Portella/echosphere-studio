@@ -119,23 +119,40 @@ def prepare_elevenlabs_v4_context(
     return payload_text, safe_prev, safe_next, restored_initial
 
 
+def _strip_outer_non_alnum(token: str) -> str:
+    start = 0
+    end = len(token)
+    while start < end and not token[start].isalnum():
+        start += 1
+    while end > start and not token[end - 1].isalnum():
+        end -= 1
+    return token[start:end]
+
+
 def restore_original_initial_in_words(
     words: List[Tuple[str, int, int]],
     original_text: str,
     restored_initial: Optional[Tuple[int, str]],
 ) -> List[Tuple[str, int, int]]:
-    """Restaura a grafia original do token onde o 1º caractere falado foi capitalizado no payload."""
+    """Restaura a grafia original do 1º token alfabético onde a inicial foi capitalizada no payload."""
     if not words or restored_initial is None:
         return words
     orig_words = strip_inline_audio_tags(original_text).split()
-    if not orig_words:
+    expected_tok = next((tok for tok in orig_words if any(ch.isalpha() for ch in tok)), None)
+    if not expected_tok:
         return words
+
+    _, orig_ch = restored_initial
+    expected_core = _strip_outer_non_alnum(expected_tok).lower()
     rebuilt: List[Tuple[str, int, int]] = list(words)
-    limit = min(len(rebuilt), len(orig_words), 3)
-    for k in range(limit):
-        w_txt, start_ms, end_ms = rebuilt[k]
-        expected = orig_words[k]
-        if w_txt != expected and w_txt.lower() == expected.lower():
-            rebuilt[k] = (expected, start_ms, end_ms)
-            break
+    for k, (w_txt, start_ms, end_ms) in enumerate(rebuilt):
+        if not any(ch.isalpha() for ch in w_txt):
+            continue
+        if w_txt != expected_tok and w_txt.lower() == expected_tok.lower():
+            rebuilt[k] = (expected_tok, start_ms, end_ms)
+        elif expected_core and _strip_outer_non_alnum(w_txt).lower() == expected_core:
+            alpha_idx = next((idx for idx, ch in enumerate(w_txt) if ch.isalpha()), -1)
+            if alpha_idx >= 0 and w_txt[alpha_idx].lower() == orig_ch.lower() and w_txt[alpha_idx] != orig_ch:
+                rebuilt[k] = (f"{w_txt[:alpha_idx]}{orig_ch}{w_txt[alpha_idx + 1:]}", start_ms, end_ms)
+        break
     return rebuilt

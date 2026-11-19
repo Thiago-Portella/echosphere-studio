@@ -2,6 +2,7 @@
 """Diálogo Nativo do Catálogo de Vozes, Biblioteca da Comunidade e Voice Design."""
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import wx
@@ -21,7 +22,9 @@ from ui_wx.dialogs.cycle_dropdown_dialog import CycleDropdownDialog, CycleDropdo
 from ui_wx.dialogs.voice_filter_dialog import VoiceFilterDialog
 from ui_wx.dialogs.voice_profile_dialog import VoiceProfileBuilderDialog
 from ui_wx.dialogs.voice_regen_dialog import VoiceChangeRegenDialog
-from ui_wx.focus_guard import is_window_alive, safe_focus, schedule_safe_focus
+from ui_wx.focus_guard import allow_tab_in_char, is_auto_repeat, is_window_alive, safe_focus, schedule_safe_focus
+
+_LOGGER = logging.getLogger(__name__)
 
 DESIGN_GENDER_OPTIONS = [
     {"id": "", "label": "Qualquer Gênero"},
@@ -174,6 +177,7 @@ class VoiceCatalogDialog(wx.Dialog):
         sample_text: str = "",
         origin_element_id: str = "script-timeline-focus-zone",
         origin_control: Optional[wx.Window] = None,
+        origin_panel: Optional[str] = None,
     ) -> None:
         super().__init__(
             parent,
@@ -186,6 +190,8 @@ class VoiceCatalogDialog(wx.Dialog):
         self.target_line_id = target_line_id or self.controller.project.selected_line_id
         self.origin_element_id = origin_element_id
         self.origin_control = origin_control
+        self.origin_panel: str = origin_panel or getattr(controller, "active_panel", "SCRIPT") or "SCRIPT"
+        self._closed_handled: bool = False
         self._suppress_search_text_event: bool = False
         self._comm_live_fetched_once: bool = False
 
@@ -237,7 +243,7 @@ class VoiceCatalogDialog(wx.Dialog):
             self._comm_live_fetched_once = True
             self._search_comm_voices(announce_res=False)
         self._announce_tab_entry(initial_tab)
-        wx.CallLater(30, lambda: self._focus_active_tab(initial_tab) if is_window_alive(self) else None)
+        self._schedule_tab_focus(initial_tab)
 
     def _build_ui(self, initial_query: str, initial_prompt: str, sample_text: str) -> None:
         root_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -417,6 +423,7 @@ class VoiceCatalogDialog(wx.Dialog):
         self.design_sample_input = wx.TextCtrl(
             tab3,
             value=sample_text or DEFAULT_DESIGN_SAMPLE_TEXT,
+            style=wx.TE_PROCESS_ENTER,
             name="Texto de Amostra do Voice Design",
         )
         s3.Add(self.design_sample_input, 0, wx.ALL | wx.EXPAND, 8)
@@ -475,7 +482,7 @@ class VoiceCatalogDialog(wx.Dialog):
 
         footer_row = wx.BoxSizer(wx.HORIZONTAL)
         footer_row.AddStretchSpacer(1)
-        btn_close = wx.Button(self, wx.ID_CANCEL, label="&Fechar Catálogo (Escape)")
+        btn_close = wx.Button(self, wx.ID_ANY, label="&Fechar Catálogo (Escape)")
         footer_row.Add(btn_close, 0)
         root_sizer.Add(footer_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
@@ -486,7 +493,7 @@ class VoiceCatalogDialog(wx.Dialog):
         self.my_search_input.Bind(wx.EVT_TEXT, self._on_my_search_text)
         self.my_search_input.Bind(wx.EVT_KEY_DOWN, self._on_my_key_down)
         self.my_list_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_my_key_down)
-        self.my_list_ctrl.Bind(wx.EVT_CHAR, lambda e: e.Skip() if e.GetKeyCode() == wx.WXK_TAB else None)
+        self.my_list_ctrl.Bind(wx.EVT_CHAR, allow_tab_in_char)
         self.my_list_ctrl.Bind(wx.EVT_CONTEXT_MENU, self._on_my_context_menu)
         self.my_gender_choice.Bind(wx.EVT_CHOICE, self._on_my_gender_choice)
         self.my_age_choice.Bind(wx.EVT_CHOICE, self._on_my_age_choice)
@@ -506,7 +513,7 @@ class VoiceCatalogDialog(wx.Dialog):
         self.comm_search_input.Bind(wx.EVT_TEXT, self._on_comm_search_text)
         self.comm_search_input.Bind(wx.EVT_KEY_DOWN, self._on_comm_key_down)
         self.comm_list_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_comm_key_down)
-        self.comm_list_ctrl.Bind(wx.EVT_CHAR, lambda e: e.Skip() if e.GetKeyCode() == wx.WXK_TAB else None)
+        self.comm_list_ctrl.Bind(wx.EVT_CHAR, allow_tab_in_char)
         self.comm_list_ctrl.Bind(wx.EVT_CONTEXT_MENU, self._on_comm_context_menu)
         self.comm_gender_choice.Bind(wx.EVT_CHOICE, self._on_comm_gender_choice)
         self.comm_age_choice.Bind(wx.EVT_CHOICE, self._on_comm_age_choice)
@@ -525,9 +532,15 @@ class VoiceCatalogDialog(wx.Dialog):
 
         # Eventos Aba 3
         self.design_prompt_input.Bind(wx.EVT_KEY_DOWN, self._on_design_key_down)
+        self.design_prompt_input.Bind(wx.EVT_TEXT_ENTER, lambda _e: self._generate_design_takes())
+        self.design_sample_input.Bind(wx.EVT_KEY_DOWN, self._on_design_key_down)
+        self.design_sample_input.Bind(wx.EVT_TEXT_ENTER, lambda _e: self._generate_design_takes())
         self.design_takes_list.Bind(wx.EVT_KEY_DOWN, self._on_design_takes_key_down)
-        self.design_takes_list.Bind(wx.EVT_CHAR, lambda e: e.Skip() if e.GetKeyCode() == wx.WXK_TAB else None)
+        self.design_takes_list.Bind(wx.EVT_CHAR, allow_tab_in_char)
+        self.design_gender_choice.Bind(wx.EVT_CHOICE, self._on_design_gender_choice)
+        self.design_age_choice.Bind(wx.EVT_CHOICE, self._on_design_age_choice)
         self.design_name_input.Bind(wx.EVT_KEY_DOWN, self._on_design_name_key_down)
+        self.design_name_input.Bind(wx.EVT_TEXT_ENTER, lambda _e: self._save_design_take())
         btn_profile_builder.Bind(wx.EVT_BUTTON, lambda _e: self._open_profile_builder())
         btn_gen_takes.Bind(wx.EVT_BUTTON, lambda _e: self._generate_design_takes())
         btn_prev_take.Bind(wx.EVT_BUTTON, lambda _e: self._preview_design_take())
@@ -535,6 +548,7 @@ class VoiceCatalogDialog(wx.Dialog):
 
         self.notebook.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_tab_changed)
         btn_close.Bind(wx.EVT_BUTTON, lambda _e: self._close_dialog())
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 
     def _active_tab_code(self) -> str:
@@ -564,22 +578,29 @@ class VoiceCatalogDialog(wx.Dialog):
                 "Espaço ouve amostra, H lê descrição completa e Enter escala."
             )
         elif tab_code == "DESIGN":
-            self.controller.record_focus_change("voice-design-prompt-input", "SCRIPT")
+            self.controller.record_focus_change("voice-design-prompt-input", "VOICE_DESIGN")
             self.controller.announce(
                 "Aba 3: Criar Voz por Prompt (Voice Design) ativada. "
                 "Digite uma descrição para a voz desejada (ou pressione Ctrl+P para abrir o Construtor de Perfil de Voz) "
                 "e pressione Enter para gerar 3 takes de amostra."
             )
 
-    def _focus_active_tab(self, tab_code: str) -> None:
-        if not self:
+    def _tab_primary_control(self, tab_code: str) -> Optional[wx.Window]:
+        return {
+            "MY_VOICES": getattr(self, "my_search_input", None),
+            "COMMUNITY": getattr(self, "comm_search_input", None),
+            "DESIGN": getattr(self, "design_prompt_input", None),
+        }.get(tab_code)
+
+    def _schedule_tab_focus(self, tab_code: str) -> None:
+        if not is_window_alive(self):
             return
-        if tab_code == "MY_VOICES":
-            self.my_search_input.SetFocus()
-        elif tab_code == "COMMUNITY":
-            self.comm_search_input.SetFocus()
-        elif tab_code == "DESIGN":
-            self.design_prompt_input.SetFocus()
+        schedule_safe_focus(self._tab_primary_control(tab_code), delay_ms=30)
+
+    def _focus_active_tab(self, tab_code: str) -> None:
+        if not is_window_alive(self):
+            return
+        safe_focus(self._tab_primary_control(tab_code))
 
     def _on_tab_changed(self, event: wx.BookCtrlEvent) -> None:
         code = self._active_tab_code()
@@ -590,7 +611,7 @@ class VoiceCatalogDialog(wx.Dialog):
             else:
                 self._search_comm_voices(announce_res=False)
         self._announce_tab_entry(code)
-        wx.CallLater(30, lambda: self._focus_active_tab(code) if is_window_alive(self) else None)
+        self._schedule_tab_focus(code)
         event.Skip()
 
     # ---------- FILTROS UNIFICADOS (F2 = Menu Rápido | F3 = Limpar Filtros | F8/Alt+O = Ordenar) ----------
@@ -904,24 +925,24 @@ class VoiceCatalogDialog(wx.Dialog):
         return res
 
     def _focus_my_list(self) -> None:
-        if not self or not self.my_list_ctrl:
+        if not is_window_alive(self) or not is_window_alive(self.my_list_ctrl):
             return
         if self.FindFocus() != self.my_list_ctrl:
-            self.my_list_ctrl.SetFocus()
+            safe_focus(self.my_list_ctrl)
             self.controller.record_focus_change("voice-catalog-list", "VOICE_EXPLORER")
 
     def _focus_comm_list(self) -> None:
-        if not self or not self.comm_list_ctrl:
+        if not is_window_alive(self) or not is_window_alive(self.comm_list_ctrl):
             return
         if self.FindFocus() != self.comm_list_ctrl:
-            self.comm_list_ctrl.SetFocus()
+            safe_focus(self.comm_list_ctrl)
             self.controller.record_focus_change("community-voice-list", "COMMUNITY_VOICES")
 
     def _focus_search_input_for_active_tab(self, initial_text: Optional[str] = None, announce: bool = True) -> None:
         tab = self._active_tab_code()
         ctrl_input = self.my_search_input if tab == "MY_VOICES" else self.comm_search_input
         focus_id = "voice-catalog-search-input" if tab == "MY_VOICES" else "community-voice-search-input"
-        ctrl_input.SetFocus()
+        safe_focus(ctrl_input)
         self.controller.record_focus_change(focus_id, "VOICE_EXPLORER")
         if initial_text is not None:
             ctrl_input.SetValue(initial_text)
@@ -972,7 +993,8 @@ class VoiceCatalogDialog(wx.Dialog):
                     force_refresh=refresh,
                     active_panel="VOICE_EXPLORER",
                 )
-            except Exception:
+            except Exception as exc:
+                _LOGGER.debug("Fallback de busca local de vozes falhou: %s", exc)
                 res = {"items": []}
         self.my_voices = res.get("items", [])
         self.controller.voice_catalog_items = self.my_voices
@@ -1181,10 +1203,10 @@ class VoiceCatalogDialog(wx.Dialog):
                 f"Voz {short_vname} escalada para {self.target_speaker}. Áudios atuais mantidos (pressione G numa fala quando quiser regenerar)."
             )
 
-    def _maybe_prompt_post_voice_change(self, voice_name: str, synthesize_now: bool = False) -> None:
+    def _maybe_prompt_post_voice_change(self, voice_name: str, synthesize_now: bool = False) -> bool:
         if synthesize_now:
             self._execute_post_voice_change_action("CURRENT_LINE", voice_name)
-            return
+            return True
         all_spk_lines, gen_count = self._get_speaker_lines_and_generated_count()
         if gen_count > 0 and self.IsModal():
             short_vname = voice_name.split("(")[0].split("[")[0].strip() or voice_name
@@ -1201,6 +1223,8 @@ class VoiceCatalogDialog(wx.Dialog):
             chosen = dlg.chosen_action
             dlg.Destroy()
             self._execute_post_voice_change_action(chosen, voice_name)
+            return True
+        return False
 
     def _assign_my_voice(self, synthesize_now: bool = False) -> None:
         if not self.my_voices:
@@ -1216,10 +1240,10 @@ class VoiceCatalogDialog(wx.Dialog):
             )
         )
         spoken_res = res.get("spoken")
-        self._maybe_prompt_post_voice_change(vname, synthesize_now=synthesize_now)
+        prompted = self._maybe_prompt_post_voice_change(vname, synthesize_now=synthesize_now)
         self.controller._notify_state_change()
         self._close_dialog(silent=True)
-        if spoken_res:
+        if spoken_res and not prompted:
             self.controller.announce(spoken_res)
 
     def _append_my_voice_layer(self) -> None:
@@ -1277,11 +1301,13 @@ class VoiceCatalogDialog(wx.Dialog):
         ctrl = event.ControlDown()
         alt = event.AltDown()
         shift = event.ShiftDown()
+        rep = is_auto_repeat(event)
         is_in_search = self.FindFocus() == self.my_search_input
 
         # Tecla Delete na lista de Minhas Vozes remove a voz selecionada da conta
         if not is_in_search and not ctrl and not alt and code == wx.WXK_DELETE:
-            self.delete_selected_my_voice()
+            if not rep:
+                self.delete_selected_my_voice()
             return
 
         # Navegação com Setas Cima/Baixo/PageUp/PageDown (ou Home/End na lista):
@@ -1319,20 +1345,23 @@ class VoiceCatalogDialog(wx.Dialog):
             if is_in_search and not ctrl and bool(self.my_search_input.GetValue().strip()):
                 event.Skip()
                 return
-            self._preview_my_voice()
+            if not rep:
+                self._preview_my_voice()
             return
 
         # Tecla H na lista (ou Alt+H): lê a descrição completa da voz selecionada
         if not ctrl and ((not is_in_search and not alt and code in (ord("H"), ord("h"))) or (alt and code in (ord("H"), ord("h")))):
-            self._announce_my_voice_details(self.my_selected_idx)
+            if not rep:
+                self._announce_my_voice_details(self.my_selected_idx)
             return
 
         # Enter / Ctrl+Enter / Shift+Enter
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            if shift:
-                self._append_my_voice_layer()
-            else:
-                self._assign_my_voice(synthesize_now=ctrl)
+            if not rep:
+                if shift:
+                    self._append_my_voice_layer()
+                else:
+                    self._assign_my_voice(synthesize_now=ctrl)
             return
 
         # Estando na Lista de Vozes: Backspace ou digitar letras/números retorna o foco automaticamente para a caixa de busca
@@ -1405,7 +1434,8 @@ class VoiceCatalogDialog(wx.Dialog):
                 has_more_flag = bool(res.get("has_more", False))
                 fetched_page = int(res.get("page", 0))
                 total_cnt = int(res.get("total_count", len(items)))
-            except Exception:
+            except Exception as exc:
+                _LOGGER.debug("Erro ao buscar vozes da comunidade em background: %s", exc)
                 items = list(DEFAULT_COMMUNITY_VOICES)
                 total_cnt = len(items)
 
@@ -1496,7 +1526,8 @@ class VoiceCatalogDialog(wx.Dialog):
             has_more_flag = bool(res.get("has_more", False))
             fetched_page = int(res.get("page", 0))
             total_cnt = int(res.get("total_count", len(items)))
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Erro ao buscar vozes da comunidade: %s", exc)
             items = list(DEFAULT_COMMUNITY_VOICES)
             total_cnt = len(items)
         self._apply_comm_results(
@@ -1629,7 +1660,8 @@ class VoiceCatalogDialog(wx.Dialog):
         if use_sync:
             try:
                 new_items, final_page, has_more_flag, total_cnt = _fetch_next_batch()
-            except Exception:
+            except Exception as exc:
+                _LOGGER.debug("Erro síncrono ao paginar comunidade: %s", exc)
                 new_items, final_page, has_more_flag, total_cnt = [], self.comm_page, False, len(self.comm_voices)
             return _apply_batch(new_items, final_page, has_more_flag, total_cnt)
 
@@ -1639,7 +1671,8 @@ class VoiceCatalogDialog(wx.Dialog):
         def _worker() -> None:
             try:
                 new_items, final_page, has_more_flag, total_cnt = _fetch_next_batch()
-            except Exception:
+            except Exception as exc:
+                _LOGGER.debug("Erro em background ao paginar comunidade: %s", exc)
                 new_items, final_page, has_more_flag, total_cnt = [], self.comm_page, False, len(self.comm_voices)
             wx.CallAfter(lambda: _apply_batch(new_items, final_page, has_more_flag, total_cnt))
 
@@ -1834,6 +1867,7 @@ class VoiceCatalogDialog(wx.Dialog):
             )
         )
         spoken_res = res.get("spoken")
+        prompted = False
         if as_layer and self.target_line_id:
             bm.api_append_voice_layer(
                 bm.ElevenLabsAppendLayerRequest(
@@ -1844,10 +1878,10 @@ class VoiceCatalogDialog(wx.Dialog):
                 )
             )
         elif not as_layer:
-            self._maybe_prompt_post_voice_change(vname, synthesize_now=synthesize_now)
+            prompted = self._maybe_prompt_post_voice_change(vname, synthesize_now=synthesize_now)
         self.controller._notify_state_change()
         self._close_dialog(silent=True)
-        if spoken_res:
+        if spoken_res and not prompted:
             self.controller.announce(spoken_res)
 
     def _on_comm_context_menu(self, _event: wx.ContextMenuEvent) -> None:
@@ -1890,29 +1924,33 @@ class VoiceCatalogDialog(wx.Dialog):
         ctrl = event.ControlDown()
         alt = event.AltDown()
         shift = event.ShiftDown()
+        rep = is_auto_repeat(event)
         is_in_search = self.FindFocus() == self.comm_search_input
 
         # Atalhos diretos de paginação de lotes de 30 vozes (funcionam na busca ou na lista)
         if code == wx.WXK_F6 and not ctrl and not alt:
-            if shift:
-                self.prev_comm_page_block()
-            else:
-                self.next_comm_page_or_load_more()
+            if not rep:
+                self.prev_comm_page_block() if shift else self.next_comm_page_or_load_more()
             return
         if (alt or ctrl) and code == wx.WXK_PAGEDOWN:
-            self.next_comm_page_or_load_more()
+            if not rep:
+                self.next_comm_page_or_load_more()
             return
         if (alt or ctrl) and code == wx.WXK_PAGEUP:
-            self.prev_comm_page_block()
+            if not rep:
+                self.prev_comm_page_block()
             return
         if alt and not ctrl and code == wx.WXK_RIGHT:
-            self.next_comm_page_or_load_more()
+            if not rep:
+                self.next_comm_page_or_load_more()
             return
         if alt and not ctrl and code == wx.WXK_LEFT:
-            self.prev_comm_page_block()
+            if not rep:
+                self.prev_comm_page_block()
             return
         if alt and not ctrl and code in (ord("M"), ord("m")):
-            self.next_comm_page_or_load_more()
+            if not rep:
+                self.next_comm_page_or_load_more()
             return
 
         if code in (wx.WXK_DOWN, wx.WXK_UP, wx.WXK_PAGEDOWN, wx.WXK_PAGEUP):
@@ -1924,6 +1962,8 @@ class VoiceCatalogDialog(wx.Dialog):
             # Quando já está na última voz carregada e pressiona Seta Baixo ou PageDown,
             # carrega automaticamente mais 30 vozes da comunidade (se houver mais páginas)
             if code in (wx.WXK_DOWN, wx.WXK_PAGEDOWN) and self.comm_selected_idx >= len(self.comm_voices) - 1:
+                if rep:
+                    return
                 if self.comm_has_more:
                     self.load_more_comm_voices(announce_res=True)
                 else:
@@ -1963,14 +2003,18 @@ class VoiceCatalogDialog(wx.Dialog):
             if is_in_search and not ctrl and bool(self.comm_search_input.GetValue().strip()):
                 event.Skip()
                 return
-            self._preview_comm_voice()
+            if not rep:
+                self._preview_comm_voice()
             return
 
         if not ctrl and ((not is_in_search and not alt and code in (ord("H"), ord("h"))) or (alt and code in (ord("H"), ord("h")))):
-            self._announce_comm_voice_details(self.comm_selected_idx)
+            if not rep:
+                self._announce_comm_voice_details(self.comm_selected_idx)
             return
 
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            if rep:
+                return
             if is_in_search and not ctrl and not shift and self._comm_debounce_timer.IsRunning():
                 self._comm_debounce_timer.Stop()
                 self._search_comm_voices(announce_res=True)
@@ -2020,9 +2064,33 @@ class VoiceCatalogDialog(wx.Dialog):
             target_speaker=self.target_speaker,
             origin_control=self.design_prompt_input,
             on_apply=_on_profile_applied,
+            origin_element_id="voice-design-prompt-input",
+            origin_panel="VOICE_DESIGN",
         )
         dlg.ShowModal()
         dlg.Destroy()
+
+    def _on_design_gender_choice(self, _event: wx.CommandEvent) -> None:
+        self.design_gender_idx = max(0, self.design_gender_choice.GetSelection())
+
+    def _on_design_age_choice(self, _event: wx.CommandEvent) -> None:
+        self.design_age_idx = max(0, self.design_age_choice.GetSelection())
+
+    def _focus_design_takes_list(self) -> None:
+        if not is_window_alive(self) or not is_window_alive(self.design_takes_list):
+            return
+        safe_focus(self.design_takes_list)
+        self.controller.record_focus_change("voice-design-takes-list", "VOICE_DESIGN")
+
+    def _format_design_take_announcement(self, idx: int) -> str:
+        if not (0 <= idx < len(self.design_takes)):
+            return "Nenhum exemplo de voz gerado."
+        tk = self.design_takes[idx]
+        dur_s = float(tk.get("duration_secs") or (tk.get("duration_ms", 3000) / 1000.0))
+        return (
+            f"Take {idx + 1} de {len(self.design_takes)} ({dur_s:.1f}s) selecionado. "
+            "Pressione Espaço para ouvir ou Enter para salvar."
+        )
 
     def _generate_design_takes(self) -> None:
         prompt = self.design_prompt_input.GetValue().strip()
@@ -2049,10 +2117,17 @@ class VoiceCatalogDialog(wx.Dialog):
         self.design_takes = res.get("previews") or res.get("takes") or []
         self.design_selected_take_idx = 0
         self._populate_design_takes()
-        if res.get("spoken"):
-            self.controller.announce(res["spoken"])
         if self.design_takes:
-            self.design_takes_list.SetFocus()
+            self._focus_design_takes_list()
+            schedule_safe_focus(self.design_takes_list, delay_ms=30)
+            base_spoken = str(res.get("spoken") or "").strip()
+            take_msg = (
+                "Take 1 de 3 selecionado. Pressione Espaço para ouvir, Setas Cima e Baixo "
+                "para alternar entre os 3 exemplos, ou Enter para dar nome e salvar."
+            )
+            self.controller.announce(f"{base_spoken} {take_msg}".strip())
+        elif res.get("spoken"):
+            self.controller.announce(res["spoken"])
 
     def _populate_design_takes(self) -> None:
         self.design_takes_list.Freeze()
@@ -2111,52 +2186,76 @@ class VoiceCatalogDialog(wx.Dialog):
         )
         spoken_res = res.get("spoken")
         self.controller.refresh_catalogs()
-        self._maybe_prompt_post_voice_change(vname, synthesize_now=False)
+        prompted = self._maybe_prompt_post_voice_change(vname, synthesize_now=False)
         self.controller._notify_state_change()
         self._close_dialog(silent=True)
-        if spoken_res:
+        if spoken_res and not prompted:
             self.controller.announce(spoken_res)
 
     def _on_design_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self._generate_design_takes()
+            if not is_auto_repeat(event):
+                self._generate_design_takes()
             return
         event.Skip()
 
     def _on_design_takes_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
-        if code == wx.WXK_DOWN and self.design_takes:
+        ctrl = event.ControlDown()
+        alt = event.AltDown()
+        rep = is_auto_repeat(event)
+        if code in (wx.WXK_DOWN, wx.WXK_PAGEDOWN) and self.design_takes:
             self.design_selected_take_idx = min(len(self.design_takes) - 1, self.design_selected_take_idx + 1)
             self._populate_design_takes()
-            self.controller.announce(f"Take {self.design_selected_take_idx + 1} de {len(self.design_takes)} selecionado.")
+            self.controller.announce(self._format_design_take_announcement(self.design_selected_take_idx))
             return
-        if code == wx.WXK_UP and self.design_takes:
+        if code in (wx.WXK_UP, wx.WXK_PAGEUP) and self.design_takes:
             self.design_selected_take_idx = max(0, self.design_selected_take_idx - 1)
             self._populate_design_takes()
-            self.controller.announce(f"Take {self.design_selected_take_idx + 1} de {len(self.design_takes)} selecionado.")
+            self.controller.announce(self._format_design_take_announcement(self.design_selected_take_idx))
+            return
+        if code == wx.WXK_HOME and self.design_takes:
+            self.design_selected_take_idx = 0
+            self._populate_design_takes()
+            self.controller.announce(self._format_design_take_announcement(self.design_selected_take_idx))
+            return
+        if code == wx.WXK_END and self.design_takes:
+            self.design_selected_take_idx = len(self.design_takes) - 1
+            self._populate_design_takes()
+            self.controller.announce(self._format_design_take_announcement(self.design_selected_take_idx))
+            return
+        if not ctrl and not alt and code in (ord("G"), ord("g")):
+            if not rep:
+                self._generate_design_takes()
             return
         if code == wx.WXK_SPACE:
-            self._preview_design_take()
+            if not rep:
+                self._preview_design_take()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self.design_name_input.SetFocus()
-            self.design_name_input.SelectAll()
-            self.controller.announce(
-                f"Digite o nome para salvar o Take {self.design_selected_take_idx + 1} e pressione Enter."
-            )
+            if not rep:
+                safe_focus(self.design_name_input, select_all=True)
+                self.controller.record_focus_change("voice-design-name-input", "VOICE_DESIGN")
+                self.controller.announce(
+                    f"Digite o nome para salvar o Take {self.design_selected_take_idx + 1} e pressione Enter."
+                )
             return
         event.Skip()
 
     def _on_design_name_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self._save_design_take()
+            if not is_auto_repeat(event):
+                self._save_design_take()
             return
         event.Skip()
 
     # ---------- ATALHOS GLOBAIS DO MODAL ----------
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
+        if is_auto_repeat(event):
+            event.Skip()
+            return
         code = event.GetKeyCode()
         ctrl = event.ControlDown()
         alt = event.AltDown()
@@ -2184,34 +2283,38 @@ class VoiceCatalogDialog(wx.Dialog):
                 self._focus_search_input_for_active_tab(announce=True)
                 return
 
-        # F2: Em Minhas Vozes e Comunidade abre o Menu Unificado de Filtros Rápidos
+        # F2: Em Minhas Vozes e Comunidade abre Filtros Rápidos (Ctrl+F2 abre Dropdown de Gênero)
         if code == wx.WXK_F2:
             tab = self._active_tab_code()
-            if tab in ("MY_VOICES", "COMMUNITY"):
-                if ctrl and tab == "MY_VOICES":
-                    self._open_gender_dropdown_my()
-                else:
-                    self.open_quick_filter_dialog()
+            if tab == "MY_VOICES":
+                self._open_gender_dropdown_my() if ctrl else self.open_quick_filter_dialog()
+            elif tab == "COMMUNITY":
+                self._open_gender_dropdown_comm() if ctrl else self.open_quick_filter_dialog()
             elif tab == "DESIGN":
-                step = -1 if shift else 1
-                self.design_gender_idx = (self.design_gender_idx + step + len(DESIGN_GENDER_OPTIONS)) % len(DESIGN_GENDER_OPTIONS)
-                self.design_gender_choice.SetSelection(self.design_gender_idx)
-                self.controller.announce(f"Gênero: {DESIGN_GENDER_OPTIONS[self.design_gender_idx]['label']}.")
+                if ctrl:
+                    self._open_gender_dropdown_design()
+                else:
+                    step = -1 if shift else 1
+                    self.design_gender_idx = (self.design_gender_idx + step + len(DESIGN_GENDER_OPTIONS)) % len(DESIGN_GENDER_OPTIONS)
+                    self.design_gender_choice.SetSelection(self.design_gender_idx)
+                    self.controller.announce(f"Gênero: {DESIGN_GENDER_OPTIONS[self.design_gender_idx]['label']}.")
             return
 
-        # F3: Em Minhas Vozes e Comunidade limpa todos os filtros de volta ao padrão
+        # F3: Em Minhas Vozes e Comunidade limpa filtros (Ctrl+F3 abre Dropdown de Categoria/Estilo)
         if code == wx.WXK_F3:
             tab = self._active_tab_code()
-            if tab in ("MY_VOICES", "COMMUNITY"):
-                if ctrl and tab == "MY_VOICES":
-                    self._open_cat_dropdown_my()
-                else:
-                    self.reset_active_tab_filters()
+            if tab == "MY_VOICES":
+                self._open_cat_dropdown_my() if ctrl else self.reset_active_tab_filters()
+            elif tab == "COMMUNITY":
+                self._open_cat_dropdown_comm() if ctrl else self.reset_active_tab_filters()
             elif tab == "DESIGN":
-                step = -1 if shift else 1
-                self.design_age_idx = (self.design_age_idx + step + len(DESIGN_AGE_OPTIONS)) % len(DESIGN_AGE_OPTIONS)
-                self.design_age_choice.SetSelection(self.design_age_idx)
-                self.controller.announce(f"Idade: {DESIGN_AGE_OPTIONS[self.design_age_idx]['label']}.")
+                if ctrl:
+                    self._open_age_dropdown_design()
+                else:
+                    step = -1 if shift else 1
+                    self.design_age_idx = (self.design_age_idx + step + len(DESIGN_AGE_OPTIONS)) % len(DESIGN_AGE_OPTIONS)
+                    self.design_age_choice.SetSelection(self.design_age_idx)
+                    self.controller.announce(f"Idade: {DESIGN_AGE_OPTIONS[self.design_age_idx]['label']}.")
             return
 
         # F5: Atualizar lista da API
@@ -2242,10 +2345,7 @@ class VoiceCatalogDialog(wx.Dialog):
         # paginação em blocos de 30 vozes (ou Construtor de Perfil no Voice Design)
         if self._active_tab_code() == "COMMUNITY":
             if code == wx.WXK_F6 and not ctrl and not alt:
-                if shift:
-                    self.prev_comm_page_block()
-                else:
-                    self.next_comm_page_or_load_more()
+                self.prev_comm_page_block() if shift else self.next_comm_page_or_load_more()
                 return
             if (alt or ctrl) and code == wx.WXK_PAGEDOWN:
                 self.next_comm_page_or_load_more()
@@ -2260,70 +2360,93 @@ class VoiceCatalogDialog(wx.Dialog):
             self._open_profile_builder()
             return
 
+        if self._active_tab_code() == "DESIGN":
+            focused = wx.Window.FindFocus()
+            if not isinstance(focused, (wx.TextCtrl, wx.Choice)):
+                if not ctrl and not alt and code in (ord("G"), ord("g")):
+                    self._generate_design_takes()
+                    return
+                if not ctrl and not alt and code in (wx.WXK_DOWN, wx.WXK_UP) and self.design_takes:
+                    if focused != self.design_takes_list:
+                        self._focus_design_takes_list()
+                        self._populate_design_takes()
+                        self.controller.announce(self._format_design_take_announcement(self.design_selected_take_idx))
+                        return
+
         event.Skip()
 
-    def _open_gender_dropdown_my(self) -> None:
-        items = [
-            CycleDropdownItem(id=g["id"], label=g["label"], is_current=(i == self.my_gender_idx))
-            for i, g in enumerate(GENDER_FILTERS)
-        ]
+    def _open_cycle_filter_dropdown(
+        self, title: str, options: List[Dict[str, str]], current_idx: int,
+        origin_element_id: str, origin_control: Optional[wx.Window], on_pick_idx: Callable[[int], None],
+    ) -> None:
+        items = [CycleDropdownItem(id=opt["id"], label=opt["label"], is_current=(i == current_idx)) for i, opt in enumerate(options)]
 
         def _on_sel(it: CycleDropdownItem) -> None:
-            for i, g in enumerate(GENDER_FILTERS):
-                if g["id"] == it.id:
-                    self.my_gender_idx = i
-                    self.my_gender_choice.SetSelection(i)
-                    self._search_my_voices(self.my_search_input.GetValue(), announce_res=True)
-                    break
+            idx = next((i for i, opt in enumerate(options) if opt["id"] == it.id), None)
+            if idx is not None:
+                on_pick_idx(idx)
 
         dlg = CycleDropdownDialog(
-            self,
-            controller=self.controller,
-            title="Filtro de Gênero de Vozes",
-            items=items,
-            initial_selected_idx=self.my_gender_idx,
-            origin_element_id="voice-catalog-search-input",
-            origin_control=self.my_search_input,
-            on_select=_on_sel,
+            self, controller=self.controller, title=title, items=items, initial_selected_idx=current_idx,
+            origin_element_id=origin_element_id, origin_control=origin_control, on_select=_on_sel,
         )
         dlg.ShowModal()
         dlg.Destroy()
+
+    def _open_gender_dropdown_my(self) -> None:
+        def _apply(i: int) -> None:
+            self.my_gender_idx = i; self.my_gender_choice.SetSelection(i)
+            self._search_my_voices(self.my_search_input.GetValue(), announce_res=True)
+        self._open_cycle_filter_dropdown("Filtro de Gênero de Vozes", GENDER_FILTERS, self.my_gender_idx, "voice-catalog-search-input", self.my_search_input, _apply)
 
     def _open_cat_dropdown_my(self) -> None:
-        items = [
-            CycleDropdownItem(id=c["id"], label=c["label"], is_current=(i == self.my_cat_idx))
-            for i, c in enumerate(CATEGORY_FILTERS)
-        ]
+        def _apply(i: int) -> None:
+            self.my_cat_idx = i; self.my_cat_choice.SetSelection(i)
+            self._search_my_voices(self.my_search_input.GetValue(), announce_res=True)
+        self._open_cycle_filter_dropdown("Filtro de Categoria de Vozes", CATEGORY_FILTERS, self.my_cat_idx, "voice-catalog-search-input", self.my_search_input, _apply)
 
-        def _on_sel(it: CycleDropdownItem) -> None:
-            for i, c in enumerate(CATEGORY_FILTERS):
-                if c["id"] == it.id:
-                    self.my_cat_idx = i
-                    self.my_cat_choice.SetSelection(i)
-                    self._search_my_voices(self.my_search_input.GetValue(), announce_res=True)
-                    break
+    def _open_gender_dropdown_comm(self) -> None:
+        def _apply(i: int) -> None:
+            self.comm_gender_idx = i; self.comm_gender_choice.SetSelection(i)
+            self._search_comm_voices(announce_res=True)
+        self._open_cycle_filter_dropdown("Filtro de Gênero — Comunidade", GENDER_FILTERS, self.comm_gender_idx, "community-voice-search-input", self.comm_search_input, _apply)
 
-        dlg = CycleDropdownDialog(
-            self,
-            controller=self.controller,
-            title="Filtro de Categoria de Vozes",
-            items=items,
-            initial_selected_idx=self.my_cat_idx,
-            origin_element_id="voice-catalog-search-input",
-            origin_control=self.my_search_input,
-            on_select=_on_sel,
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
+    def _open_cat_dropdown_comm(self) -> None:
+        def _apply(i: int) -> None:
+            self.comm_cat_idx = i; self.comm_cat_choice.SetSelection(i)
+            self._search_comm_voices(announce_res=True)
+        self._open_cycle_filter_dropdown("Filtro de Estilo — Comunidade", COMMUNITY_CATEGORY_FILTERS, self.comm_cat_idx, "community-voice-search-input", self.comm_search_input, _apply)
 
-    def _close_dialog(self, silent: bool = False) -> None:
+    def _open_gender_dropdown_design(self) -> None:
+        def _apply(i: int) -> None:
+            self.design_gender_idx = i; self.design_gender_choice.SetSelection(i)
+            self.controller.announce(f"Gênero: {DESIGN_GENDER_OPTIONS[i]['label']}.")
+        self._open_cycle_filter_dropdown("Gênero no Voice Design", DESIGN_GENDER_OPTIONS, self.design_gender_idx, "voice-design-prompt-input", wx.Window.FindFocus() or self.design_gender_choice, _apply)
+
+    def _open_age_dropdown_design(self) -> None:
+        def _apply(i: int) -> None:
+            self.design_age_idx = i; self.design_age_choice.SetSelection(i)
+            self.controller.announce(f"Idade: {DESIGN_AGE_OPTIONS[i]['label']}.")
+        self._open_cycle_filter_dropdown("Idade no Voice Design", DESIGN_AGE_OPTIONS, self.design_age_idx, "voice-design-prompt-input", wx.Window.FindFocus() or self.design_age_choice, _apply)
+
+    def _finalize_close(self, silent: bool = False) -> None:
+        if self._closed_handled:
+            return
+        self._closed_handled = True
         if self._comm_debounce_timer.IsRunning():
             self._comm_debounce_timer.Stop()
+        self.controller.record_focus_change(self.origin_element_id, self.origin_panel)
+        schedule_safe_focus(self.origin_control)
+        if not silent:
+            self.controller.announce("Catálogo de vozes fechado. De volta ao Roteiro Vivo.")
+
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        self._finalize_close(silent=False)
+        event.Skip()
+
+    def _close_dialog(self, silent: bool = False) -> None:
+        self._finalize_close(silent=silent)
         if self.IsModal():
             self.EndModal(wx.ID_CANCEL)
         else:
             self.Close()
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change(self.origin_element_id, "SCRIPT")
-        if not silent:
-            self.controller.announce("Catálogo de vozes fechado. De volta ao Roteiro Vivo.")

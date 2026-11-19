@@ -54,3 +54,11 @@ def format_line_with_notes(text: str, notes: List[str]) -> str:
         return text
     joined = " | ".join(n for n in notes if n)
     return f"{text} // {joined}".strip() if joined else text
+
+
+def format_line_comment_only_spoken(notes: Optional[List[str]]) -> str:
+    """Formata apenas o comentário do editor de uma fala para leitura dedicada (Shift+H / /comentario)."""
+    cleaned = [n.strip() for n in (notes or []) if n and n.strip()]
+    if not cleaned:
+        return "Nenhum comentário nesta fala."
+    return f"Comentário: {'; '.join(cleaned)}."

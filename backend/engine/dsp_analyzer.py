@@ -6,6 +6,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from scipy import signal
 
+from backend.engine.true_peak_limiter_policy import (
+    apply_true_peak_limiter_blockwise,
+    coerce_stereo_f32,
+    measure_true_peak_blockwise,
+)
 from backend.models.project import AcousticEventType, AcousticMarker
 
 
@@ -23,13 +28,17 @@ class DspAnalyzer:
 
     @staticmethod
     def _finite(audio: np.ndarray, dtype: Any = np.float32) -> np.ndarray:
-        return np.nan_to_num(np.asarray(audio, dtype=dtype), nan=0.0, posinf=1.0, neginf=-1.0)
+        arr = np.asarray(audio, dtype=dtype)
+        return np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
 
     def find_nearest_zero_crossing(self, audio: np.ndarray, target_sample: int, search_window_ms: int = 15) -> int:
-        if audio.size == 0:
+        if audio is None or np.asarray(audio).size == 0:
             return 0
-        mono = self._finite(audio[:, 0] if audio.ndim > 1 else audio)
+        stereo, _, _ = coerce_stereo_f32(audio)
+        mono = 0.5 * (stereo[:, 0] + stereo[:, 1])
         n = mono.shape[0]
+        if n == 0:
+            return 0
         target_sample = max(0, min(n - 1, target_sample))
         radius = max(1, int(self.sr * search_window_ms / 1000.0))
         start = max(0, target_sample - radius)
@@ -53,11 +62,11 @@ class DspAnalyzer:
         Detecta o milissegundo exato do pico de impacto principal (Sync Point) de um Efeito Sonoro,
         além do Peak dBFS e RMS dBFS.
         """
-        if audio.size == 0:
+        if audio is None or np.asarray(audio).size == 0:
             return 0, -96.0, -96.0
 
-        clean = self._finite(audio)
-        mono = np.mean(clean, axis=1) if clean.ndim > 1 else clean
+        stereo, _, _ = coerce_stereo_f32(audio)
+        mono = 0.5 * (stereo[:, 0] + stereo[:, 1])
         abs_sig = np.abs(mono)
         peak_idx = int(np.argmax(abs_sig))
         peak_val = float(abs_sig[peak_idx])
@@ -84,11 +93,11 @@ class DspAnalyzer:
         - TRANSIENT: Ataque acústico abrupto com alta variação de fluxo espectral / energia.
         """
         markers: List[AcousticMarker] = []
-        if audio.size == 0:
+        if audio is None or np.asarray(audio).size == 0:
             return markers
 
-        clean = self._finite(audio)
-        mono = np.mean(clean, axis=1).astype(np.float32) if clean.ndim > 1 else clean
+        stereo, _, _ = coerce_stereo_f32(audio)
+        mono = (0.5 * (stereo[:, 0] + stereo[:, 1])).astype(np.float32)
         total_samples = mono.shape[0]
         if total_samples < 64:
             return markers
@@ -388,11 +397,19 @@ class DspAnalyzer:
         - Gating relativo em -10.0 LU abaixo da média dos blocos acima do limiar absoluto.
         """
         sr = fs or self.sr
-        if audio is None or audio.size == 0:
+        if audio is None or np.asarray(audio).size == 0:
             return -70.0
         data = self._finite(audio, dtype=np.float64)
-        if data.ndim == 1:
+        if data.ndim == 0:
+            data = data.reshape(1, 1)
+        elif data.ndim == 1:
             data = data[:, np.newaxis]
+        elif data.ndim > 2:
+            data = data.reshape(data.shape[0], -1)
+        if data.shape[1] == 0:
+            return -70.0
+        if data.shape[1] > 2:
+            data = data[:, :2]
         n_ch = data.shape[1]
         (b_s, a_s), (b_hp, a_hp) = self.get_k_weighting_filters(sr)
         filtered = np.zeros_like(data)
@@ -437,66 +454,11 @@ class DspAnalyzer:
 
     def measure_true_peak(self, audio: np.ndarray, fs: Optional[int] = None) -> Tuple[float, float]:
         """Mede o Pico Real (True Peak) ITU-R BS.1770-4 com sobreamostragem 4x em blocos."""
-        if audio is None or audio.size == 0:
-            return 0.0, -96.0
-        data = self._finite(audio)
-        n = data.shape[0]
-        peak_lin = 0.0
-        step, pad = 65536, 64
-        for i in range(0, n, step):
-            s0, s1 = max(0, i - pad), min(n, i + step + pad)
-            ov = signal.resample_poly(data[s0:s1], 4, 1, axis=0)
-            c0 = (i - s0) * 4
-            c1 = c0 + min(step, n - i) * 4
-            blk_max = float(np.max(np.abs(ov[c0:c1]))) if c1 > c0 else 0.0
-            if blk_max > peak_lin:
-                peak_lin = blk_max
-        return peak_lin, float(round(20.0 * math.log10(max(peak_lin, 1e-6)), 2))
+        return measure_true_peak_blockwise(audio, fs=int(fs or self.sr))
 
     def apply_true_peak_limiter(self, audio: np.ndarray, ceiling_dbtp: float = -1.0, fs: Optional[int] = None) -> np.ndarray:
-        """
-        Limiter de Pico Real com lookahead e envelope dinâmico (ataque 1ms, release 50ms)
-        garantindo matematicamente que o sinal não ultrapasse o teto ceiling_dbtp.
-        """
-        sr = fs or self.sr
-        if audio is None or audio.size == 0:
-            return audio
-        data = self._finite(audio)
-        ceiling_lin = float(10.0 ** (ceiling_dbtp / 20.0))
-        _, peak_dbtp = self.measure_true_peak(data, sr)
-        if peak_dbtp <= ceiling_dbtp:
-            return data
-
-        oversampled = signal.resample_poly(data, 4, 1, axis=0)
-        abs_over = np.max(np.abs(oversampled), axis=-1) if oversampled.ndim > 1 else np.abs(oversampled)
-        target_gain = np.ones_like(abs_over)
-        over_mask = abs_over > ceiling_lin
-        target_gain[over_mask] = ceiling_lin / np.maximum(abs_over[over_mask], 1e-6)
-
-        fs4 = sr * 4
-        alpha_att = float(np.exp(-1.0 / (fs4 * 0.001)))
-        alpha_rel = float(np.exp(-1.0 / (fs4 * 0.050)))
-        smoothed = np.ones_like(target_gain)
-        curr = 1.0
-        for i in range(len(target_gain)):
-            tg = target_gain[i]
-            if tg < curr:
-                curr = alpha_att * curr + (1.0 - alpha_att) * tg
-            else:
-                curr = alpha_rel * curr + (1.0 - alpha_rel) * tg
-            smoothed[i] = curr
-
-        gain_orig = smoothed[::4][:data.shape[0]]
-        if len(gain_orig) < data.shape[0]:
-            gain_orig = np.pad(gain_orig, (0, data.shape[0] - len(gain_orig)), mode="edge")
-        if data.ndim > 1:
-            gain_orig = gain_orig[:, np.newaxis]
-
-        limited = data * gain_orig
-        cur_tp_lin, _ = self.measure_true_peak(limited, sr)
-        if cur_tp_lin > ceiling_lin:
-            limited = limited * (ceiling_lin / (cur_tp_lin + 1e-7))
-        return limited.astype(np.float32)
+        """Limiter de Pico Real em blocos com lookahead real e isolamento de picos."""
+        return apply_true_peak_limiter_blockwise(audio, ceiling_dbtp=ceiling_dbtp, fs=int(fs or self.sr))
 
     def normalize_lufs(
         self, audio: np.ndarray, target_lufs: float = -16.0, ceiling_dbtp: float = -1.0, fs: Optional[int] = None
@@ -532,9 +494,10 @@ class DspAnalyzer:
         - True Peak dBTP com sobreamostragem 4x sinc
         - Índice de Mascaramento Vocal (300 Hz - 3.5 kHz)
         """
-        voice_bus, bg_bus = self._finite(voice_bus), self._finite(bg_bus)
-        master = voice_bus + bg_bus
-        if master.size == 0:
+        v_st, _, _ = coerce_stereo_f32(voice_bus)
+        b_st, _, _ = coerce_stereo_f32(bg_bus)
+        n_m = max(v_st.shape[0], b_st.shape[0])
+        if n_m == 0:
             return {
                 "integrated_lufs": -70.0,
                 "true_peak_db": -70.0,
@@ -542,6 +505,12 @@ class DspAnalyzer:
                 "voice_masking_percent": 0.0,
                 "status_spoken": "Silêncio total na mixagem.",
             }
+        if v_st.shape[0] < n_m:
+            v_st = np.pad(v_st, ((0, n_m - v_st.shape[0]), (0, 0)))
+        if b_st.shape[0] < n_m:
+            b_st = np.pad(b_st, ((0, n_m - b_st.shape[0]), (0, 0)))
+        voice_bus, bg_bus = v_st, b_st
+        master = voice_bus + bg_bus
 
         lufs = self.measure_integrated_lufs(master, self.sr)
         _, peak_db = self.measure_true_peak(master, self.sr)
@@ -593,16 +562,17 @@ class DspAnalyzer:
         Varredura de Ressonância: Isola apenas a faixa de frequência selecionada no Equalizador
         para que o usuário cego ouça exatamente o que está cortando ou aumentando.
         """
-        if audio is None or audio.size == 0:
+        if audio is None or np.asarray(audio).size == 0:
             return audio
-        data = self._finite(audio)
+        stereo, orig_ndim, _ = coerce_stereo_f32(audio)
         center_hz = max(40.0, min(self.sr * 0.45, center_hz))
         bw = max(20.0, center_hz / max(0.5, q))
         low, high = max(20.0, center_hz - bw / 2.0), min(self.sr * 0.48, center_hz + bw / 2.0)
         sos = signal.butter(2, [low, high], btype="bandpass", fs=self.sr, output="sos")
-        if data.ndim > 1:
-            return np.column_stack([signal.sosfilt(sos, data[:, 0]), signal.sosfilt(sos, data[:, 1])]).astype(np.float32)
-        return signal.sosfilt(sos, data).astype(np.float32)
+        filtered = np.column_stack([signal.sosfilt(sos, stereo[:, 0]), signal.sosfilt(sos, stereo[:, 1])]).astype(np.float32)
+        if orig_ndim == 1:
+            return (0.5 * (filtered[:, 0] + filtered[:, 1])).astype(np.float32)
+        return filtered
 
 
 _default_analyzer = DspAnalyzer()

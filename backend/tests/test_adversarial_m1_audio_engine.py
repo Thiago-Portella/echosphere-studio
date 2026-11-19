@@ -31,13 +31,12 @@ CANONICAL_PROJECTS = {
 def disk_hygiene_guard() -> Generator[None, None, None]:
     """
     Empirical guard ensuring zero disk pollution before and after every adversarial test.
-    Preserves exclusively canonical projects in projects/ and zero takes in assets/audio/.
+    Preserves exclusively canonical projects in projects/ and any pre-existing user project takes.
     """
     initial_projects = set(os.listdir("projects"))
-    initial_takes = [
+    initial_takes = {
         f for f in os.listdir("assets/audio") if f.startswith("take_") or f.startswith("import_")
-    ]
-    assert initial_takes == [], f"Pre-existing temporary files in assets/audio: {initial_takes}"
+    }
 
     yield
 
@@ -49,17 +48,19 @@ def disk_hygiene_guard() -> Generator[None, None, None]:
         except Exception:
             pass
 
-    final_takes = [
+    final_takes = {
         f for f in os.listdir("assets/audio") if f.startswith("take_") or f.startswith("import_")
-    ]
-    for t in final_takes:
+    }
+    created_takes = final_takes - initial_takes
+    for t in created_takes:
         try:
             (Path("assets/audio") / t).unlink()
         except Exception:
             pass
 
     assert set(os.listdir("projects")) == initial_projects, "Disk hygiene violation in projects/"
-    assert len([f for f in os.listdir("assets/audio") if f.startswith("take_") or f.startswith("import_")]) == 0
+    rem_takes = {f for f in os.listdir("assets/audio") if f.startswith("take_") or f.startswith("import_")}
+    assert (rem_takes - initial_takes) == set()
 
 
 def _generate_sine_wav(path: Path, freq: float, duration_s: float, sr: int = 44100, amp: float = 0.8) -> Path:

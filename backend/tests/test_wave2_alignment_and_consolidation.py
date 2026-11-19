@@ -115,8 +115,10 @@ def test_scenario_2_consolidate_project_media(tmp_path: Path) -> None:
     assert res["copied_count"] == 2
     media_dir = Path(res["media_dir"])
     assert media_dir.exists()
-    assert Path(proj.acts[0].scenes[0].lines[0].audio_path).parent == media_dir
-    assert Path(proj.acts[0].scenes[0].scene_events[0].asset_path).parent == media_dir
+    line_audio_rel = Path(proj.acts[0].scenes[0].lines[0].audio_path or "")
+    evt_asset_rel = Path(proj.acts[0].scenes[0].scene_events[0].asset_path or "")
+    assert not line_audio_rel.is_absolute() and (base_dir / line_audio_rel).resolve().parent == media_dir
+    assert not evt_asset_rel.is_absolute() and (base_dir / evt_asset_rel).resolve().parent == media_dir
 
 
 def test_scenario_3_purge_orphan_takes_respects_active_and_undo(tmp_path: Path) -> None:
@@ -206,8 +208,11 @@ def test_scenario_4_consolidate_and_purge_unaligned_audio_paths(tmp_path: Path) 
     assert c_res["copied_count"] == 2
 
     media_dir = Path(c_res["media_dir"])
-    assert Path(proj.acts[0].scenes[0].lines[0].voice_tracks[0].audio_file_path).parent == media_dir
-    assert Path(proj.acts[0].scenes[0].lines[0].voice_tracks[0].unaligned_audio_path).parent == media_dir
+    trk_out = proj.acts[0].scenes[0].lines[0].voice_tracks[0]
+    aligned_rel = Path(trk_out.audio_file_path or "")
+    unaligned_rel = Path(trk_out.unaligned_audio_path or "")
+    assert not aligned_rel.is_absolute() and (base_dir / aligned_rel).resolve().parent == media_dir
+    assert not unaligned_rel.is_absolute() and (base_dir / unaligned_rel).resolve().parent == media_dir
 
     # Testa purga criando projeto separado com caminhos ainda na pasta de áudios brutos
     proj_to_purge = ProjectModel(

@@ -52,6 +52,7 @@ class UnifiedSearchDialog(wx.Dialog):
         self.matches: List[Dict[str, Any]] = []
         self.selected_match_idx: int = 0
         self._updating = False
+        self._origin_restored = False
         self._last_search_key: Optional[Tuple[str, int]] = None
         self._search_index: List[Dict[str, Any]] = self._build_search_index()
 
@@ -144,13 +145,17 @@ class UnifiedSearchDialog(wx.Dialog):
 
         # Bindings
         self.txt_query.Bind(wx.EVT_TEXT, self._on_query_changed)
+        self.txt_query.Bind(wx.EVT_KEY_DOWN, self._on_query_key_down)
         self.choice_filter.Bind(wx.EVT_CHOICE, self._on_query_changed)
+        self.results_list.Bind(wx.EVT_KEY_DOWN, self._on_results_key_down)
+        self.results_list.Bind(wx.EVT_CHAR, lambda e: e.Skip() if e.GetKeyCode() == wx.WXK_TAB else None)
         self.results_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_item_selected)
         self.results_list.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._on_item_activated)
         self.btn_jump.Bind(wx.EVT_BUTTON, self._on_jump_click)
         self.btn_select_speaker.Bind(wx.EVT_BUTTON, self._on_select_speaker_click)
         self.btn_close.Bind(wx.EVT_BUTTON, self._on_close_click)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
 
         if initial_query:
             self._perform_search()
@@ -177,88 +182,28 @@ class UnifiedSearchDialog(wx.Dialog):
             matched_text_here = False
             if filter_idx in (0, 1) and norm_q in rec["norm_text"]:
                 matched_text_here = True
-                w_idx, w_id = 0, None
-                for wn, wid, i_w in rec["words_norm"]:
-                    if norm_q in wn:
-                        w_idx, w_id = i_w, wid
-                        break
-                self.matches.append(
-                    {
-                        "act_id": rec["act_id"],
-                        "scene_id": rec["scene_id"],
-                        "scene_title": rec["scene_title"],
-                        "line_id": rec["line_id"],
-                        "speaker": rec["speaker"],
-                        "text": rec["text"],
-                        "word_idx": w_idx,
-                        "word_id": w_id,
-                        "match_type": "Texto",
-                        "snippet": rec["text"][:60],
-                        "preview": rec["text"][:60],
-                    }
-                )
+                w_idx, w_id = next(((i_w, wid) for wn, wid, i_w in rec["words_norm"] if norm_q in wn), (0, None))
+                self._append_match(rec, w_idx, w_id, "Texto", rec["text"][:60])
 
             if filter_idx in (0, 2) and not matched_text_here:
                 if norm_q in rec["norm_speaker"] or any(norm_q in ns for ns in rec["norm_speakers"]):
-                    self.matches.append(
-                        {
-                            "act_id": rec["act_id"],
-                            "scene_id": rec["scene_id"],
-                            "scene_title": rec["scene_title"],
-                            "line_id": rec["line_id"],
-                            "speaker": rec["speaker"],
-                            "text": rec["text"],
-                            "word_idx": 0,
-                            "word_id": rec["first_word_id"],
-                            "match_type": "Personagem",
-                            "snippet": f"Personagem: {rec['speaker']}",
-                            "preview": f"Personagem: {rec['speaker']}",
-                        }
-                    )
+                    self._append_match(rec, 0, rec["first_word_id"], "Personagem", f"Personagem: {rec['speaker']}")
 
             if filter_idx in (0, 3):
                 for t, t_norm in rec["tags_norm"]:
                     if norm_q in t_norm:
-                        self.matches.append(
-                            {
-                                "act_id": rec["act_id"],
-                                "scene_id": rec["scene_id"],
-                                "scene_title": rec["scene_title"],
-                                "line_id": rec["line_id"],
-                                "speaker": rec["speaker"],
-                                "text": rec["text"],
-                                "word_idx": 0,
-                                "word_id": rec["first_word_id"],
-                                "match_type": "Tag",
-                                "snippet": f"[{t}] na fala de {rec['speaker']}",
-                                "preview": f"[{t}] na fala de {rec['speaker']}",
-                            }
-                        )
+                        self._append_match(rec, 0, rec["first_word_id"], "Tag", f"[{t}] na fala de {rec['speaker']}")
                         break
 
             if filter_idx in (0, 4):
                 for comment_part, c_norm in rec["comments_norm"]:
                     if norm_q in c_norm:
-                        snip = f"//{comment_part.strip()[:50]}"
-                        self.matches.append(
-                            {
-                                "act_id": rec["act_id"],
-                                "scene_id": rec["scene_id"],
-                                "scene_title": rec["scene_title"],
-                                "line_id": rec["line_id"],
-                                "speaker": rec["speaker"],
-                                "text": rec["text"],
-                                "word_idx": 0,
-                                "word_id": rec["first_word_id"],
-                                "match_type": "Comentário",
-                                "snippet": snip,
-                                "preview": snip,
-                            }
-                        )
+                        self._append_match(rec, 0, rec["first_word_id"], "Comentário", f"//{comment_part.strip()[:50]}")
                         break
 
         # Atualiza a ListCtrl com os resultados
         self.results_list.Freeze()
+        self._updating = True
         try:
             self.results_list.DeleteAllItems()
             for idx, m in enumerate(self.matches):
@@ -271,6 +216,7 @@ class UnifiedSearchDialog(wx.Dialog):
                 self.results_list.Select(0)
                 self.results_list.Focus(0)
         finally:
+            self._updating = False
             self.results_list.Thaw()
 
         if self.matches:
@@ -281,7 +227,50 @@ class UnifiedSearchDialog(wx.Dialog):
         else:
             self.controller.announce(f"Nenhuma ocorrência encontrada para '{query}'.", assertive=False)
 
+    def _append_match(self, rec: Dict[str, Any], word_idx: int, word_id: Optional[str], match_type: str, snippet: str) -> None:
+        self.matches.append({
+            "act_id": rec["act_id"], "scene_id": rec["scene_id"], "scene_title": rec["scene_title"],
+            "line_id": rec["line_id"], "speaker": rec["speaker"], "text": rec["text"],
+            "word_idx": word_idx, "word_id": word_id, "match_type": match_type,
+            "snippet": snippet, "preview": snippet,
+        })
+
+    def _move_match_selection(self, delta: int) -> None:
+        if not self.matches:
+            self.controller.announce("Nenhuma ocorrência encontrada.", assertive=True)
+            return
+        n = len(self.matches)
+        self.selected_match_idx = (self.selected_match_idx + delta) % n
+        self._updating = True
+        try:
+            self.results_list.Select(self.selected_match_idx)
+            self.results_list.Focus(self.selected_match_idx)
+        finally:
+            self._updating = False
+        m = self.matches[self.selected_match_idx]
+        self.controller.announce(
+            f"{self.selected_match_idx + 1} de {n}: {m['scene_title']}, {m['speaker']}: {m['snippet']} ({m['match_type']}).",
+            assertive=True,
+        )
+
+    def _on_query_key_down(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code in (wx.WXK_DOWN, wx.WXK_UP) and not event.ControlDown() and not event.AltDown():
+            self._move_match_selection(1 if code == wx.WXK_DOWN else -1)
+            return
+        event.Skip()
+
+    def _on_results_key_down(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code in (wx.WXK_DOWN, wx.WXK_UP) and not event.ControlDown() and not event.AltDown():
+            self._move_match_selection(1 if code == wx.WXK_DOWN else -1)
+            return
+        event.Skip()
+
     def _on_item_selected(self, event: wx.ListEvent) -> None:
+        if self._updating:
+            event.Skip()
+            return
         idx = event.GetIndex()
         if 0 <= idx < len(self.matches):
             self.selected_match_idx = idx
@@ -363,7 +352,14 @@ class UnifiedSearchDialog(wx.Dialog):
         else:
             self.Close()
 
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        self._restore_origin_focus()
+        event.Skip()
+
     def _restore_origin_focus(self) -> None:
+        if getattr(self, "_origin_restored", False):
+            return
+        self._origin_restored = True
         self.controller.record_focus_change(self.origin_element_id)
         schedule_safe_focus(self.origin_control)
 
@@ -371,31 +367,25 @@ class UnifiedSearchDialog(wx.Dialog):
         code = event.GetKeyCode()
         alt = event.AltDown()
         ctrl = event.ControlDown()
-        try:
-            self.controller.record_key_press(
-                code,
-                ctrl=ctrl,
-                alt=alt,
-                shift=event.ShiftDown(),
-                is_repeat=event.IsAutoRepeat(),
-            )
-        except Exception:
-            pass
+        is_repeat = event.IsAutoRepeat()
 
         if code == wx.WXK_ESCAPE:
-            self._on_close_click(event)
+            if not is_repeat:
+                self._on_close_click(event)
             return
 
         if code == ord("S") and alt and not ctrl:
-            self._on_select_speaker_click(event)
+            if not is_repeat:
+                self._on_select_speaker_click(event)
             return
 
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not ctrl and not alt:
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_jump", None):
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused is not getattr(self, "btn_jump", None)):
                 event.Skip()
                 return
-            self._do_jump()
+            if not is_repeat:
+                self._do_jump()
             return
 
         event.Skip()

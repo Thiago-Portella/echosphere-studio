@@ -46,6 +46,7 @@ assets/elevenlabs_previews/
 assets/elevenlabs_sfx_cache/
 assets/sfx_library/Gerados_ElevenLabs/
 assets/audio/
+assets/sfx_imported/
 projects/*.echo.json
 exports/
 logs/

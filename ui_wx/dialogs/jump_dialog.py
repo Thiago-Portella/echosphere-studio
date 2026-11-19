@@ -10,14 +10,17 @@ Garante foco inicial com 30ms e restauração do controle de origem com acessibi
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 import wx
 
-from ui_wx.focus_guard import schedule_safe_focus
+from ui_wx.focus_guard import is_auto_repeat, schedule_safe_focus
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def parse_jump_target(text: str) -> Optional[Dict[str, Any]]:
@@ -41,7 +44,8 @@ def parse_jump_target(text: str) -> Optional[Dict[str, Any]]:
                 secs = float(parts[2])
                 ms = int((hrs * 3600.0 + mins * 60.0 + secs) * 1000.0)
                 return {"mode": "time", "time_ms": max(0, ms), "seconds": max(0.0, ms / 1000.0), "label": f"{hrs:.0f}h{mins:.0f}m{secs:.1f}s"}
-        except ValueError:
+        except ValueError as exc:
+            _LOGGER.debug("Alvo de tempo com ':' inválido (%s): %s", s, exc)
             return None
 
     # Caso 2: Sufixo em segundos (ex.: 45s, 12.5s, 0.5s)
@@ -51,7 +55,8 @@ def parse_jump_target(text: str) -> Optional[Dict[str, Any]]:
             secs = float(num_str)
             ms = int(secs * 1000.0)
             return {"mode": "time", "time_ms": max(0, ms), "seconds": max(0.0, ms / 1000.0), "label": f"{secs:.1f}s"}
-        except ValueError:
+        except ValueError as exc:
+            _LOGGER.debug("Alvo em segundos inválido (%s): %s", s, exc)
             return None
 
     # Caso 3: Número com ponto decimal (ex.: 12.5, 90.0) -> interpretado como segundos
@@ -60,14 +65,16 @@ def parse_jump_target(text: str) -> Optional[Dict[str, Any]]:
             secs = float(s.replace(",", "."))
             ms = int(secs * 1000.0)
             return {"mode": "time", "time_ms": max(0, ms), "seconds": max(0.0, ms / 1000.0), "label": f"{secs:.1f}s"}
-        except ValueError:
+        except ValueError as exc:
+            _LOGGER.debug("Alvo decimal inválido (%s): %s", s, exc)
             return None
 
     # Caso 4: Inteiro puro (ex.: 15) -> ordinal da fala (1 a N)
     try:
         ord_val = int(s)
         return {"mode": "line", "line_ordinal": ord_val, "label": f"fala {ord_val}"}
-    except ValueError:
+    except ValueError as exc:
+        _LOGGER.debug("Alvo ordinal inválido (%s): %s", s, exc)
         return None
 
 
@@ -92,6 +99,7 @@ class JumpDirectDialog(wx.Dialog):
         self.on_jump = on_jump
         self.origin_element_id = origin_element_id
         self.origin_control = origin_control
+        self._origin_restored = False
 
         self._build_ui()
         self.CentreOnParent()
@@ -147,6 +155,7 @@ class JumpDirectDialog(wx.Dialog):
         self.btn_jump.Bind(wx.EVT_BUTTON, self._on_jump_click)
         self.btn_cancel.Bind(wx.EVT_BUTTON, self._on_cancel_click)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
 
     def _on_enter(self, _event: wx.CommandEvent) -> None:
         self._do_jump()
@@ -180,24 +189,29 @@ class JumpDirectDialog(wx.Dialog):
         else:
             self.Close()
 
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        self._restore_origin_focus()
+        event.Skip()
+
     def _restore_origin_focus(self) -> None:
+        if getattr(self, "_origin_restored", False):
+            return
+        self._origin_restored = True
         self.controller.record_focus_change(self.origin_element_id)
         schedule_safe_focus(self.origin_control)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        try:
-            self.controller.record_key_press(code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown())
-        except Exception:
-            pass
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._on_cancel_click(event)
+            if not is_rep:
+                self._on_cancel_click(event)
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_jump", None):
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused is not getattr(self, "btn_jump", None)):
                 event.Skip()
                 return
-            self._do_jump()
+            if not is_rep:
+                self._do_jump()
             return
         event.Skip()

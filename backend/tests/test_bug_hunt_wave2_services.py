@@ -97,8 +97,10 @@ def test_bug9_media_consolidator_disambiguates_basename_collisions(tmp_path: Pat
     MediaConsolidator(base_dir=tmp_path).consolidate_project_media(proj, target_media_dir=proj_dir / "media")
     trks = proj.acts[0].scenes[0].lines[0].voice_tracks
     assert trks[0].audio_file_path != trks[1].audio_file_path
-    data0, _ = sf.read(trks[0].audio_file_path, dtype="float32")
-    data1, _ = sf.read(trks[1].audio_file_path, dtype="float32")
+    path0 = Path(trks[0].audio_file_path)
+    path1 = Path(trks[1].audio_file_path)
+    data0, _ = sf.read(str(path0 if path0.is_absolute() else (tmp_path / path0)), dtype="float32")
+    data1, _ = sf.read(str(path1 if path1.is_absolute() else (tmp_path / path1)), dtype="float32")
     assert float(np.mean(data0)) > 0.1 and float(np.mean(data1)) < -0.4
 
 
@@ -161,16 +163,7 @@ def test_bug15_doctor_rejects_fk_orphans_sidecars_and_audio_leaks(tmp_path: Path
 
     for d in ("backend", "ui_wx", "specs", "docs", "data", "logs", "assets/audio"):
         (tmp_path / d).mkdir(parents=True, exist_ok=True)
-    for spec in (
-        "specs/0001-sqlite-persistence-proposal.md", "specs/0001-sqlite-persistence-behaviour.md",
-        "specs/0001-sqlite-persistence-tech.md", "specs/0001-wave1-audio-dsp-scalability.md",
-        "specs/0002-wave2-forced-alignment-and-media-consolidation.md", "specs/0003-wave3-dpapi-and-modular-slicing.md",
-        "specs/0004-mcp-telemetry-proposal.md", "specs/0004-mcp-telemetry-behaviour.md",
-        "specs/0004-mcp-telemetry-tech.md", "specs/0005-sqlite-persistence-and-mcp-unification-proposal.md",
-        "specs/0005-sqlite-persistence-and-mcp-unification-behaviour.md", "specs/0005-sqlite-persistence-and-mcp-unification-tech.md",
-        "specs/0007-direct-sfx-workflow-and-dual-sqlite-proposal.md", "specs/0007-direct-sfx-workflow-and-dual-sqlite-behaviour.md",
-        "specs/0007-direct-sfx-workflow-and-dual-sqlite-tech.md", "docs/ARCHITECTURE.md",
-    ):
+    for spec in dev_tool.REQUIRED_SPECS:
         (tmp_path / spec).write_text("ok", encoding="utf-8")
     with contextlib.closing(sqlite3.connect(str(tmp_path / "data" / "echosphere.db"))) as c:
         c.execute("CREATE TABLE ok (id INTEGER PRIMARY KEY);")

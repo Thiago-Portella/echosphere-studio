@@ -14,6 +14,13 @@ from scipy import signal
 import soundfile as sf
 
 from backend.engine.dsp_analyzer import DspAnalyzer
+from backend.engine.mix_anomaly_inspector_policy import apply_master_bus_stage
+from backend.engine.scene_bus_render_service import ensure_stereo_f32, resolve_hierarchical_voice_params
+from backend.engine.spatial_stack_policy import (
+    filter_cast_chain_for_line,
+    resolve_chorus_track_pan,
+    resolve_effective_spatial_preset,
+)
 from backend.engine.subtitle_formatter_policy import (
     build_script_txt,
     build_subtitles_srt,
@@ -155,10 +162,9 @@ class ExportService:
         subtitles_srt: Optional[bool] = None,
         subtitles_vtt: Optional[bool] = None,
         subtitles_txt: Optional[bool] = None,
+        embed_chapters: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """
-        Executa a exportação completa segundo as configurações fornecidas.
-        """
+        """Executa exportação multipista, normalização de volume e embalagem de capítulos."""
         scope_str = scope.value if isinstance(scope, ExportScope) else str(scope).upper()
         delivery_str = delivery.value if isinstance(delivery, ExportDelivery) else str(delivery).upper()
         fmt_str = audio_format.value if isinstance(audio_format, ExportFormat) else str(audio_format).upper()
@@ -166,9 +172,17 @@ class ExportService:
         target_lufs = LUFS_TARGET_MAP.get(preset_key, -16.0)
         out_sr = int(sample_rate) if sample_rate and int(sample_rate) > 0 else self.sr
         dsp_out = self.dsp if out_sr == self.sr else DspAnalyzer(sample_rate=out_sr)
+        raw_ceil = getattr(project.settings, "master_ceiling_dbtp", None)
+        master_ceil_db = max(-6.0, min(-0.1, float(-1.0 if raw_ceil is None else raw_ceil)))
+        raw_mg = getattr(project.settings, "master_gain_db", None)
+        master_gain_setting_db = max(-24.0, min(12.0, float(0.0 if raw_mg is None else raw_mg)))
+        master_mono_setting = bool(getattr(project.settings, "master_mono_check", False))
         do_srt = bool(export_subtitles) and (True if subtitles_srt is None else bool(subtitles_srt))
         do_vtt = bool(export_subtitles) and (True if subtitles_vtt is None else bool(subtitles_vtt))
         do_txt = bool(export_subtitles) and (True if subtitles_txt is None else bool(subtitles_txt))
+        do_embed = bool(getattr(project.settings, "embed_chapters_on_export", True) if embed_chapters is None else embed_chapters)
+        from backend.services.studio_pro_service import embed_broadcast_and_chapter_metadata
+        chapters_embedded = 0
 
         def _prep_audio(buf: np.ndarray) -> np.ndarray:
             if out_sr == self.sr or buf.size == 0:
@@ -218,6 +232,33 @@ class ExportService:
         if getattr(project, "master_fx_chain", None):
             res_m = audio_engine.vst_host.process_chain_with_auto_gain(master_bus, project.master_fx_chain)
             master_bus = res_m[0] if isinstance(res_m, tuple) else res_m
+        master_bus = apply_master_bus_stage(
+            master_bus,
+            gain_db=master_gain_setting_db,
+            ceiling_dbtp=master_ceil_db,
+            mono_check=master_mono_setting,
+        )
+
+        def _scene_window_ms(sc: Scene) -> Tuple[int, int]:
+            intro_pre = max(0, int(getattr(sc, "intro_preroll_ms", 0) or 0))
+            outro_post = max(0, int(getattr(sc, "outro_postroll_ms", 0) or 0))
+            raw_sp = getattr(sc, "spillover_tail_ms", None)
+            spill = 800 if raw_sp is None else int(raw_sp)
+            xfade = int(getattr(sc, "crossfade_ms", 1200) or 0)
+            starts: List[int] = [sc.lines[0].start_ms] if sc.lines else []
+            ends: List[int] = [sc.lines[-1].end_ms + max(xfade, spill)] if sc.lines else []
+            for ev in getattr(sc, "scene_events", []) or []:
+                if getattr(ev, "muted", False) or not getattr(ev, "asset_path", None):
+                    continue
+                if hasattr(audio_engine, "resolve_event_timeline_window"):
+                    es, ee = audio_engine.resolve_event_timeline_window(project, ev)
+                else:
+                    base = sc.lines[0].start_ms if sc.lines else 0
+                    is_bg = ev.layer in (StemLayer.AMBIENCE, StemLayer.MUSIC)
+                    es = max(0, base + int(getattr(ev, "offset_ms", 0) or 0) - (intro_pre if is_bg else 0))
+                    ee = es + int(getattr(ev, "duration_ms", 1500) or 1500) + (outro_post if is_bg else 0)
+                starts.append(max(0, es)); ends.append(max(0, ee))
+            return (max(0, min(starts)) if starts else 0), (max(ends) if ends else 1000)
 
         # 2. Executa exportação por escopo
         exported_files: List[Dict[str, Any]] = []
@@ -225,36 +266,32 @@ class ExportService:
 
         if scope_str == "ALL_SCENES_SEPARATE":
             for sc_idx, sc in enumerate(target_scenes, 1):
-                if not sc.lines:
+                if not sc.lines and not [e for e in (getattr(sc, "scene_events", []) or []) if not e.muted and e.asset_path]:
                     continue
-                sc_s_ms = sc.lines[0].start_ms
-                sc_e_ms = sc.lines[-1].end_ms + getattr(sc, "crossfade_ms", 1200)
+                sc_s_ms, sc_e_ms = _scene_window_ms(sc)
                 s_samp = max(0, int(self.sr * (sc_s_ms / 1000.0)))
                 e_samp = min(master_bus.shape[0], int(self.sr * (sc_e_ms / 1000.0)))
-                if e_samp <= s_samp:
+                if len(all_scenes) > 1 and hasattr(audio_engine, "render_isolated_scene_master"):
+                    e_samp_iso = max(s_samp + 1, int(self.sr * (sc_e_ms / 1000.0)))
+                    sc_raw_master = audio_engine.render_isolated_scene_master(project, sc, s_samp, e_samp_iso)
+                else:
+                    if e_samp <= s_samp:
+                        continue
+                    sc_raw_master = master_bus[s_samp:e_samp]
+                if sc_raw_master.shape[0] == 0:
                     continue
 
                 sc_slug = f"cena_{sc_idx:02d}_{_slugify(sc.title)}"
-                sc_master = _prep_audio(master_bus[s_samp:e_samp])
-                norm_audio, gain_db, final_lufs = dsp_out.normalize_lufs(
-                    sc_master, target_lufs=target_lufs, ceiling_dbtp=-1.0, fs=out_sr
-                )
+                sc_master = _prep_audio(sc_raw_master)
+                norm_audio, gain_db, final_lufs = dsp_out.normalize_lufs(sc_master, target_lufs=target_lufs, ceiling_dbtp=master_ceil_db, fs=out_sr)
                 _, final_tp = dsp_out.measure_true_peak(norm_audio, out_sr)
                 sc_file = out_path / f"{sc_slug}{ext}"
                 size = self._write_audio_file(sc_file, norm_audio, fmt_str, out_sr)
                 dur_ms = int((norm_audio.shape[0] / float(out_sr)) * 1000.0)
-
-                exported_files.append({
-                    "filename": sc_file.name,
-                    "path": str(sc_file),
-                    "type": "SCENE_MASTER",
-                    "scene_id": sc.id,
-                    "format": fmt_str,
-                    "duration_ms": dur_ms,
-                    "lufs": final_lufs,
-                    "true_peak_db": final_tp,
-                    "size_bytes": size,
-                })
+                if do_embed:
+                    chapters_embedded = max(chapters_embedded, embed_broadcast_and_chapter_metadata(sc_file, fmt_str, project, [sc], out_sr, sc_s_ms, dur_ms))
+                    size = sc_file.stat().st_size if sc_file.exists() else size
+                exported_files.append({"filename": sc_file.name, "path": str(sc_file), "type": "SCENE_MASTER", "scene_id": sc.id, "format": fmt_str, "duration_ms": dur_ms, "lufs": final_lufs, "true_peak_db": final_tp, "size_bytes": size})
 
                 if do_srt:
                     sc_srt = out_path / f"{sc_slug}.srt"
@@ -268,8 +305,7 @@ class ExportService:
             # Escopo Único: ENTIRE_STORY, CURRENT_SCENE ou ACTIVE_SELECTION
             if scope_str == "CURRENT_SCENE":
                 sc = target_scenes[0]
-                t_start_ms = sc.lines[0].start_ms if sc.lines else 0
-                t_end_ms = sc.lines[-1].end_ms if sc.lines else 1000
+                t_start_ms, t_end_ms = _scene_window_ms(sc)
                 prefix = f"cena_{_slugify(sc.title)}"
                 lines_for_subs = sc.lines
             elif scope_str == "ACTIVE_SELECTION":
@@ -282,10 +318,8 @@ class ExportService:
                 ]
             else:
                 t_start_ms = 0
-                t_end_ms = max(
-                    (sc.lines[-1].end_ms for sc in all_scenes if sc.lines),
-                    default=14000,
-                ) + 1200
+                ev_max = max((_scene_window_ms(sc)[1] for sc in all_scenes), default=14000)
+                t_end_ms = max(ev_max, max((sc.lines[-1].end_ms for sc in all_scenes if sc.lines), default=14000) + 1200)
                 prefix = f"master_{proj_slug}"
                 lines_for_subs = [l for sc in all_scenes for l in sc.lines]
 
@@ -296,25 +330,23 @@ class ExportService:
 
             # 2.1 Entrega MASTER_STEREO
             if delivery_str in ("MASTER_STEREO", "MASTER"):
-                m_slice = _prep_audio(master_bus[s_samp:e_samp])
+                if scope_str == "CURRENT_SCENE" and len(all_scenes) > 1 and hasattr(audio_engine, "render_isolated_scene_master"):
+                    raw_slice = audio_engine.render_isolated_scene_master(project, target_scenes[0], s_samp, max(s_samp + 1, int(self.sr * (t_end_ms / 1000.0))))
+                else:
+                    raw_slice = master_bus[s_samp:e_samp]
+                m_slice = _prep_audio(raw_slice)
                 norm_audio, gain_db, final_lufs = dsp_out.normalize_lufs(
-                    m_slice, target_lufs=target_lufs, ceiling_dbtp=-1.0, fs=out_sr
+                    m_slice, target_lufs=target_lufs, ceiling_dbtp=master_ceil_db, fs=out_sr
                 )
                 _, final_tp = dsp_out.measure_true_peak(norm_audio, out_sr)
                 m_file = out_path / f"{prefix}{ext}"
                 size = self._write_audio_file(m_file, norm_audio, fmt_str, out_sr)
                 dur_ms = int((norm_audio.shape[0] / float(out_sr)) * 1000.0)
+                if do_embed:
+                    chapters_embedded = max(chapters_embedded, embed_broadcast_and_chapter_metadata(m_file, fmt_str, project, target_scenes, out_sr, t_start_ms, dur_ms))
+                    size = m_file.stat().st_size if m_file.exists() else size
 
-                exported_files.append({
-                    "filename": m_file.name,
-                    "path": str(m_file),
-                    "type": "MASTER_STEREO",
-                    "format": fmt_str,
-                    "duration_ms": dur_ms,
-                    "lufs": final_lufs,
-                    "true_peak_db": final_tp,
-                    "size_bytes": size,
-                })
+                exported_files.append({"filename": m_file.name, "path": str(m_file), "type": "MASTER_STEREO", "format": fmt_str, "duration_ms": dur_ms, "lufs": final_lufs, "true_peak_db": final_tp, "size_bytes": size})
 
             # 2.2 Entrega FOUR_STEMS
             elif delivery_str in ("FOUR_STEMS", "STEMS"):
@@ -327,32 +359,31 @@ class ExportService:
                     "stem_ambience": (amb_bus if amb_bus is not None else np.zeros_like(voice_bus))[s_samp:e_samp],
                     "stem_music": (music_bus if music_bus is not None else np.zeros_like(voice_bus))[s_samp:e_samp],
                 }
-                master_slice = _prep_audio(master_bus[s_samp:e_samp])
-                _, master_gain_db, _ = dsp_out.normalize_lufs(
-                    master_slice, target_lufs=target_lufs, ceiling_dbtp=-1.0, fs=out_sr
-                )
-                shared_gain_lin = float(10.0 ** (master_gain_db / 20.0))
+                mg_lin = float(10.0 ** (master_gain_setting_db / 20.0))
+                def _apply_stem_master_ops(arr: np.ndarray) -> np.ndarray:
+                    out_s = _prep_audio(arr) * mg_lin
+                    if master_mono_setting and out_s.size > 0:
+                        m_ch = (0.5 * (out_s[:, 0] + out_s[:, 1])).astype(np.float32)
+                        out_s = np.column_stack([m_ch, m_ch]).astype(np.float32)
+                    return out_s
 
-                for stem_name, stem_arr in stems_map.items():
-                    scaled_stem = _prep_audio(stem_arr) * shared_gain_lin
-                    norm_stem = dsp_out.apply_true_peak_limiter(scaled_stem.astype(np.float32), ceiling_dbtp=-1.0, fs=out_sr)
+                prep_stems = {k: _apply_stem_master_ops(v) for k, v in stems_map.items()}
+                stems_sum = sum(prep_stems.values()) if sfx_bus is not None else _apply_stem_master_ops(voice_bus[s_samp:e_samp] + bg_bus[s_samp:e_samp])
+                _, norm_delta_db, _ = dsp_out.normalize_lufs(
+                    stems_sum, target_lufs=target_lufs, ceiling_dbtp=master_ceil_db, fs=out_sr
+                )
+                shared_gain_lin = float(10.0 ** (norm_delta_db / 20.0))
+
+                for stem_name, stem_arr in prep_stems.items():
+                    scaled_stem = stem_arr * shared_gain_lin
+                    norm_stem = dsp_out.apply_true_peak_limiter(scaled_stem.astype(np.float32), ceiling_dbtp=master_ceil_db, fs=out_sr)
                     stem_lufs = dsp_out.measure_integrated_lufs(norm_stem, out_sr)
                     _, stem_tp = dsp_out.measure_true_peak(norm_stem, out_sr)
                     s_file = out_path / f"{prefix}_{stem_name}{ext}"
                     sz = self._write_audio_file(s_file, norm_stem, fmt_str, out_sr)
                     dur_ms = int((norm_stem.shape[0] / float(out_sr)) * 1000.0)
 
-                    exported_files.append({
-                        "filename": s_file.name,
-                        "path": str(s_file),
-                        "type": "STEM",
-                        "stem_name": stem_name,
-                        "format": fmt_str,
-                        "duration_ms": dur_ms,
-                        "lufs": stem_lufs,
-                        "true_peak_db": stem_tp,
-                        "size_bytes": sz,
-                    })
+                    exported_files.append({"filename": s_file.name, "path": str(s_file), "type": "STEM", "stem_name": stem_name, "format": fmt_str, "duration_ms": dur_ms, "lufs": stem_lufs, "true_peak_db": stem_tp, "size_bytes": sz})
 
             # 2.3 Entrega ISOLATED_CHARACTERS
             elif delivery_str in ("ISOLATED_CHARACTERS", "CHARACTERS"):
@@ -360,8 +391,7 @@ class ExportService:
                 all_chars = set()
                 for line in active_lines:
                     tracks = [t for t in (getattr(line, "voice_tracks", None) or []) if t.enabled]
-                    has_track_audio = any(t.audio_file_path or getattr(t, "audio_path", None) for t in tracks)
-                    if has_track_audio:
+                    if any(t.audio_file_path or getattr(t, "audio_path", None) for t in tracks):
                         for trk in tracks:
                             spk = (getattr(trk, "speaker", None) or line.speaker or "").strip().upper()
                             if spk:
@@ -369,76 +399,55 @@ class ExportService:
                     elif line.speaker:
                         all_chars.add(line.speaker.strip().upper())
 
-                def _place_char_sig(buf: np.ndarray, sig: np.ndarray, abs_start_ms: int) -> None:
-                    if abs_start_ms < t_start_ms:
-                        cut_samp = int(self.sr * ((t_start_ms - abs_start_ms) / 1000.0))
-                        sig = sig[cut_samp:] if cut_samp < sig.shape[0] else np.zeros((0, 2), dtype=np.float32)
-                        rel_samp = 0
-                    else:
-                        rel_samp = max(0, int(self.sr * ((abs_start_ms - t_start_ms) / 1000.0)))
-                    n_c = min(buf.shape[0] - rel_samp, sig.shape[0])
-                    if n_c > 0 and rel_samp < buf.shape[0]:
-                        buf[rel_samp : rel_samp + n_c] += sig[:n_c]
-
-                for char_name in sorted(all_chars):
-                    char_buf = np.zeros((e_samp - s_samp, 2), dtype=np.float32)
+                def _render_char_fallback(char_name: str) -> np.ndarray:
+                    buf = np.zeros((e_samp - s_samp, 2), dtype=np.float32)
                     for line in active_lines:
                         tracks = [t for t in (getattr(line, "voice_tracks", None) or []) if t.enabled]
                         if getattr(line, "take_mode", "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE") and tracks:
-                            matched = [t for t in tracks if t.id == getattr(line, "active_track_id", None)]
-                            tracks = matched[:1] if matched else tracks[:1]
-                        if tracks:
-                            for trk in tracks:
-                                trk_spk = (getattr(trk, "speaker", None) or line.speaker or "").strip().upper()
-                                if trk_spk != char_name:
-                                    continue
-                                t_audio = audio_engine._load_wav_cached(trk.audio_file_path or getattr(trk, "audio_path", None) or "")
-                                if t_audio is None or t_audio.shape[0] == 0:
-                                    continue
-                                t_chain = getattr(trk, "fx_chain", None) or getattr(line, "fx_chain", None) or []
-                                if t_chain:
-                                    res_t = audio_engine.vst_host.process_chain_with_auto_gain(t_audio, t_chain)
-                                    t_audio = res_t[0] if isinstance(res_t, tuple) else res_t
-                                if char_name in project.voice_cast and project.voice_cast[char_name].fx_chain:
-                                    res_c = audio_engine.vst_host.process_chain_with_auto_gain(t_audio, project.voice_cast[char_name].fx_chain)
-                                    t_audio = res_c[0] if isinstance(res_c, tuple) else res_c
-                                sig = audio_engine.painter.apply_spatial_preset(
-                                    t_audio, trk.spatial_preset or line.spatial_preset, trk.pan, trk.gain_db
-                                )
-                                off_ms = int(getattr(trk, "time_offset_ms", getattr(trk, "offset_ms", 0)) or 0)
-                                _place_char_sig(char_buf, sig, max(0, line.start_ms + off_ms))
-                        elif line.speaker and line.speaker.strip().upper() == char_name:
-                            l_audio = audio_engine._load_wav_cached(line.audio_path or "")
-                            if l_audio is not None and l_audio.shape[0] > 0:
-                                if getattr(line, "fx_chain", None):
-                                    res_l = audio_engine.vst_host.process_chain_with_auto_gain(l_audio, line.fx_chain)
-                                    l_audio = res_l[0] if isinstance(res_l, tuple) else res_l
-                                if char_name in project.voice_cast and project.voice_cast[char_name].fx_chain:
-                                    res_c = audio_engine.vst_host.process_chain_with_auto_gain(l_audio, project.voice_cast[char_name].fx_chain)
-                                    l_audio = res_c[0] if isinstance(res_c, tuple) else res_c
-                                sig = audio_engine.painter.apply_spatial_preset(l_audio, line.spatial_preset, line.pan, line.gain_db)
-                                _place_char_sig(char_buf, sig, line.start_ms)
+                            tracks = [t for t in tracks if t.id == getattr(line, "active_track_id", None)][:1] or tracks[:1]
+                        units = [(trk, ti, len(tracks)) for ti, trk in enumerate(tracks) if (getattr(trk, "speaker", None) or line.speaker or "").strip().upper() == char_name] if tracks else ([(None, 0, 1)] if (line.speaker or "").strip().upper() == char_name else [])
+                        for trk, ti, n_trks in units:
+                            path_s = (trk.audio_file_path or getattr(trk, "audio_path", None) or "") if trk else (line.audio_path or "")
+                            raw_a = audio_engine._load_wav_cached(path_s)
+                            if raw_a is None or raw_a.shape[0] == 0:
+                                continue
+                            chain = (getattr(trk, "fx_chain", None) or getattr(line, "fx_chain", None) or []) if trk else (getattr(line, "fx_chain", None) or [])
+                            if chain:
+                                r_c = audio_engine.vst_host.process_chain_with_auto_gain(raw_a, chain)
+                                raw_a = r_c[0] if isinstance(r_c, tuple) else r_c
+                            exp = (getattr(trk, "spatial_explicitly_set", False) or getattr(line, "spatial_explicitly_set", False)) if trk else getattr(line, "spatial_explicitly_set", False)
+                            cast_fx = filter_cast_chain_for_line(project.voice_cast[char_name].fx_chain if char_name in project.voice_cast else None, chain, exp)
+                            if cast_fx:
+                                r_cf = audio_engine.vst_host.process_chain_with_auto_gain(raw_a, cast_fx)
+                                raw_a = r_cf[0] if isinstance(r_cf, tuple) else r_cf
+                            preset = resolve_effective_spatial_preset((trk.spatial_preset or line.spatial_preset) if trk else line.spatial_preset, chain, cast_fx)
+                            eff_pan, eff_gain = resolve_hierarchical_voice_params(project, line, char_name, trk)
+                            if trk is not None:
+                                eff_pan = resolve_chorus_track_pan(eff_pan, ti, n_trks, getattr(line, "fx_chain", None), getattr(trk, "fx_chain", None))
+                            sig_st = ensure_stereo_f32(audio_engine.painter.apply_spatial_preset(raw_a, preset, eff_pan, eff_gain))
+                            abs_ms = max(0, line.start_ms + (int(getattr(trk, "time_offset_ms", getattr(trk, "offset_ms", 0)) or 0) if trk else 0))
+                            if abs_ms < t_start_ms:
+                                cut_s = int(self.sr * ((t_start_ms - abs_ms) / 1000.0))
+                                sig_st, rel_s = (sig_st[cut_s:] if cut_s < sig_st.shape[0] else np.zeros((0, 2), dtype=np.float32)), 0
+                            else:
+                                rel_s = max(0, int(self.sr * ((abs_ms - t_start_ms) / 1000.0)))
+                            n_c = min(buf.shape[0] - rel_s, sig_st.shape[0])
+                            if n_c > 0 and rel_s < buf.shape[0]:
+                                buf[rel_s : rel_s + n_c] += sig_st[:n_c]
+                    return buf
 
+                for char_name in sorted(all_chars):
+                    if hasattr(audio_engine, "render_isolated_character_bus"):
+                        char_buf = audio_engine.render_isolated_character_bus(project, char_name, active_lines, target_scenes, t_start_ms, e_samp - s_samp)
+                    else:
+                        char_buf = _render_char_fallback(char_name)
                     prep_char = _prep_audio(char_buf)
-                    norm_char, _, char_lufs = dsp_out.normalize_lufs(
-                        prep_char, target_lufs=target_lufs, ceiling_dbtp=-1.0, fs=out_sr
-                    )
+                    norm_char, _, char_lufs = dsp_out.normalize_lufs(prep_char, target_lufs=target_lufs, ceiling_dbtp=master_ceil_db, fs=out_sr)
                     _, char_tp = dsp_out.measure_true_peak(norm_char, out_sr)
                     c_file = out_path / f"{prefix}_char_{_slugify(char_name)}{ext}"
                     sz = self._write_audio_file(c_file, norm_char, fmt_str, out_sr)
                     dur_ms = int((norm_char.shape[0] / float(out_sr)) * 1000.0)
-
-                    exported_files.append({
-                        "filename": c_file.name,
-                        "path": str(c_file),
-                        "type": "CHARACTER_TRACK",
-                        "speaker": char_name,
-                        "format": fmt_str,
-                        "duration_ms": dur_ms,
-                        "lufs": char_lufs,
-                        "true_peak_db": char_tp,
-                        "size_bytes": sz,
-                    })
+                    exported_files.append({"filename": c_file.name, "path": str(c_file), "type": "CHARACTER_TRACK", "speaker": char_name, "format": fmt_str, "duration_ms": dur_ms, "lufs": char_lufs, "true_peak_db": char_tp, "size_bytes": sz})
 
             # Subtítulos e Roteiro no escopo consolidado
             if do_srt:
@@ -467,6 +476,7 @@ class ExportService:
             "delivery": delivery_str,
             "format": fmt_str,
             "lufs_preset": preset_key,
+            "chapters_count": chapters_embedded,
             "files": exported_files,
             "subtitles": exported_subs,
             "spoken": spoken,

@@ -10,6 +10,8 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
+from backend.engine.true_peak_limiter_policy import coerce_stereo_f32
+
 
 def should_apply_room_tone(line: Any, auto_room_tone_enabled: bool = True) -> bool:
     """Retorna True somente se Room Tone automático estiver ativo e a fala vier de microfone/arquivo."""
@@ -33,36 +35,47 @@ def extract_room_tone_footprint(audio: np.ndarray, sr: int = 44100, window_ms: i
     Localiza a janela de menor energia RMS não-nula (piso de sala real) dentro de um take gravado.
     Se o take for curto ou 100% digitalmente mudo, gera um piso térmico ultra-suave (-64 dBFS).
     """
-    if audio.ndim == 1:
-        stereo = np.column_stack([audio, audio]).astype(np.float32)
-    else:
-        stereo = audio[:, :2].astype(np.float32)
-
-    win_len = max(256, int(sr * (window_ms / 1000.0)))
+    if audio is None or np.asarray(audio).size == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    stereo, _, _ = coerce_stereo_f32(audio)
     n = stereo.shape[0]
+    if n == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+
+    sr_safe = max(8000, int(sr if sr else 44100))
+    win_len = max(256, int(sr_safe * (window_ms / 1000.0)))
     if n < win_len * 2:
         # Áudio curto demais: usa a cauda mais silenciosa com atenuação segura
         base = stereo[-min(n, win_len) :].copy() * 0.05
-        return base.astype(np.float32)
+        return np.nan_to_num(base, nan=0.0, posinf=0.98, neginf=-0.98).astype(np.float32)
 
     hop = max(128, win_len // 2)
     best_slice = None
     best_rms = float("inf")
+    fallback_slice = None
+    fallback_rms = float("inf")
 
-    for start in range(0, n - win_len, hop):
+    q = max(16, win_len // 4)
+    for start in range(0, n - win_len + 1, hop):
         chunk = stereo[start : start + win_len]
         rms = float(np.sqrt(np.mean(chunk ** 2)))
-        # Ignora zeros digitais puros (< 1e-6) e picos de fala (> 0.06)
-        if 1e-6 < rms < best_rms:
+        if rms <= 1e-6:
+            continue
+        if rms < fallback_rms:
+            fallback_rms = rms
+            fallback_slice = chunk
+        # Exige continuidade nos 4 sub-trechos para nunca selecionar fronteira meio-muda com zeros digitais
+        sub_rms = [float(np.sqrt(np.mean(chunk[k * q : (k + 1) * q] ** 2))) for k in range(4)]
+        if min(sub_rms) > 1e-6 and rms < best_rms:
             best_rms = rms
             best_slice = chunk
 
     if best_slice is None or best_rms > 0.05:
-        # Se o ator falou sem parar do sample 0 ao fim, atenua a janela mais baixa ao piso de -56 dBFS
-        fallback = best_slice if best_slice is not None else stereo[:win_len]
-        cur_rms = float(np.sqrt(np.mean(fallback ** 2))) + 1e-7
+        # Se o ator falou sem parar ou não houve janela contínua de silêncio, atenua para piso de -56 dBFS
+        cand = best_slice if best_slice is not None else (fallback_slice if fallback_slice is not None else stereo[:win_len])
+        cur_rms = float(np.sqrt(np.mean(cand ** 2))) + 1e-7
         scale = min(0.02, 0.0015 / cur_rms)
-        return (fallback * scale).astype(np.float32)
+        return (cand * scale).astype(np.float32)
 
     return best_slice.copy().astype(np.float32)
 
@@ -75,12 +88,13 @@ def generate_room_tone_fill(
     """Sintetiza um preenchimento contínuo de Room Tone em loop com crossfade cosseno sem costura."""
     if target_samples <= 0:
         return np.zeros((0, 2), dtype=np.float32)
-    if footprint.size == 0:
+    if footprint is None or np.asarray(footprint).size == 0:
         return np.zeros((target_samples, 2), dtype=np.float32)
 
-    fp = footprint if footprint.ndim == 2 else np.column_stack([footprint, footprint])
-    fp = fp[:, :2].astype(np.float32)
+    fp, _, _ = coerce_stereo_f32(footprint)
     fp_len = fp.shape[0]
+    if fp_len == 0:
+        return np.zeros((target_samples, 2), dtype=np.float32)
     if fp_len >= target_samples:
         out = fp[:target_samples].copy()
     else:

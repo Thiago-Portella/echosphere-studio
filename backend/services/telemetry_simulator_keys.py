@@ -102,6 +102,12 @@ class TelemetrySimulatorKeys:
         if k_lower in ("tab", "shift+tab"):
             if current_focus == "voice-profile-search-input":
                 return True, "Navegando entre campos do Construtor de Perfil de Voz.", current_focus, sim_sfx_idx
+            if current_focus == "vst-rack-focus-zone" or current_focus.startswith("panel-vst_rack"):
+                from backend.models.project import StemLayer
+                chain = (project.stems.get(StemLayer.VOICES).fx_chain if (project and hasattr(project, "stems") and project.stems.get(StemLayer.VOICES)) else [])
+                if not chain:
+                    return True, "Cadeia vazia. Pressione A, Ctrl+A ou Insert para inserir um plugin.", current_focus, sim_sfx_idx
+                return True, f"Plugin 1 de {len(chain)}: {chain[0].name}.", current_focus, sim_sfx_idx
             if project and hasattr(project, "acts"):
                 all_scenes = [sc for a in project.acts for sc in a.scenes]
                 cur_sc = next((sc for sc in all_scenes if sc.id == project.selected_scene_id), None) or (all_scenes[0] if all_scenes else None)

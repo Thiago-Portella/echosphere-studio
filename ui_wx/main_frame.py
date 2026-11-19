@@ -1,24 +1,15 @@
 # Role: controller
-"""Janela Principal Nativa (wx.Frame) do Echosphere Studio.
-
-Integra:
-- Barra de Menus nativa do Windows (`wx.MenuBar`) acessível via Alt
-- Abas nativas (`wx.Notebook`) para os 5 painéis (`Alt+1` a `Alt+5` e `F6`/`Shift+F6`/`Ctrl+F6`)
-- Interceptador global `EVT_CHAR_HOOK` (Caixa-Preta em fase de captura + atalhos globais)
-- Barra de Status (`wx.StatusBar`) de 5 campos
-- Sincronia em tempo real com alterações em memória (`backend.main.state.project`)
-"""
-
+"""Janela Principal Nativa (wx.Frame) do Echosphere Studio."""
 from __future__ import annotations
 
+import logging
 import time
-from typing import Dict, Optional
-
+from typing import Any, Dict, Optional
 import wx
 
 from backend.version import APP_VERSION, get_version_info
 from ui_wx.controller import PANEL_HELP, PANEL_LABELS, PANEL_ORDER, StudioController
-from ui_wx.focus_guard import is_window_alive, safe_focus, schedule_safe_focus
+from ui_wx.focus_guard import is_auto_repeat, is_window_alive, safe_focus, schedule_safe_focus, wx_keycode_to_name
 from ui_wx.dialogs.command_palette_dialog import CommandPaletteDialog
 from ui_wx.dialogs.cycle_dropdown_dialog import CycleDropdownDialog, CycleDropdownItem
 from ui_wx.dialogs.project_dialogs import ImportAudioDialog, NewProjectDialog, OpenProjectDialog
@@ -28,52 +19,12 @@ from ui_wx.panels.script_panel import ScriptTimelinePanel
 from ui_wx.panels.settings_panel import SettingsPanel
 from ui_wx.panels.vst_rack_panel import VstRackPanel
 
-
-MODIFIER_KEYCODES = {
-    wx.WXK_SHIFT,
-    wx.WXK_CONTROL,
-    wx.WXK_ALT,
-    wx.WXK_WINDOWS_LEFT,
-    wx.WXK_WINDOWS_RIGHT,
-}
+_LOGGER = logging.getLogger(__name__)
+MODIFIER_KEYCODES = {wx.WXK_SHIFT, wx.WXK_CONTROL, wx.WXK_ALT, wx.WXK_WINDOWS_LEFT, wx.WXK_WINDOWS_RIGHT}
 
 
-def keycode_to_name(code: int) -> str:
-    special = {
-        wx.WXK_SPACE: "Space",
-        wx.WXK_RETURN: "Enter",
-        wx.WXK_NUMPAD_ENTER: "Enter",
-        wx.WXK_ESCAPE: "Escape",
-        wx.WXK_TAB: "Tab",
-        wx.WXK_BACK: "Backspace",
-        wx.WXK_DELETE: "Delete",
-        wx.WXK_INSERT: "Insert",
-        wx.WXK_HOME: "Home",
-        wx.WXK_END: "End",
-        wx.WXK_PAGEUP: "PageUp",
-        wx.WXK_PAGEDOWN: "PageDown",
-        wx.WXK_UP: "ArrowUp",
-        wx.WXK_DOWN: "ArrowDown",
-        wx.WXK_LEFT: "ArrowLeft",
-        wx.WXK_RIGHT: "ArrowRight",
-        wx.WXK_F1: "F1",
-        wx.WXK_F2: "F2",
-        wx.WXK_F3: "F3",
-        wx.WXK_F4: "F4",
-        wx.WXK_F5: "F5",
-        wx.WXK_F6: "F6",
-        wx.WXK_F7: "F7",
-        wx.WXK_F8: "F8",
-        wx.WXK_F9: "F9",
-        wx.WXK_F10: "F10",
-        wx.WXK_F11: "F11",
-        wx.WXK_F12: "F12",
-    }
-    if code in special:
-        return special[code]
-    if 32 <= code <= 126:
-        return chr(code)
-    return f"KeyCode_{code}"
+def keycode_to_name(code: int, unicode_key: int = 0) -> str:
+    return wx_keycode_to_name(code, unicode_key=unicode_key, preserve_ascii_case=True)
 
 
 class EchosphereMainFrame(wx.Frame):
@@ -97,7 +48,8 @@ class EchosphereMainFrame(wx.Frame):
         if debug_mode or self.controller.project.settings.agent_diagnostic_enabled:
             try:
                 self.controller.state.telemetry.set_enabled(True, reason="Modo Debug ativo")
-            except Exception:
+            except Exception as exc:
+                _LOGGER.debug("Fallback ao ativar telemetria na inicialização: %s", exc)
                 self.controller.toggle_telemetry(enabled=True)
 
         self._changing_notebook_programmatically = False
@@ -139,7 +91,8 @@ class EchosphereMainFrame(wx.Frame):
             scenes = self.controller.get_all_scenes()
             lines_count = sum(len(s.lines) for s in scenes)
             return f"{proj.id}:{proj.title}:{len(scenes)}:{lines_count}:{proj.selected_line_id}"
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Erro ao calcular assinatura do projeto: %s", exc)
             return ""
 
     def _build_menubar(self) -> None:
@@ -151,10 +104,14 @@ class EchosphereMainFrame(wx.Frame):
         id_open = menu_file.Append(wx.ID_OPEN, "&Abrir Projeto (SQLite)...\tCtrl+O")
         id_save = menu_file.Append(wx.ID_SAVE, "&Salvar Projeto\tCtrl+S")
         id_export_audio = menu_file.Append(wx.ID_ANY, "&Exportar e Masterizar Áudio Final...\tCtrl+E")
-        id_export_json = menu_file.Append(wx.ID_ANY, "&Exportar Backup de Projeto (.echo.json)...")
+        id_pub_meta = menu_file.Append(wx.ID_ANY, "&Ficha Técnica e Metadados de Publicação... (Alt+M)")
+        id_export_json = menu_file.Append(wx.ID_ANY, "Exportar &Backup de Projeto (.echo.json)...")
         id_import_json = menu_file.Append(wx.ID_ANY, "I&mportar Backup de Projeto (.echo.json)...")
+        id_exp_pack = menu_file.Append(wx.ID_ANY, "Exportar Pacote Portá&til (.echopack)...")
+        id_imp_pack = menu_file.Append(wx.ID_ANY, "Importar Pacote &Portátil (.echopack)...")
+        id_bible = menu_file.Append(wx.ID_ANY, "Importar Bíblia de E&lenco de Episódio...")
         menu_file.AppendSeparator()
-        id_paste = menu_file.Append(wx.ID_ANY, "Colar &Roteiro Bruto (Múltiplas Cenas)... (N)")
+        id_paste = menu_file.Append(wx.ID_ANY, "&Colar Roteiro Bruto (Múltiplas Cenas)... (N)")
         id_import_wav = menu_file.Append(wx.ID_ANY, "&Importar Áudio Externo (.wav/.mp3)... (I)")
         menu_file.AppendSeparator()
         id_exit = menu_file.Append(wx.ID_EXIT, "Sai&r\tAlt+F4")
@@ -162,6 +119,7 @@ class EchosphereMainFrame(wx.Frame):
         # 2. Menu Editar
         menu_edit = wx.Menu()
         id_undo = menu_edit.Append(wx.ID_UNDO, "&Desfazer\tCtrl+Z")
+        id_undo_hist = menu_edit.Append(wx.ID_ANY, "&Histórico de Desfazer...\tCtrl+Shift+Z")
         id_redo = menu_edit.Append(wx.ID_REDO, "&Refazer\tCtrl+Y")
         menu_edit.AppendSeparator()
         id_palette = menu_edit.Append(wx.ID_ANY, "&Paleta de Comandos em Linguagem Natural... (/)")
@@ -170,15 +128,16 @@ class EchosphereMainFrame(wx.Frame):
         menu_script = wx.Menu()
         id_edit_line = menu_script.Append(wx.ID_ANY, "Editar &Texto da Fala Atual... (F)")
         id_edit_spk = menu_script.Append(wx.ID_ANY, "Trocar &Personagem da Fala Atual... (Shift+F)")
+        id_read_comment = menu_script.Append(wx.ID_ANY, "&Ouvir Apenas o Comentário da Fala (Shift+H)")
         id_ins_after = menu_script.Append(wx.ID_ANY, "&Inserir Falas Abaixo... (Insert)")
-        id_ins_before = menu_script.Append(wx.ID_ANY, "Inserir Falas A&cima... (Shift+Insert)")
+        id_ins_before = menu_script.Append(wx.ID_ANY, "Inserir Falas &Acima... (Shift+Insert)")
         menu_script.AppendSeparator()
         id_gen_tts = menu_script.Append(wx.ID_ANY, "&Gerar Voz ElevenLabs (Fila em 2º Plano) (G)")
         id_new_take = menu_script.Append(wx.ID_ANY, "Gerar &Novo Take Inédito (Shift+G)")
         id_queue = menu_script.Append(wx.ID_ANY, "Consultar &Fila de Geração (U)")
         menu_script.AppendSeparator()
         id_scene_mgr = menu_script.Append(wx.ID_ANY, "Gerenciador Estrutural de &Cenas...\tAlt+C")
-        id_scene_events = menu_script.Append(wx.ID_ANY, "Gerenciador de &Efeitos Sonoros da Cena... (Ctrl+Tab)")
+        id_scene_events = menu_script.Append(wx.ID_ANY, "Gerenciador de &Efeitos Sonoros da Cena... (E / Alt+2)")
 
         # 4. Menu Vozes e Elenco
         menu_voices = wx.Menu()
@@ -199,8 +158,10 @@ class EchosphereMainFrame(wx.Frame):
 
         # 6. Menu Diagnóstico e Ajuda
         menu_help = wx.Menu()
+        id_manual = menu_help.Append(wx.ID_ANY, "&Manual Interativo e Guia 'Como Fazer'...\tShift+F1")
         id_help_ctx = menu_help.Append(wx.ID_HELP, "Ouvir &Atalhos do Painel Atual\tF1")
-        id_mix_health = menu_help.Append(wx.ID_ANY, "Ouvir Resumo de &Saúde da Mixagem (M)")
+        id_mix_health = menu_help.Append(wx.ID_ANY, "Ouvir Resumo de Saúde da Mi&xagem (H)")
+        id_preflight = menu_help.Append(wx.ID_ANY, "Validador Pré-&Voo do Projeto...\tF9")
         id_flag_bug = menu_help.Append(wx.ID_ANY, "Marcar &Bug na Caixa-Preta (Flight Recorder)\tF12")
         menu_help.AppendSeparator()
         id_about_ver = menu_help.Append(wx.ID_ABOUT, f"&Sobre / Versão do Echosphere Studio (v{APP_VERSION})")
@@ -218,8 +179,15 @@ class EchosphereMainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda e: self.open_project_dialog(), id_open)
         self.Bind(wx.EVT_MENU, lambda e: self.controller.save_project(), id_save)
         self.Bind(wx.EVT_MENU, lambda e: self.open_export_dialog(), id_export_audio)
+        self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_publication_metadata_dialog(), id_pub_meta)
+        from ui_wx.studio_pro_actions import export_echopack_dialog, import_echopack_dialog, open_import_cast_bible_dialog, open_preflight_dialog, open_undo_history_dialog
         self.Bind(wx.EVT_MENU, lambda e: self.export_project_backup_dialog(), id_export_json)
         self.Bind(wx.EVT_MENU, lambda e: self.import_project_backup_dialog(), id_import_json)
+        self.Bind(wx.EVT_MENU, lambda e: export_echopack_dialog(self), id_exp_pack)
+        self.Bind(wx.EVT_MENU, lambda e: import_echopack_dialog(self), id_imp_pack)
+        self.Bind(wx.EVT_MENU, lambda e: open_import_cast_bible_dialog(self), id_bible)
+        self.Bind(wx.EVT_MENU, lambda e: open_undo_history_dialog(self), id_undo_hist)
+        self.Bind(wx.EVT_MENU, lambda e: open_preflight_dialog(self), id_preflight)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_paste_script_dialog(), id_paste)
         self.Bind(wx.EVT_MENU, lambda e: self.open_import_audio_dialog(), id_import_wav)
         self.Bind(wx.EVT_MENU, lambda e: self.Close(), id_exit)
@@ -230,12 +198,13 @@ class EchosphereMainFrame(wx.Frame):
 
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_line_edit_dialog(), id_edit_line)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_speaker_edit_dialog(), id_edit_spk)
+        self.Bind(wx.EVT_MENU, lambda e: self.script_panel.announce_line_comment(), id_read_comment)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_insert_lines_dialog("after"), id_ins_after)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_insert_lines_dialog("before"), id_ins_before)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.trigger_generation(force_new=False), id_gen_tts)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.trigger_generation(force_new=True), id_new_take)
         self.Bind(wx.EVT_MENU, lambda e: self.controller.announce_queue_status(), id_queue)
-        self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_scene_manager_dialog(), id_scene_mgr)
+        self.Bind(wx.EVT_MENU, lambda e: self.open_scene_manager_dialog(), id_scene_mgr)
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel._open_markers_dropdown(), id_scene_events)
 
         self.Bind(wx.EVT_MENU, lambda e: self.script_panel.open_voice_catalog_dialog("MY_VOICES"), id_my_voices)
@@ -250,6 +219,7 @@ class EchosphereMainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda e: self.switch_to_panel("SETTINGS"), id_p5)
         self.Bind(wx.EVT_MENU, lambda e: self.open_panel_dropdown(), id_cycle_panel)
 
+        self.Bind(wx.EVT_MENU, lambda e: self.open_user_manual_dialog(), id_manual)
         self.Bind(wx.EVT_MENU, lambda e: self.announce_context_help(), id_help_ctx)
         self.Bind(wx.EVT_MENU, lambda e: self.controller.request_mix_summary(), id_mix_health)
         self.Bind(wx.EVT_MENU, lambda e: self.controller.flag_user_bug("Acionado pelo menu"), id_flag_bug)
@@ -372,6 +342,9 @@ class EchosphereMainFrame(wx.Frame):
         if panel_id not in PANEL_ORDER:
             return
         idx = PANEL_ORDER.index(panel_id)
+        if self.controller.active_panel == panel_id and self.notebook.GetSelection() == idx:
+            self._focus_panel_primary_control(panel_id, announce=announce)
+            return
         self._changing_notebook_programmatically = True
         try:
             self.notebook.SetSelection(idx)
@@ -439,40 +412,24 @@ class EchosphereMainFrame(wx.Frame):
         self._on_controller_state_change()
 
     def open_new_project_dialog(self) -> None:
-        dlg = NewProjectDialog(
-            parent=self,
-            controller=self.controller,
-            origin_control=wx.Window.FindFocus(),
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
+        dlg = NewProjectDialog(parent=self, controller=self.controller, origin_control=wx.Window.FindFocus())
+        dlg.ShowModal(); dlg.Destroy()
         self._on_controller_state_change()
 
     def open_project_dialog(self) -> None:
-        dlg = OpenProjectDialog(
-            parent=self,
-            controller=self.controller,
-            origin_control=wx.Window.FindFocus(),
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
+        dlg = OpenProjectDialog(parent=self, controller=self.controller, origin_control=wx.Window.FindFocus())
+        dlg.ShowModal(); dlg.Destroy()
         self._on_controller_state_change()
 
     def open_export_dialog(self) -> None:
         from ui_wx.dialogs.export_dialog import ExportProjectDialog
-
-        dlg = ExportProjectDialog(
-            parent=self,
-            controller=self.controller,
-            origin_element_id=self.controller.active_element_id,
-            origin_control=wx.Window.FindFocus(),
-        )
-        dlg.ShowModal()
-        dlg.Destroy()
+        dlg = ExportProjectDialog(parent=self, controller=self.controller, origin_element_id=self.controller.active_element_id, origin_control=wx.Window.FindFocus())
+        dlg.ShowModal(); dlg.Destroy()
         self._on_controller_state_change()
 
     def export_project_backup_dialog(self) -> None:
         from pathlib import Path
+        origin_ctrl = wx.Window.FindFocus()
         with wx.FileDialog(
             self,
             "Exportar Backup de Projeto (.echo.json)",
@@ -484,8 +441,10 @@ class EchosphereMainFrame(wx.Frame):
                     self.controller.project, Path(dlg.GetPath())
                 )
                 self.controller.announce(f"Backup exportado em: {out.name}.")
+        schedule_safe_focus(origin_ctrl)
 
     def import_project_backup_dialog(self) -> None:
+        origin_ctrl = wx.Window.FindFocus()
         with wx.FileDialog(
             self,
             "Importar Backup de Projeto (.echo.json)",
@@ -495,6 +454,18 @@ class EchosphereMainFrame(wx.Frame):
             if dlg.ShowModal() == wx.ID_OK:
                 self.controller.open_project(dlg.GetPath())
                 self._on_controller_state_change()
+        schedule_safe_focus(origin_ctrl)
+
+    def open_scene_manager_dialog(self) -> None:
+        origin_ctrl = wx.Window.FindFocus()
+        origin_panel = self.controller.active_panel
+        jumped = self.script_panel.open_scene_manager_dialog(
+            origin_control=origin_ctrl,
+            origin_element_id=self.controller.active_element_id,
+        )
+        if not jumped and origin_panel != "SCRIPT":
+            self.controller.set_active_panel(origin_panel, announce_switch=False)
+            schedule_safe_focus(origin_ctrl)
 
     def open_import_audio_dialog(self) -> None:
         ln = self.script_panel.current_line
@@ -515,24 +486,51 @@ class EchosphereMainFrame(wx.Frame):
     def open_voice_profile_builder(self) -> None:
         ln = self.script_panel.current_line
         spk = ln.speaker if ln else "NARRADOR"
+        applied_data: Dict[str, str] = {}
+
+        def _on_profile_applied(
+            _profile: Dict[str, Any],
+            generated_prompt: str,
+            inferred_gender: str,
+            inferred_age: str,
+        ) -> None:
+            applied_data["prompt"] = generated_prompt
+            applied_data["gender"] = inferred_gender
+            applied_data["age"] = inferred_age
+
         dlg = VoiceProfileBuilderDialog(
             parent=self,
             controller=self.controller,
             target_speaker=spk,
             origin_control=wx.Window.FindFocus(),
+            on_apply=_on_profile_applied,
         )
         dlg.ShowModal()
         dlg.Destroy()
         self._on_controller_state_change()
+        if applied_data.get("prompt"):
+            self.script_panel.open_voice_catalog_dialog(
+                initial_tab="DESIGN",
+                initial_prompt=applied_data["prompt"],
+            )
 
     def _open_unified_sfx_manager(self) -> None:
         self.switch_to_panel("SCRIPT", announce=False)
         self.script_panel._open_markers_dropdown()
 
+    def open_user_manual_dialog(self, initial_query: str = "", initial_category: str = "ALL") -> None:
+        from ui_wx.dialogs.user_manual_dialog import UserManualDialog
+        dlg = UserManualDialog(
+            parent=self, controller=self.controller, initial_query=initial_query, initial_category=initial_category,
+            origin_element_id=self.controller.active_element_id, origin_control=wx.Window.FindFocus(),
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+
     def announce_context_help(self) -> None:
         panel = self.controller.active_panel
         msg = PANEL_HELP.get(panel, PANEL_HELP["SCRIPT"])
-        self.controller.announce(msg)
+        self.controller.announce(f"{msg} Pressione Shift+F1 para abrir o Manual Interativo pesquisável.")
 
     def announce_version_info(self) -> None:
         vinfo = get_version_info()
@@ -542,12 +540,16 @@ class EchosphereMainFrame(wx.Frame):
         )
         self.controller.announce(msg)
 
-    def _is_focus_in_modal_dialog(self, focused: Optional[wx.Window]) -> bool:
-        win = focused
-        while win is not None:
-            if isinstance(win, wx.Dialog):
+    def _is_focus_in_modal_dialog(self, focused: Optional[wx.Window], event_obj: Optional[Any] = None) -> bool:
+        for candidate in (focused, event_obj if isinstance(event_obj, wx.Window) else None):
+            win = candidate
+            while win is not None:
+                if isinstance(win, wx.Dialog):
+                    return True
+                win = win.GetParent()
+        for top in wx.GetTopLevelWindows():
+            if isinstance(top, wx.Dialog) and top.IsShown() and (top.IsModal() or top.IsActive()):
                 return True
-            win = win.GetParent()
         return False
 
     def _is_focus_in_text_input(self, focused: Optional[wx.Window]) -> bool:
@@ -562,40 +564,50 @@ class EchosphereMainFrame(wx.Frame):
         ctrl = event.ControlDown()
         shift = event.ShiftDown()
         alt = event.AltDown()
-        is_repeat = event.IsAutoRepeat()
+        is_repeat = is_auto_repeat(event)
         focused = wx.Window.FindFocus()
+        uni = event.GetUnicodeKey()
 
-        key_name = keycode_to_name(code)
-        self.controller.record_key_press(
-            key_name=key_name,
-            code=key_name,
-            ctrl=ctrl,
-            alt=alt,
-            shift=shift,
-            is_repeat=is_repeat,
-        )
+        key_name = keycode_to_name(code, uni)
+        if key_name:
+            self.controller.record_key_press(
+                key_name=key_name,
+                code=key_name,
+                ctrl=ctrl,
+                alt=alt,
+                shift=shift,
+                is_repeat=is_repeat,
+            )
 
-        # F12 ou Ctrl+Shift+B -> Marcador de Bug na Caixa-Preta
-        if code == wx.WXK_F12 or (code == ord("B") and ctrl and shift and not alt):
+        # F12 -> Caixa-Preta | Ctrl+Shift+Z -> Histórico
+        if code == ord("Z") and ctrl and shift and not alt and not is_repeat and not self._is_focus_in_modal_dialog(focused, event.GetEventObject()):
+            from ui_wx.studio_pro_actions import open_undo_history_dialog
+            open_undo_history_dialog(self); return
+        if code == wx.WXK_F12 and not ctrl and not alt and not shift:
             if not is_repeat:
                 self.controller.flag_user_bug(f"Acionado via F12 no painel {self.controller.active_panel}")
             return
 
-        if self._is_focus_in_modal_dialog(focused):
+        if self._is_focus_in_modal_dialog(focused, event.GetEventObject()):
             event.Skip()
             return
 
         in_text = self._is_focus_in_text_input(focused)
 
-        # F1 -> Ajuda Contextual Falada
-        if code == wx.WXK_F1 and not ctrl and not alt and not shift:
-            self.announce_context_help()
+        # F1 -> Ajuda Contextual Falada | Shift+F1 -> Manual Interativo Pesquisável
+        if code == wx.WXK_F1 and not alt and not ctrl:
+            self.open_user_manual_dialog() if shift else self.announce_context_help()
             return
 
         # Ctrl+Shift+D -> Alternar Modo Debug
         if code == ord("D") and ctrl and shift and not alt:
             if not is_repeat:
                 self.controller.toggle_telemetry()
+            return
+
+        if alt and not ctrl and not shift and code == ord("M"):
+            if not is_repeat:
+                self.script_panel.open_publication_metadata_dialog()
             return
 
         # Alt+1..5 -> Navegação direta entre os painéis (Alt+2 abre o Gerenciador Unificado de Efeitos da Cena)
@@ -623,82 +635,52 @@ class EchosphereMainFrame(wx.Frame):
             return
 
         if not in_text:
-            if code == ord("Z") and ctrl and not alt:
-                if shift:
-                    self.controller.redo()
-                else:
-                    self.controller.undo()
-                return
+            if code == wx.WXK_F9 and not ctrl and not alt and not shift and not is_repeat:
+                from ui_wx.studio_pro_actions import open_preflight_dialog
+                open_preflight_dialog(self); return
 
-            if code == ord("Y") and ctrl and not alt and not shift:
-                self.controller.redo()
-                return
+            if ctrl and not alt and not shift:
+                ctrl_map = {
+                    ord("Z"): self.controller.undo, ord("Y"): self.controller.redo, ord("S"): self.controller.save_project,
+                    ord("N"): self.open_new_project_dialog, ord("O"): self.open_project_dialog,
+                    ord("E"): self.open_export_dialog, ord("P"): self.open_voice_profile_builder,
+                }
+                if code in ctrl_map:
+                    ctrl_map[code](); return
 
-            if code == ord("S") and ctrl and not alt and not shift:
-                self.controller.save_project()
-                return
+            if (code in (ord("/"), wx.WXK_DIVIDE) or uni == ord("/")) and not ctrl and not alt and not shift:
+                self.open_command_palette(); return
 
-            if code == ord("N") and ctrl and not alt and not shift:
-                self.open_new_project_dialog()
-                return
+            if code == wx.WXK_F10 and not ctrl and not alt:
+                event.Skip(); return
 
-            if code == ord("O") and ctrl and not alt and not shift:
-                self.open_project_dialog()
-                return
-
-            if code == ord("E") and ctrl and not alt and not shift:
-                self.open_export_dialog()
-                return
-
-            if code == ord("P") and ctrl and not alt and not shift:
-                self.open_voice_profile_builder()
-                return
-
-            uni = event.GetUnicodeKey()
-            if (code in (ord("/"), wx.WXK_DIVIDE) and not ctrl and not alt and not shift) or (
-                uni == ord("/") and not shift and not ctrl and not alt
-            ):
-                self.open_command_palette()
-                return
-
-            # No Roteiro Vivo (`SCRIPT`), garante que Tab/Shift+Tab/Ctrl+Tab, Space/Shift+Space/Ctrl+Space
-            # e qualquer tecla quando o foco escapou para o cabeçalho do wx.Notebook sejam roteados
-            # diretamente para o `ScriptTimelinePanel` (evitando que Tab tire o foco da lista de falas)
+            # No Roteiro Vivo (`SCRIPT`), roteia Tab/Space e teclas fora de menus sem roubar foco da MenuBar (`Alt`).
             if self.controller.active_panel == "SCRIPT":
+                is_script_alt = alt and (
+                    code in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_LEFT, wx.WXK_RIGHT)
+                    or (32 <= code <= 126 and chr(code).lower() in ("e", "l", "v", "c"))
+                )
+                if alt and not is_script_alt:
+                    event.Skip(); return
                 if code in (wx.WXK_SPACE, wx.WXK_TAB) or focused != self.script_panel.list_ctrl:
-                    if self.script_panel.list_ctrl and focused != self.script_panel.list_ctrl:
-                        self.script_panel.list_ctrl.SetFocus()
-                    handled = self.script_panel.handle_key_event(
-                        key_code=code,
-                        unicode_key=uni,
-                        ctrl=ctrl,
-                        alt=alt,
-                        shift=shift,
-                        is_repeat=is_repeat,
-                    )
-                    if handled:
+                    if not alt and self.script_panel.list_ctrl and focused in (self, self.notebook, self.script_panel):
+                        safe_focus(self.script_panel.list_ctrl)
+                    if self.script_panel.handle_key_event(key_code=code, unicode_key=uni, ctrl=ctrl, alt=alt, shift=shift, is_repeat=is_repeat):
                         return
 
             if self.controller.active_panel == "SETTINGS":
-                if self.settings_panel.list_ctrl and focused != self.settings_panel.list_ctrl:
-                    self.settings_panel.list_ctrl.SetFocus()
-                handled = self.settings_panel.handle_key_event(
-                    key_code=code,
-                    ctrl=ctrl,
-                    alt=alt,
-                    shift=shift,
-                )
-                if handled:
+                if isinstance(focused, (wx.Button, wx.CheckBox, wx.Choice, wx.TextCtrl)) and code != wx.WXK_ESCAPE:
+                    event.Skip(); return
+                if code == wx.WXK_TAB and not ctrl and not alt and focused == self.settings_panel.list_ctrl:
+                    event.Skip(); return
+                if not alt and self.settings_panel.list_ctrl and focused in (self, self.notebook, self.settings_panel):
+                    safe_focus(self.settings_panel.list_ctrl)
+                if self.settings_panel.handle_key_event(key_code=code, ctrl=ctrl, alt=alt, shift=shift, is_repeat=is_repeat):
                     return
 
-            # Transporte global (`Space` / `Ctrl+Space`) nos painéis de áudio (MIXER / VST_RACK),
-            # excluindo SCRIPT e SETTINGS (onde Espaço cicla opções, Regra 9)
-            if code == wx.WXK_SPACE and self.controller.active_panel not in ("SCRIPT", "SETTINGS"):
-                if self.controller.is_currently_playing():
-                    self.controller.pause_playback()
-                else:
-                    self.controller.start_playback(mode="CONTINUOUS" if ctrl else "LINE_ONLY")
-                return
+            # Transporte global (`Space` / `Ctrl+Space`) em MIXER/VST_RACK, sem capturar sobre botões/caixas internas.
+            if code == wx.WXK_SPACE and not alt and self.controller.active_panel not in ("SCRIPT", "SETTINGS") and not isinstance(focused, (wx.Button, wx.CheckBox, wx.Choice, wx.TextCtrl)):
+                self.script_panel.trigger_contextual_space_playback(loop=shift, ctrl=ctrl); return
 
         event.Skip()
 
@@ -706,10 +688,10 @@ class EchosphereMainFrame(wx.Frame):
         try:
             if self.timer.IsRunning():
                 self.timer.Stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Erro ao parar timer no fechamento: %s", exc)
         try:
             self.controller.state.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Erro ao fechar AppState: %s", exc)
         event.Skip()

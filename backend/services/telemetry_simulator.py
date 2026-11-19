@@ -70,7 +70,7 @@ class TelemetrySimulator:
                         anomalies.append(f"Tecla '{key}' não tratada (<100ms sem resposta)")
                         all_anomalies.append(anomalies[-1])
                         self._record_anomaly(anomalies[-1], panel, project, step, idx, key=key)
-                elif k_lower in ("ctrl+backspace", "control+backspace", "shift+delete", "shift+del", "delete", "backspace"):
+                elif k_lower in ("ctrl+backspace", "control+backspace", "ctrl+delete", "control+delete", "shift+delete", "shift+del", "delete", "backspace"):
                     _, spoken, sel_l_anc, sel_l_foc = TelemetrySimulatorCmds.handle_deletions(k_lower, project, audio_engine, app_state, panel, sel_l_anc, sel_l_foc)
                 elif k_lower in ("f12",):
                     note = str(step.get("note", "Marcador de simulação"))
@@ -85,12 +85,18 @@ class TelemetrySimulator:
                 elif k_lower in ("home", "end", "ctrl+home", "control+home", "ctrl+end", "control+end", "shift+home", "shift+end", "ctrl+shift+home", "control+shift+home", "ctrl+shift+end", "control+shift+end"):
                     spoken, sel_l_anc, sel_l_foc, sel_w_anc, sel_w_foc, sel_w_lid = self._handle_home_end(k_lower, step, project, sel_l_anc, sel_l_foc, sel_w_anc, sel_w_foc, sel_w_lid)
                 elif k_lower in ("escape", "esc"):
-                    spoken, current_focus = self._handle_escape(current_focus, project)
+                    spoken, current_focus, panel = self._handle_escape(current_focus, project, panel)
                     sel_w_anc, sel_w_foc, sel_l_anc, sel_l_foc = None, None, None, None
                 elif k_lower.startswith("shift+arrow") or k_lower in ("shift+right", "shift+left", "shift+down", "shift+up"):
                     _, spoken, sel_l_anc, sel_l_foc, sel_w_anc, sel_w_foc, sel_w_lid = TelemetrySimulatorCmds.handle_shift_arrows(
                         k_lower, audio_engine, project, sel_l_anc, sel_l_foc, sel_w_anc, sel_w_foc, sel_w_lid
                     )
+                elif k_lower in ("a", "ctrl+a", "control+a", "shift+a") and panel == "VST_RACK":
+                    if k_lower == "shift+a":
+                        spoken = "Próximo plugin inserido na cadeia VST."
+                    else:
+                        current_focus = "cycle-dropdown-search-input"
+                        spoken = "Inserir Plugin do Catálogo aberto. Digite para filtrar ou Enter para inserir."
                 elif k_lower in ("a", "shift+a"):
                     spoken = self._handle_chorus_align(k_lower, panel, audio_engine, project, app_state)
                 elif k_lower in ("ctrl+a", "control+a"):
@@ -101,6 +107,9 @@ class TelemetrySimulator:
                 elif k_lower in ("h",):
                     current_focus = "script-timeline-focus-zone"
                     spoken = TelemetrySimulatorCmds.inspect_line_info(audio_engine, project)
+                elif k_lower in ("insert", "shift+insert") and panel == "VST_RACK":
+                    current_focus = "cycle-dropdown-search-input"
+                    spoken = "Inserir Plugin do Catálogo aberto. Digite para filtrar ou Enter para inserir."
                 elif k_lower in ("insert", "shift+insert"):
                     current_focus = "insert-lines-textarea"
                     line = audio_engine.find_line_by_id(project, project.selected_line_id)[1] if (audio_engine and project and getattr(project, "selected_line_id", None)) else None
@@ -143,15 +152,17 @@ class TelemetrySimulator:
     def _record_anomaly(self, msg: str, panel: str, project: Any, step: Dict[str, Any], idx: int, key: Optional[str] = None) -> None:
         self.record_callback({"category": "ANOMALY", "source": "SIMULATOR", "active_panel": panel, "key_combo": key, "cursor_ms": getattr(project, "cursor_ms", 0) if project else 0, "summary": f"ALERTA DE ANOMALIA: {msg}", "details": {"step": step, "step_index": idx}}, True)
 
-    def _handle_escape(self, current_focus: str, project: Any) -> Tuple[str, str]:
+    def _handle_escape(self, current_focus: str, project: Any, panel: str = "SCRIPT") -> Tuple[str, str, str]:
         if current_focus == "voice-profile-search-input":
-            return "Construtor de Perfil de Voz fechado. De volta ao campo de Prompt do Voice Design.", "voice-design-prompt-input"
+            return "Construtor de Perfil de Voz fechado. De volta ao campo de Prompt do Voice Design.", "voice-design-prompt-input", panel
+        if panel == "VST_RACK" and current_focus != "cycle-dropdown-search-input":
+            return "De volta ao Roteiro Vivo.", "script-timeline-focus-zone", "SCRIPT"
         if current_focus in ("insert-lines-textarea", "cycle-dropdown-search-input", "cmd-palette-input"):
-            current_focus = "script-timeline-focus-zone"
+            current_focus = "vst-rack-focus-zone" if panel == "VST_RACK" else "script-timeline-focus-zone"
         had_sel = bool(project and getattr(project, "selection_start_ms", None) is not None and getattr(project, "selection_end_ms", None) is not None)
         if project is not None:
             project.selection_start_ms, project.selection_end_ms = None, None
-        return ("Seleção removida." if had_sel else "Nenhuma seleção ativa."), current_focus
+        return ("Seleção removida." if had_sel else "Nenhuma seleção ativa."), current_focus, panel
 
     def _handle_chorus_align(self, k_lower: str, panel: str, audio_engine: Any, project: Any, app_state: Any) -> str:
         if panel == "SCRIPT" and audio_engine and project and getattr(project, "selected_line_id", None):

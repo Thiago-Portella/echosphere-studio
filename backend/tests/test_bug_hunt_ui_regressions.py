@@ -6,13 +6,18 @@ from __future__ import annotations
 import copy
 import sys
 import time
+from pathlib import Path
 from typing import Any, List
+import numpy as np
 import pytest
+import soundfile as sf
 import wx
 
 import backend.main as bm
-from backend.models.project import ProjectModel, StemLayer
+from backend.models.project import AnchoredEvent, ProjectModel, Scene, StemLayer
 from ui_wx.controller import StudioController
+from ui_wx.dialogs.add_sfx_file_dialog import AddSfxFileDialog
+from ui_wx.focus_guard import wx_keycode_to_name
 from ui_wx.dialogs.command_palette_dialog import CommandPaletteDialog
 from ui_wx.dialogs.cycle_dropdown_dialog import CycleDropdownDialog, CycleDropdownItem
 from ui_wx.dialogs.ducking_config_dialog import DuckingConfigDialog
@@ -153,7 +158,7 @@ def test_bug12b_voice_regen_dialog_origin_control_tab_and_telemetry(studio_env, 
         k_evt = wx.KeyEvent(wx.wxEVT_CHAR_HOOK)
         k_evt.SetKeyCode(wx.WXK_DOWN)
         dlg._on_char_hook(k_evt)
-        assert wx.WXK_DOWN in recorded
+        assert recorded == []
 
         scheduled.clear()
         dlg._cancel()
@@ -241,3 +246,89 @@ def test_bug12d_dialogs_tolerate_destroyed_origin_and_fast_teardown(studio_env, 
     finally:
         sys.excepthook = orig_hook
     assert timer_errors == [] and dead_focus_calls == []
+
+
+def test_bug_hunt_session_20261118_fixes(studio_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressões da sessão 20261118_135546: sugestão MUSIC, filtro [tag], fallback API, Esc/Backspace, telemetria e fast window."""
+    frame, ctrl = studio_env
+    wav_music = tmp_path / "music_electric_piano_piano_153.9s_dry.wav"
+    sf.write(str(wav_music), np.zeros((4410, 2), dtype=np.float32), 44100)
+    dlg_add = AddSfxFileDialog(frame, ctrl, origin_control=frame, initial_file_path=str(wav_music))
+    assert dlg_add.LAYER_OPTIONS[dlg_add.choice_layer.GetSelection()][0] == StemLayer.MUSIC
+    assert dlg_add.ENTRY_MODES[dlg_add.choice_mode.GetSelection()][0] == "OVERLAP"
+    dlg_add.Destroy()
+
+    sc = Scene.model_validate({
+        "id": "sc-tag", "title": "Cena",
+        "lines": [{"id": "ln-tag", "speaker": "NARRADOR", "text": "[thoughtful] Ola mundo.", "start_ms": 0, "end_ms": 1200, "words": [{"id": "w0", "text": "[thoughtful]", "start_ms": 0, "end_ms": 200}, {"id": "w1", "text": "Ola", "start_ms": 200, "end_ms": 700}, {"id": "w2", "text": "mundo.", "start_ms": 700, "end_ms": 1200}]}],
+        "scene_events": [{"id": "ev-tag", "name": "Sino", "layer": "SFX", "asset_path": "a.wav", "anchor_word_id": "w0"}],
+    })
+    assert [w.text for w in sc.lines[0].words] == ["Ola", "mundo."]
+    assert sc.scene_events[0].anchor_word_id == "w1"
+
+    el = bm.state.elevenlabs
+    monkeypatch.setattr(el, "_api_key", "sk_fake_configured_key_for_test")
+    monkeypatch.setattr(el, "_cached_subscription_info", None)
+    status = el.get_subscription_and_cost_status(ctrl.project, fetch_live=False)
+    assert "Sem Chave API" not in status["subscription"]["tier"] and status["api_key_configured"] is True
+
+    frame.switch_to_panel("MIXER", announce=False)
+    ev_esc = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+    ev_esc.SetKeyCode(wx.WXK_ESCAPE)
+    frame.mixer_panel._on_key_down(ev_esc)
+    assert frame.controller.active_panel == "SCRIPT"
+
+    frame.switch_to_panel("SETTINGS", announce=False)
+    assert frame.settings_panel.handle_key_event(wx.WXK_ESCAPE) is True
+    assert frame.controller.active_panel == "SCRIPT"
+
+    removed: List[bool] = []
+    monkeypatch.setattr(frame.vst_panel, "remove_current_plugin", lambda: removed.append(True))
+    ev_back = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+    ev_back.SetKeyCode(wx.WXK_BACK)
+    frame.vst_panel._on_key_down(ev_back)
+    assert removed == []
+    ev_del = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+    ev_del.SetKeyCode(wx.WXK_DELETE)
+    frame.vst_panel._on_key_down(ev_del)
+    assert removed == [True]
+
+    assert wx_keycode_to_name(430) == ""
+    calls_focus: List[str] = []
+    monkeypatch.setattr(ctrl.state.telemetry, "record_event", lambda p: calls_focus.append(f"{p.get('category')}:{p.get('active_element_id') or p.get('summary')}"))
+    ctrl.record_focus_change("el-a", "SCRIPT")
+    ctrl.record_focus_change("el-a", "SCRIPT")
+    ctrl.record_focus_change("el-b", "SCRIPT")
+    ctrl.record_key_press(430, 430)
+    ctrl.record_key_press("S", "S", ctrl=True)
+    ctrl.record_key_press("S", "S", ctrl=True)
+    saved_before = [c for c in calls_focus if c.startswith("PROJECT_SAVED:")]
+    assert [c for c in calls_focus if c.startswith("FOCUS_CHANGE:")] == ["FOCUS_CHANGE:el-a", "FOCUS_CHANGE:el-b"]
+    assert len([c for c in calls_focus if c.startswith("KEY_PRESS:")]) == 1
+
+    monkeypatch.setattr(bm, "api_save_project", lambda req: (bm.state.telemetry.record_event({"category": "PROJECT_SAVED", "summary": "ok"}), {"ok": True})[1])
+    ctrl.save_project()
+    assert len([c for c in calls_focus if c.startswith("PROJECT_SAVED:")]) - len(saved_before) == 1
+
+    frame.switch_to_panel("MIXER", announce=False)
+    nb_calls: List[int] = []
+    monkeypatch.setattr(frame.notebook, "ChangeSelection", lambda i: nb_calls.append(i))
+    frame.switch_to_panel("MIXER", announce=False)
+    assert nb_calls == []
+
+    fast = bm.state.audio_engine._render_fast_window(bm.state.project, 0, 1200)
+    assert fast.ndim == 2 and fast.shape[1] == 2 and fast.shape[0] > 0
+
+    from main_wx import EchosphereWxApp
+    app = EchosphereWxApp.__new__(EchosphereWxApp)
+    app.controller = ctrl
+    dlg_t = NewProjectDialog(frame, ctrl, origin_control=frame)
+    kh = wx.KeyEvent(wx.wxEVT_CHAR_HOOK)
+    kh.SetKeyCode(wx.WXK_F12)
+    target_ctrl = dlg_t.FindWindowById(wx.ID_CANCEL) or dlg_t
+    kh.SetEventObject(target_ctrl)
+    monkeypatch.setattr(wx.Window, "FindFocus", staticmethod(lambda: target_ctrl))
+    calls_focus.clear()
+    app.FilterEvent(kh)
+    dlg_t.Destroy()
+    assert any(c.startswith("KEY_PRESS:") for c in calls_focus)

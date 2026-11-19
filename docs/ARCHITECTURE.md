@@ -29,6 +29,7 @@ flowchart TD
 | Painel 1: Roteiro Vivo | `ui_wx/panels/script_panel.py` | `controller` | Navegação contínua entre cenas, seleção em 2 níveis e atalhos de direção |
 | Painel 2: Mixer de 4 Camadas | `ui_wx/panels/mixer_panel.py` | `controller` | Controles de ganho, pan, Mute (`M`), Solo (`S`) e Auto-Ducking (`D`) |
 | Painel 3: Rack de Plugins VST/DSP | `ui_wx/panels/vst_rack_panel.py` | `controller` | Gestão de cadeia de 60 plugins em 5 abas semânticas (inclusive eventos `EVENT`) |
+| Resolvedor de Alvos e Menu do Rack VST | `ui_wx/panels/vst_rack_targets.py` | `controller` | Resolução hierárquica de alvos com contagem de plugins ativos e busca de camada herdada |
 | Painel 4: Configurações e Diagnóstico | `ui_wx/panels/settings_panel.py` | `controller` | Ajuste de dispositivos, auto-save, chave ElevenLabs e restauração de snapshots |
 | Diálogo Adicionar Efeito Sonoro Direto (`A`/`Insert`) | `ui_wx/dialogs/add_sfx_file_dialog.py` | `controller` | Seleciona áudio direto do disco ou stem integrado, com audition e ancoragem |
 | Diálogo da Paleta de Comandos (`/`) | `ui_wx/dialogs/command_palette_dialog.py` | `controller` | Execução de comandos naturais com restauração de foco após `30ms` |
@@ -44,10 +45,12 @@ flowchart TD
 | Diálogo de Perfil de Voz (`F6` / `Ctrl+P`) | `ui_wx/dialogs/voice_profile_dialog.py` | `controller` | 14 atributos vocais com listas de parada única de `Tab` (`wx.CheckListBox`) |
 | Diálogo de Faixas e Camadas de Voz (`Shift+L`) | `ui_wx/dialogs/voice_tracks_dialog.py` | `controller` | Gestão de takes alternativos e camadas em coro com micro-preview |
 | Servidor FastAPI e Estado Central (`AppState`) | `backend/main.py` | `controller` | Endpoints HTTP/WebSocket e orquestração em memória com Undo/Redo persistente |
-| Fonte Única de Versão SemVer | `backend/version.py` | `value` | Define `APP_VERSION`, `BUILD_DATE` e resolução de diretórios do executável |
+| Fonte Única de Versão SemVer | `backend/version.py` | `adapter` | Define `APP_VERSION`, `BUILD_DATE` e resolução de diretórios do executável |
 | Entidades e Valores do Projeto | `backend/models/project.py` | `entity` | Invariantes de `ProjectModel`, `Scene`, `DialogueLine`, `VoiceTrack` e `AnchoredEvent` |
 | Motor de Áudio e Stream Persistente | `backend/engine/audio_engine.py` | `service` | Mixagem float32 em memória, cache RAM de WAVs e stream PortAudio sem reabertura |
 | Filtros Biquad e Envelopes DSP | `backend/engine/biquad_envelope_dsp.py` | `policy` | Filtros IIR biquad e cálculos puros de envelope de ganho |
+| Política de Alinhamento Contínuo de Coro | `backend/engine/chorus_alignment_policy.py` | `policy` | Busca de vale silencioso entre frases e WSOLA contínuo sem cortes intra-frase |
+| Política de Agrupamento Fonológico de Coro | `backend/engine/chorus_grouping_policy.py` | `policy` | Segmentação por pontuação/pausas reais e detecção de ataques e vales entre faixas |
 | Analisador Acústico e Zero-Crossing | `backend/engine/dsp_analyzer.py` | `policy` | Detecção pura de sync point, LUFS, picos e cruzamento por zero |
 | Política Pura de Formatação de Legendas | `backend/engine/subtitle_formatter_policy.py` | `policy` | Geração pura de legendas SRT, WebVTT e roteiro TXT sincronizado |
 | Serviço de Exportação de Áudio | `backend/engine/export_service.py` | `service` | Orquestra renderização final estéreo e stems com normalização LUFS |
@@ -56,6 +59,7 @@ flowchart TD
 | Cache de Mixagem por Cena | `backend/engine/scene_mix_cache.py` | `service` | Invalidação determinística de buffers de cena pré-renderizados |
 | Pintor Acústico Espacial | `backend/engine/spatial_painter.py` | `policy` | Presets binaurais, filtragem de oclusão e automação de pan |
 | Host de 60 Plugins DSP/VST | `backend/engine/vst_host.py` | `service` | Catálogo local em `assets/plugins/` e processamento float32 sem `NaN`/`Inf` |
+| Catálogo de Presets de Fábrica de Cadeias FX | `backend/engine/fx_chain_presets_catalog.py` | `value` | Define os presets de fábrica de cadeias de efeitos combinando plugins nativos, GVST, ReaPlugs e Nyquist |
 | Ponte Nativa para Plugins VST2 | `backend/engine/vst2_native_bridge.py` | `adapter` | Carregamento de DLLs VST2 e chamadas de despacho em float32 |
 | Alinhador Forçado Acústico | `backend/services/acoustic_forced_aligner.py` | `service` | Alinhamento fino de sílabas e fonemas com áudios de referência |
 | Cofre Seguro de Credenciais DPAPI | `backend/services/dpapi_vault.py` | `adapter` | Criptografia DPAPI e persistência segura em banco SQLite |
@@ -99,3 +103,36 @@ flowchart TD
 | Serviço de Alinhamento Whisper | `backend/services/whisper_service.py` | `adapter` | Alinhamento forçado local para gravações de microfone e arquivos importados |
 | Instrumento de Voo Único | `tools/dev.py` | `controller` | Executa `doctor`, `build --if-stale` e `check` (governança + suíte completa de testes) |
 | Empacotador do Executável Único | `build_exe.py` | `controller` | Incrementa SemVer e compila `EchosphereStudio.exe` via PyInstaller |
+| Política Pura de Loop Contínuo e Crossfade | `backend/engine/loop_crossfade_policy.py` | `policy` | Crossfade equal-power cosseno/seno sem cliques e auto-crossfade na mesma camada |
+| Serviço de Área de Transferência de SFX | `backend/services/sfx_clipboard_service.py` | `service` | Cópia/colagem de eventos ancorados com VSTs e importação para `assets/sfx_imported/` |
+| Adaptador de Área de Transferência e Saída Multi-Fundo | `ui_wx/clipboard_sfx_helper.py` | `adapter` | Integração `Ctrl+C`/`Ctrl+V`/`Ctrl+Shift+V`/`Ctrl+Shift+C` e seletor `Alt+E` em wxPython |
+| Tópicos Práticos "Como Fazer" do Manual | `ui_wx/manual_topics_howto.py` | `value` | Catálogo imutável de categorias e primeiras receitas passo a passo do manual |
+| Receitas Complementares do Manual | `ui_wx/manual_topics_extra.py` | `value` | Catálogo imutável complementar de fluxos de trabalho passo a passo |
+| Referência de Atalhos e Paleta do Manual | `ui_wx/manual_topics_panels.py` | `value` | Catálogo imutável de atalhos por painel e comandos naturais da paleta `/` |
+| Política de Busca do Manual Interativo | `ui_wx/manual_catalog_policy.py` | `policy` | Normalização `NFKD`, busca ranqueada pura e formatação acessível para NVDA |
+| Diálogo do Manual Interativo (`Shift+F1`) | `ui_wx/dialogs/user_manual_dialog.py` | `controller` | Consulta pesquisável no estúdio com leitura completa e cópia de comandos |
+| Política de Empilhamento de Pintura Acústica | `backend/engine/spatial_stack_policy.py` | `policy` | Empilhamento de presets espaciais como plugin nativo `native.acoustic_painter` na `fx_chain` |
+| Política de Automação Elástica por Palavra | `backend/engine/elastic_automation_policy.py` | `policy` | Curvas S-Curve/Linear de ganho, pan e Biquad LPF/HPF ancoradas em `word_id` |
+| Política de Higiene Híbrida de Diálogo | `backend/engine/dialogue_hygiene_policy.py` | `policy` | Atenuação não-destrutiva de respirações, de-click e costura contínua de Room Tone |
+| Política de Capítulos e BWF Broadcast | `backend/engine/broadcast_chapter_policy.py` | `policy` | Geração pura de chunks RIFF `bext`/`cue`, frames `ID3v2 CHAP` e tags FLAC |
+| Serviço Profissional de Estúdio | `backend/services/studio_pro_service.py` | `service` | Orquestração de keyframes de automação, higiene vocal, metadados e empacotamento BWF |
+| Diálogo de Automação Elástica (`W`) | `ui_wx/dialogs/automation_keyframe_dialog.py` | `controller` | Editor de keyframes ancorados em palavras com pré-escuta silenciosa `±2s` (`P`) |
+| Diálogo de Ficha Técnica e Capítulos (`Alt+M`) | `ui_wx/dialogs/publication_metadata_dialog.py` | `controller` | Edição de autor, diretor, série, episódio, higiene padrão e resumo de capítulos |
+| Política Pura de Convolução Acústica por Cena | `backend/engine/scene_convolution_policy.py` | `policy` | Geração determinística de IRs por ambiente, convolução e atenuação por distância |
+| Política Pura de Edição Cirúrgica de SFX | `backend/engine/sfx_surgical_dsp_policy.py` | `policy` | Corte não-destrutivo, afinação, velocidade, reverso, curvas de fade e sidechain |
+| Política Pura de Direção Vocal e Nivelamento | `backend/engine/dialogue_leveler_policy.py` | `policy` | Léxico fonético, Auto-Level dramático, micro-pausa interna e comping de takes |
+| Política Pura de Canal Master e Inspetor | `backend/engine/mix_anomaly_inspector_policy.py` | `policy` | Estágio Master com modo mono e varredura de anomalias acústicas e pré-voo |
+| Serviço Orquestrador Profissional do Estúdio | `backend/services/workstation_pro_service.py` | `service` | Master Bus, inspetor, pré-voo, nivelamento, micro-pausa, comping e comparação A/B |
+| Serviço de Pacotes Portáteis e Bíblia de Elenco | `backend/services/echopack_archive_service.py` | `service` | Empacotamento autônomo `.echopack` e importação de elenco entre episódios |
+| Adaptador de Ações Profissionais da Janela Principal | `ui_wx/studio_pro_actions.py` | `adapter` | Fluxos de Pré-Voo, anomalias no Mixer, histórico Undo, Bíblia e `.echopack` |
+| Editor Cirúrgico de Efeito Sonoro (`E` / `F2`) | `ui_wx/dialogs/sfx_surgical_dialog.py` | `controller` | Edição de Trim, Sync Point, Pitch, velocidade, reverso, curva e sidechain |
+| Diálogos de Pré-Voo, Anomalias e Direção Expressiva | `ui_wx/dialogs/studio_diagnostics_dialogs.py` | `controller` | Lista saltável de anomalias/pré-voo (`F9`/`Shift+H`) e direção/léxico (`Alt+V`) |
+| Política Pura de Limiter True-Peak em Blocos | `backend/engine/true_peak_limiter_policy.py` | `policy` | Coerção estéreo `(N, 2)` finita, medição True-Peak 4x e limiter com lookahead sem OOM |
+| Política Pura de Fallbacks DSP de Plugins | `backend/engine/vst_dsp_fallbacks_policy.py` | `policy` | Processamento multibanda LR4, phase vocoder, janela Hanning, crossover e normalização mono |
+| Serviço de Renderização por Cena e Barramentos | `backend/engine/scene_bus_render_service.py` | `service` | Renderiza cena local, envio individual de IR por fala, eventos e hierarquia de voz |
+| Política Pura da Paleta de Comandos `/` | `backend/services/command_parser_policy.py` | `policy` | Normalização NFC/NFKD, extração de prefixos, offsets, volume, timing e EQ da paleta |
+| Política Pura de Metadados e IDs de SFX | `backend/services/sfx_metadata_policy.py` | `policy` | Metadados semânticos, ranqueamento em memória e alocação determinística de IDs |
+| Política Pura de Preservação de Âncoras SFX | `backend/services/elevenlabs_anchor_policy.py` | `policy` | Preservação de `anchor_word_id` em palavras repetidas e realocação proporcional |
+| Política Pura de Faixas e Raiz de Coros | `backend/services/elevenlabs_chorus_policy.py` | `policy` | Pareamento de faixas de coro por locutor, escolha de raiz e sincronia de texto |
+| Política Pura de Regeneração de Trecho TTS | `backend/services/elevenlabs_segment_policy.py` | `policy` | Auto-cura de alinhamento de faixas e reconstrução monotônica de tokens regenerados |
+| Política Pura de Linha do Tempo e Undo do Roteiro | `backend/services/script_timeline_policy.py` | `policy` | Recuo seguro de Pre-Roll, realocação de eventos em exclusão e classificação NFKD de Undo |

@@ -8,6 +8,10 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+_API_KEY_PREFIX_RE = re.compile(
+    r"(?<![a-zA-Z0-9])(?:sk[-_]|xi[-_]|AIza)[a-zA-Z0-9_\-]{2,}",
+    re.IGNORECASE,
+)
 _HEX_KEY_CTX_RE = re.compile(
     r"(?i)(/chave\s+|xi-api-key['\":=\s]+|api[_-]?key['\":=\s]+)([a-f0-9]{32})\b"
 )
@@ -30,7 +34,7 @@ def mask_api_key_str(val: str) -> str:
         prefix, tok = m.group(1), m.group(2)
         return f"{prefix}{tok[:4]}...{tok[-4:]}"
 
-    masked = re.sub(r"(?:sk[-_]|xi[-_]|AIza)[a-zA-Z0-9_\-]{2,}", _sub, val, flags=re.IGNORECASE)
+    masked = _API_KEY_PREFIX_RE.sub(_sub, val)
     return _HEX_KEY_CTX_RE.sub(_sub_hex, masked)
 
 
@@ -50,9 +54,9 @@ def sanitize_secrets_in_data(data: Any) -> Any:
             k_lower = str(k).lower()
             if _is_secret_key_name(k_lower):
                 if isinstance(v, str):
-                    v_lower = v.lower()
-                    if any(p in v_lower for p in ("sk-", "sk_", "xi-", "xi_")):
-                        clean[k] = mask_api_key_str(v)
+                    masked_v = mask_api_key_str(v)
+                    if masked_v != v:
+                        clean[k] = masked_v
                     elif len(v) > 8:
                         clean[k] = v[:4] + "..." + v[-4:]
                     else:
@@ -86,6 +90,14 @@ class DiagnosticEvent(BaseModel):
     trace_id: Optional[str] = None
     tts_seq_index: int = 0
     wall_clock_iso: Optional[str] = None
+
+
+def extract_event_spoken_text(evt: "DiagnosticEvent") -> str:
+    """Retorna nvda_spoken_text ou faz fallback para details['spoken_text']."""
+    if (evt.nvda_spoken_text or "").strip():
+        return evt.nvda_spoken_text or ""
+    sp = evt.details.get("spoken_text") if isinstance(evt.details, dict) else None
+    return str(sp) if sp else ""
 
 
 def build_mcp_envelope(

@@ -14,12 +14,14 @@ import math
 from typing import Optional
 import numpy as np
 from scipy import signal
+from scipy.ndimage import maximum_filter1d
+
+from backend.engine.true_peak_limiter_policy import coerce_stereo_f32
 
 
 def _ensure_stereo(audio: np.ndarray) -> tuple[np.ndarray, bool]:
-    if audio.ndim == 1:
-        return np.column_stack([audio, audio]).astype(np.float32), True
-    return audio[:, :2].astype(np.float32), False
+    stereo, orig_ndim, _ = coerce_stereo_f32(audio)
+    return stereo, (orig_ndim == 1)
 
 
 def _restore_shape(stereo: np.ndarray, was_mono: bool) -> np.ndarray:
@@ -71,7 +73,7 @@ def apply_iir_compressor(
     knee_db: float = 3.0,
 ) -> np.ndarray:
     """Compressor dinâmico com detecção de envoltória estéreo linkada e constantes reais de Attack/Release."""
-    if audio.size == 0:
+    if audio is None or np.asarray(audio).size == 0:
         return audio
     stereo, was_mono = _ensure_stereo(audio)
     peak_env = np.maximum(np.max(np.abs(stereo), axis=1), 1e-6)
@@ -105,33 +107,67 @@ def apply_iir_noise_gate(
     reduction_db: float = -18.0,
     attack_ms: float = 4.0,
     release_ms: float = 90.0,
+    hold_ms: float = 35.0,
+    hysteresis_db: float = 3.5,
 ) -> np.ndarray:
-    """Noise Gate suave com envelope assimétrico IIR real para abertura e fechamento."""
-    if audio.size == 0:
+    """Noise Gate vetorizado com histerese, hold, início aberto/suave e envelope IIR assimétrico."""
+    if audio is None or np.asarray(audio).size == 0:
         return audio
     stereo, was_mono = _ensure_stereo(audio)
-    peak_env = np.maximum(np.max(np.abs(stereo), axis=1), 1e-6)
+    n = stereo.shape[0]
+    if n == 0:
+        return _restore_shape(stereo, was_mono)
+    sr_safe = max(8000, int(sr if sr else 44100))
+
+    raw_peak = np.max(np.abs(stereo), axis=1)
+    det_win = max(1, int(round(sr_safe * 0.002))) | 1
+    peak_env = np.maximum(maximum_filter1d(raw_peak, size=det_win, origin=-(det_win // 2), mode="nearest"), 1e-6)
     level_db = 20.0 * np.log10(peak_env)
 
-    max_att_db = min(0.0, float(reduction_db))
-    target_gr_db = np.where(level_db < float(threshold_db), max_att_db, 0.0).astype(np.float32)
+    thresh_open = float(threshold_db)
+    thresh_close = thresh_open - max(0.0, float(hysteresis_db))
+    above_open = level_db >= thresh_open
+    below_close = level_db < thresh_close
 
-    # Coeficientes assimétricos amostra a amostra para ataque (abertura) e liberação (fechamento)
+    # Estado inicial aberto quando sinal na amostra 0 está acima do limiar de fechamento
+    known = above_open | below_close
+    if not bool(known[0]):
+        known[0] = True
+        above_open = above_open.copy()
+        above_open[0] = True
+    idx_known = np.where(known, np.arange(n, dtype=np.int64), 0)
+    gate_open = above_open[np.maximum.accumulate(idx_known)]
+
+    # Hold causal após o sinal cair abaixo do limiar de fechamento
+    hold_samp = max(1, int(round(sr_safe * (max(0.0, float(hold_ms)) / 1000.0)))) | 1
+    if hold_samp > 1:
+        gate_open = maximum_filter1d(
+            gate_open.astype(np.uint8), size=hold_samp, origin=hold_samp // 2, mode="constant", cval=0
+        ).astype(bool)
+
+    max_att_db = min(0.0, float(reduction_db))
+    target_gr_db = np.where(gate_open, 0.0, max_att_db).astype(np.float64)
+
     tau_att = max(0.0001, float(attack_ms) / 1000.0)
     tau_rel = max(0.0010, float(release_ms) / 1000.0)
-    alpha_att = math.exp(-1.0 / (float(sr) * tau_att))
-    alpha_rel = math.exp(-1.0 / (float(sr) * tau_rel))
+    alpha_att = math.exp(-1.0 / (float(sr_safe) * tau_att))
+    alpha_rel = math.exp(-1.0 / (float(sr_safe) * tau_rel))
 
-    n = len(target_gr_db)
-    smooth_gr_db = np.zeros(n, dtype=np.float32)
-    current_gr = float(max_att_db)
-    for i in range(n):
-        tgt = float(target_gr_db[i])
-        # Se tgt > current_gr: ganho está subindo (gate abrindo -> attack)
-        # Se tgt <= current_gr: ganho está descendo (gate fechando -> release)
-        alpha = alpha_att if tgt > current_gr else alpha_rel
-        current_gr = alpha * current_gr + (1.0 - alpha) * tgt
-        smooth_gr_db[i] = current_gr
+    smooth_gr_db = np.empty(n, dtype=np.float64)
+    # Inicia suave/aberto conforme nível da amostra 0 para não cortar o primeiro transiente
+    curr = float(target_gr_db[0]) if not bool(gate_open[0]) else 0.0
+    if bool(gate_open[0]):
+        curr = 0.0
+    changes = np.flatnonzero(target_gr_db[1:] != target_gr_db[:-1]) + 1
+    bounds = np.concatenate(([0], changes, [n]))
+    for b0, b1 in zip(bounds[:-1], bounds[1:]):
+        tgt = float(target_gr_db[b0])
+        span = int(b1 - b0)
+        alpha = alpha_att if tgt > curr else alpha_rel
+        pows = alpha ** np.arange(1, span + 1, dtype=np.float64)
+        seg = tgt + (curr - tgt) * pows
+        smooth_gr_db[b0:b1] = seg
+        curr = float(seg[-1])
 
     gain_lin = (10.0 ** (np.clip(smooth_gr_db, -60.0, 0.0) / 20.0)).astype(np.float32)
     return _restore_shape(stereo * gain_lin[:, None], was_mono)
@@ -145,7 +181,7 @@ def apply_peaking_biquad(
     q: float = 1.0,
 ) -> np.ndarray:
     """Filtro Peaking EQ paramétrico real (Audio EQ Cookbook) em float32."""
-    if audio.size == 0 or abs(gain_db) < 0.05:
+    if audio is None or np.asarray(audio).size == 0 or abs(gain_db) < 0.05:
         return audio
     stereo, was_mono = _ensure_stereo(audio)
     f0 = max(20.0, min(float(sr) * 0.45, float(freq_hz)))
@@ -175,7 +211,7 @@ def apply_dynamic_pan_trajectory(
     gain_db: float = 0.0,
 ) -> np.ndarray:
     """Aplica ganho e interpolação de Pan Estéreo (`pan_start -> pan_end`) com lei de potência constante."""
-    if audio.size == 0:
+    if audio is None or np.asarray(audio).size == 0:
         return audio
     stereo, was_mono = _ensure_stereo(audio)
     n = stereo.shape[0]
@@ -185,14 +221,14 @@ def apply_dynamic_pan_trajectory(
 
     if abs(p1 - p0) < 1e-4 or n <= 1:
         angle = (p0 + 1.0) * (math.pi / 4.0)
-        w_l = math.cos(angle) * math.sqrt(2.0) * gain_lin
-        w_r = math.sin(angle) * math.sqrt(2.0) * gain_lin
+        w_l = math.cos(angle) * gain_lin
+        w_r = math.sin(angle) * gain_lin
         out = np.column_stack([stereo[:, 0] * w_l, stereo[:, 1] * w_r]).astype(np.float32)
         return _restore_shape(out, was_mono)
 
     pan_curve = np.linspace(p0, p1, n, dtype=np.float32)
     angles = (pan_curve + 1.0) * (math.pi / 4.0)
-    scale = math.sqrt(2.0) * gain_lin
+    scale = gain_lin
     w_l_arr = (np.cos(angles) * scale).astype(np.float32)
     w_r_arr = (np.sin(angles) * scale).astype(np.float32)
     out = np.column_stack([stereo[:, 0] * w_l_arr, stereo[:, 1] * w_r_arr]).astype(np.float32)

@@ -446,32 +446,33 @@ def test_script_panel_alt_e_exit_anchor_point(studio_env) -> None:
     cur_sc = script_panel.current_scene
     assert cur_sc is not None
 
-    # Garante um evento de música ou ambiência na cena
-    if not any(e.layer in (StemLayer.MUSIC, StemLayer.AMBIENCE) for e in getattr(cur_sc, "scene_events", [])):
-        cur_sc.scene_events.append(
-            bm.AnchoredEvent(
-                id="test-ambience-exit-1",
-                name="Chuva Contínua",
-                sfx_id="rain-1",
-                asset_path="assets/sfx_library/test.wav",
-                layer=StemLayer.AMBIENCE,
-                gain_db=-18.0,
-            )
+    orig_events = list(getattr(cur_sc, "scene_events", []))
+    cur_sc.scene_events = [
+        bm.AnchoredEvent(
+            id="test-ambience-exit-1",
+            name="Chuva Contínua",
+            sfx_id="rain-1",
+            asset_path="assets/sfx_library/test.wav",
+            layer=StemLayer.AMBIENCE,
+            gain_db=-18.0,
         )
+    ]
+    try:
+        # Aciona Alt+E para definir o ponto de saída no cursor atual
+        handled = script_panel.handle_key_event(key_code=ord("E"), alt=True, ctrl=False, shift=False)
+        assert handled is True
 
-    # Aciona Alt+E para definir o ponto de saída no cursor atual
-    handled = script_panel.handle_key_event(key_code=ord("E"), alt=True, ctrl=False, shift=False)
-    assert handled is True
+        # Verifica se o evento alvo recebeu o end_anchor_word_id
+        target_ev = cur_sc.scene_events[0]
+        cur_word = script_panel.current_word
+        expected_word_id = cur_word.id if cur_word else script_panel.current_line.id
+        assert target_ev.end_anchor_word_id == expected_word_id
 
-    # Verifica se o evento alvo recebeu o end_anchor_word_id
-    target_ev = next(e for e in reversed(cur_sc.scene_events) if e.layer in (StemLayer.MUSIC, StemLayer.AMBIENCE))
-    cur_word = script_panel.current_word
-    expected_word_id = cur_word.id if cur_word else script_panel.current_line.id
-    assert target_ev.end_anchor_word_id == expected_word_id
-
-    # Acionar Alt+E novamente no mesmo ponto remove o ponto de saída (toggle)
-    script_panel.handle_key_event(key_code=ord("E"), alt=True, ctrl=False, shift=False)
-    assert target_ev.end_anchor_word_id is None
+        # Acionar Alt+E novamente no mesmo ponto remove o ponto de saída (toggle)
+        script_panel.handle_key_event(key_code=ord("E"), alt=True, ctrl=False, shift=False)
+        assert target_ev.end_anchor_word_id is None
+    finally:
+        cur_sc.scene_events = orig_events
 
 
 # ==============================================================================
@@ -522,8 +523,12 @@ def test_script_panel_vst_shortcuts_ctrl_alt_v_and_f(studio_env) -> None:
     cur_line = script_panel.current_line
     assert cur_line is not None
 
-    # Ctrl+Alt+V foca o Rack VST no personagem da fala atual
-    handled_v = script_panel.handle_key_event(key_code=ord("V"), ctrl=True, alt=True)
+    # Atalhos duplicados antigos (Ctrl+Alt+V / Ctrl+Alt+F) foram removidos na Spec 0012
+    assert script_panel.handle_key_event(key_code=ord("V"), ctrl=True, alt=True) is False
+    assert script_panel.handle_key_event(key_code=ord("F"), ctrl=True, alt=True) is False
+
+    # Shift+S foca o Rack VST no personagem da fala atual
+    handled_v = script_panel.handle_key_event(key_code=ord("S"), shift=True)
     assert handled_v is True
     assert ctrl.active_panel == "VST_RACK"
     assert frame.vst_panel.current_target.target_type == "CHARACTER"
@@ -532,8 +537,8 @@ def test_script_panel_vst_shortcuts_ctrl_alt_v_and_f(studio_env) -> None:
     # Retorna ao Roteiro Vivo
     frame.switch_to_panel("SCRIPT", announce=False)
 
-    # Ctrl+Alt+F foca o Rack VST exclusivamente na fala atual
-    handled_f = script_panel.handle_key_event(key_code=ord("F"), ctrl=True, alt=True)
+    # S foca o Rack VST exclusivamente na fala atual
+    handled_f = script_panel.handle_key_event(key_code=ord("S"))
     assert handled_f is True
     assert ctrl.active_panel == "VST_RACK"
     assert frame.vst_panel.current_target.target_type == "LINE"
@@ -627,3 +632,76 @@ def test_main_frame_ctrl_e_export_shortcut(studio_env) -> None:
         assert len(opened_export) == 1
     finally:
         frame.open_export_dialog = orig_open
+
+
+# ==============================================================================
+# 10. TESTE DE REGRESSÃO: FOCO NOS EXEMPLOS DE CRIAÇÃO DE VOZ (VOICE DESIGN)
+# ==============================================================================
+
+def test_voice_design_keeps_focus_on_examples_and_blocks_script_leak(studio_env) -> None:
+    from ui_wx.dialogs.voice_catalog_dialog import VoiceCatalogDialog
+
+    frame, ctrl = studio_env
+    script_panel = frame.script_panel
+    orig_line_idx = script_panel.line_idx
+
+    dlg = VoiceCatalogDialog(
+        parent=frame,
+        controller=ctrl,
+        target_speaker="NARRADOR",
+        initial_tab="DESIGN",
+    )
+    try:
+        dlg.Show()
+        wx.YieldIfNeeded()
+
+        # 1. Garante que a janela principal reconhece o diálogo aberto e bloqueia roubo de foco
+        assert frame._is_focus_in_modal_dialog(None, None) is True
+        arrow_leak = wx.KeyEvent(wx.wxEVT_CHAR_HOOK)
+        arrow_leak.SetKeyCode(wx.WXK_DOWN)
+        frame._on_char_hook(arrow_leak)
+        assert script_panel.line_idx == orig_line_idx
+
+        # 2. Preenche descrição e aciona Enter para gerar 3 exemplos
+        dlg.design_prompt_input.SetValue("Voz masculina grave, expressiva e natural para narração dramática.")
+        enter_evt = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+        enter_evt.SetKeyCode(wx.WXK_RETURN)
+        dlg._on_design_key_down(enter_evt)
+        wx.MilliSleep(50)
+        wx.YieldIfNeeded()
+
+        assert dlg.IsShown() is True
+        assert len(dlg.design_takes) == 3
+        assert dlg.design_takes_list.GetItemCount() == 3
+        assert ctrl.active_panel == "VOICE_DESIGN"
+        assert ctrl.active_element_id == "voice-design-takes-list"
+
+        # 3. Também valida EVT_TEXT_ENTER no campo de amostra sem fechar o diálogo
+        cmd_enter = wx.CommandEvent(wx.wxEVT_TEXT_ENTER, dlg.design_sample_input.GetId())
+        dlg.design_sample_input.GetEventHandler().ProcessEvent(cmd_enter)
+        wx.YieldIfNeeded()
+        assert dlg.IsShown() is True
+        assert len(dlg.design_takes) == 3
+        assert ctrl.active_panel == "VOICE_DESIGN"
+        assert ctrl.active_element_id == "voice-design-takes-list"
+
+        # 4. Navega pelos exemplos e aciona Espaço sem mover o cursor do Roteiro Vivo
+        dn_evt = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+        dn_evt.SetKeyCode(wx.WXK_DOWN)
+        dlg._on_design_takes_key_down(dn_evt)
+        assert dlg.design_selected_take_idx == 1
+
+        up_evt = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+        up_evt.SetKeyCode(wx.WXK_UP)
+        dlg._on_design_takes_key_down(up_evt)
+        assert dlg.design_selected_take_idx == 0
+
+        sp_evt = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+        sp_evt.SetKeyCode(wx.WXK_SPACE)
+        dlg._on_design_takes_key_down(sp_evt)
+        assert script_panel.line_idx == orig_line_idx
+        assert dlg.IsShown() is True
+    finally:
+        dlg.Hide()
+        dlg.Destroy()
+        wx.YieldIfNeeded()

@@ -17,19 +17,23 @@ _ORIG_SHUTIL_COPY2 = shutil.copy2
 _ORIG_PATH_GLOB = Path.glob
 
 
+def _log_hygiene_warn(context: str, exc: Exception) -> None:
+    print(f"[conftest warn] {context}: {exc}", file=sys.stderr)
+
+
 def _tracked_sf_write(file: Any, data: Any, samplerate: int, *args: Any, **kwargs: Any) -> Any:
     try:
         _OWNED_AUDIO_FILES.add(Path(str(file)).name.lower())
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_hygiene_warn("tracked_sf_write", exc)
     return _ORIG_SF_WRITE(file, data, samplerate, *args, **kwargs)
 
 
 def _tracked_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
     try:
         _OWNED_AUDIO_FILES.add(Path(str(dst)).name.lower())
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_hygiene_warn("tracked_copy2", exc)
     return _ORIG_SHUTIL_COPY2(src, dst, *args, **kwargs)
 
 
@@ -102,12 +106,15 @@ from backend.storage import (
 )
 
 state.audio_engine._headless_test_stream_disabled = True
+_ORIG_ELEVENLABS_API_KEY = state.elevenlabs._api_key
+state.elevenlabs._api_key = ""
+state.project.settings.elevenlabs_api_key_configured = False
 if getattr(state.audio_engine, "_stream", None) is not None:
     try:
         state.audio_engine._stream.stop()
         state.audio_engine._stream.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_hygiene_warn("close_audio_stream", exc)
     state.audio_engine._stream = None
 
 PROJECTS_DIR = ROOT_DIR / "projects"
@@ -140,8 +147,11 @@ USER_PROJECT_SNAPSHOTS: Dict[str, Tuple[str, float]] = {
 }
 
 _ORIG_VOICE_FAVORITES_CFG = state.project_service.kv_repo.get_config("voice_favorites_v1", default=None)
+_ORIG_FX_CHAIN_PRESETS = state.project_service.kv_repo.list_user_fx_presets()
+_ORIG_LAST_PROJECT_POINTER: Optional[Dict[str, Any]] = None
 _CLEAN_DEMO_PROJECT_TEMPLATE: Optional[ProjectModel] = None
 _CLEAN_DEMO_JSON: Optional[str] = None
+_HYGIENE_CLEAN_AFTER_TEARDOWN: bool = False
 
 
 def _ensure_clean_demo_template() -> str:
@@ -170,26 +180,32 @@ def restore_user_projects() -> None:
         try:
             proj = ProjectModel.model_validate_json(raw_json)
             repo.save_project(proj, slug=slug, modified_at=orig_mtime)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_hygiene_warn(f"restore_user_project:{slug}", exc)
 
     if state.undo_stack or state.redo_stack:
         try:
             with state.project_service.conn_mgr.connection() as conn:
                 conn.execute("DELETE FROM project_snapshots WHERE kind IN ('UNDO', 'REDO')")
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_hygiene_warn("clear_undo_redo_snapshots", exc)
 
 
 def restore_last_project_pointer_to_latest() -> None:
-    """Garante que o ponteiro last_project no SQLite aponte sempre para o último projeto real editado."""
+    """Garante que o ponteiro last_project no SQLite aponte para o projeto canônico de referência durante os testes."""
     try:
+        ref_loaded = state.project_service.project_repo.load_project("roteiro-cuidado")
+        if ref_loaded is not None:
+            proj, slug = ref_loaded
+            vpath = state.project_service._virtual_project_path(slug)
+            state.project_service.save_last_project_pointer(proj, vpath)
+            return
         recent = state.project_service.find_most_recent_saved_project()
         if recent is not None:
             proj, proj_path = recent
             state.project_service.save_last_project_pointer(proj, proj_path)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_hygiene_warn("restore_last_project_pointer", exc)
 
 
 def perform_disk_hygiene(clear_shared_audio: bool = True) -> None:
@@ -199,8 +215,8 @@ def perform_disk_hygiene(clear_shared_audio: bool = True) -> None:
             if p.name not in CANONICAL_PROJECTS:
                 try:
                     p.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_hygiene_warn(f"unlink_project:{p.name}", exc)
     restore_user_projects()
 
     if clear_shared_audio and AUDIO_DIR.exists():
@@ -209,16 +225,20 @@ def perform_disk_hygiene(clear_shared_audio: bool = True) -> None:
                 try:
                     f.unlink(missing_ok=True)
                     _OWNED_AUDIO_FILES.discard(f.name.lower())
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_hygiene_warn(f"unlink_audio:{f.name}", exc)
 
     try:
-        if _ORIG_VOICE_FAVORITES_CFG is not None:
-            state.project_service.kv_repo.set_config("voice_favorites_v1", _ORIG_VOICE_FAVORITES_CFG)
-        else:
-            state.project_service.kv_repo.delete_config("voice_favorites_v1")
-    except Exception:
-        pass
+        cur_favs = state.project_service.kv_repo.get_config("voice_favorites_v1", default=None)
+        if cur_favs != _ORIG_VOICE_FAVORITES_CFG:
+            if _ORIG_VOICE_FAVORITES_CFG is not None:
+                state.project_service.kv_repo.set_config("voice_favorites_v1", _ORIG_VOICE_FAVORITES_CFG)
+            else:
+                state.project_service.kv_repo.delete_config("voice_favorites_v1")
+        if state.project_service.kv_repo.list_user_fx_presets() != _ORIG_FX_CHAIN_PRESETS:
+            state.project_service.kv_repo.replace_user_fx_presets(copy.deepcopy(_ORIG_FX_CHAIN_PRESETS))
+    except Exception as exc:
+        _log_hygiene_warn("restore_kv_configs", exc)
     restore_last_project_pointer_to_latest()
 
 
@@ -239,6 +259,10 @@ def _fast_reset_demo_in_memory() -> None:
 @pytest.fixture(scope="session", autouse=True)
 def ensure_session_hygiene() -> Generator[None, None, None]:
     """Garante estado limpo antes e depois da sessão completa de testes."""
+    global _ORIG_LAST_PROJECT_POINTER
+    _ORIG_LAST_PROJECT_POINTER = copy.deepcopy(
+        state.project_service.kv_repo.get_config("last_project", default=None)
+    )
     _ensure_clean_demo_template()
     perform_disk_hygiene()
     try:
@@ -257,20 +281,29 @@ def ensure_session_hygiene() -> Generator[None, None, None]:
             os.environ["ECHOSPHERE_TEST_TELEMETRY_DB"] = _ORIG_TEST_TEL_ENV
         try:
             state.diag_daemon.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_hygiene_warn("stop_diag_daemon", exc)
+        try:
+            state.elevenlabs._api_key = _ORIG_ELEVENLABS_API_KEY
+        except Exception as exc:
+            _log_hygiene_warn("restore_api_key", exc)
         try:
             state.telemetry.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_hygiene_warn("close_telemetry", exc)
         if _WORKER_TMP_DIR is not None:
             shutil.rmtree(_WORKER_TMP_DIR, ignore_errors=True)
         else:
             try:
                 _fast_reset_demo_in_memory()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_hygiene_warn("session_final_reset", exc)
             perform_disk_hygiene()
+            if _ORIG_LAST_PROJECT_POINTER is not None:
+                try:
+                    state.project_service.kv_repo.set_config("last_project", _ORIG_LAST_PROJECT_POINTER)
+                except Exception as exc:
+                    _log_hygiene_warn("restore_orig_last_project_pointer", exc)
             _live_db = ROOT_DIR / "data" / "echosphere.db"
             if _live_db.exists():
                 import contextlib, sqlite3
@@ -297,13 +330,22 @@ def _demo_project_has_missing_take() -> bool:
 @pytest.fixture(autouse=True)
 def ensure_test_hygiene(request: pytest.FixtureRequest) -> Generator[None, None, None]:
     """Garante higiene incremental do banco SQLite e reseta o projeto demo em memória rapidamente."""
+    global _HYGIENE_CLEAN_AFTER_TEARDOWN
     try:
-        perform_disk_hygiene(clear_shared_audio=True)
-        _fast_reset_demo_in_memory()
+        state.elevenlabs._api_key = ""
+        state.project.settings.elevenlabs_api_key_configured = False
+        if not _HYGIENE_CLEAN_AFTER_TEARDOWN:
+            perform_disk_hygiene(clear_shared_audio=True)
+            _fast_reset_demo_in_memory()
+        _HYGIENE_CLEAN_AFTER_TEARDOWN = False
         yield
     finally:
+        state.elevenlabs._api_key = ""
+        state.project.settings.elevenlabs_api_key_configured = False
         perform_disk_hygiene(clear_shared_audio=True)
         try:
             _fast_reset_demo_in_memory()
-        except Exception:
-            pass
+            _HYGIENE_CLEAN_AFTER_TEARDOWN = True
+        except Exception as exc:
+            _HYGIENE_CLEAN_AFTER_TEARDOWN = False
+            _log_hygiene_warn("teardown_reset", exc)

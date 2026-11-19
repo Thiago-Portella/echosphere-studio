@@ -12,16 +12,22 @@ Responsabilidades:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
+import sqlite3
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from backend.models.project import ProjectModel
+
+logger = logging.getLogger(__name__)
 
 
 def _slugify_title(text: str) -> str:
@@ -29,6 +35,11 @@ def _slugify_title(text: str) -> str:
     clean = "".join(c for c in norm if not unicodedata.combining(c)).lower()
     slug = re.sub(r"[^a-z0-9_-]+", "_", clean).strip("_")
     return slug or "projeto"
+
+
+def _sanitize_id_token(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", text or "proj").strip("_")
+    return cleaned or "proj"
 
 
 class MediaConsolidator:
@@ -47,16 +58,23 @@ class MediaConsolidator:
             p = self.base_dir / p
         return p.resolve() if p.exists() else None
 
+    def _to_stored_path(self, dest_path: Path) -> str:
+        resolved = dest_path.resolve()
+        try:
+            return resolved.relative_to(self.base_dir).as_posix()
+        except ValueError:
+            return str(resolved)
+
     def consolidate_project_media(
         self,
         project: ProjectModel,
         target_media_dir: Optional[Path] = None,
     ) -> Dict[str, Any]:
-        """Copia todas as mídias referenciadas pelo projeto para `projects/<slug>_media/`."""
+        """Copia todas as mídias referenciadas pelo projeto para `projects/<slug>_<id>_media/` com paths relativos."""
         slug = _slugify_title(project.title or project.id)
-        media_dir = (target_media_dir or (self.projects_dir / f"{slug}_media")).resolve()
+        pid_tok = _sanitize_id_token(project.id or "proj")
+        media_dir = (target_media_dir or (self.projects_dir / f"{slug}_{pid_tok}_media")).resolve()
         media_dir.mkdir(parents=True, exist_ok=True)
-
         copied_map: Dict[str, str] = {}
         copied_count = 0
 
@@ -69,20 +87,24 @@ class MediaConsolidator:
             if src_key in copied_map:
                 return copied_map[src_key]
             if src.parent == media_dir:
-                copied_map[src_key] = str(src)
-                return str(src)
+                stored = self._to_stored_path(src)
+                copied_map[src_key] = stored
+                return stored
             dest_name = f"{prefix}_{src.name}" if not src.name.startswith(prefix) else src.name
             dest = media_dir / dest_name
             if dest.exists() and dest.resolve() != src.resolve():
                 stem_hash = hashlib.sha1(src_key.encode("utf-8")).hexdigest()[:8]
                 dest = media_dir / f"{dest.stem}_{stem_hash}{dest.suffix}"
             shutil.copy2(str(src), str(dest))
-            copied_map[src_key] = str(dest)
+            stored = self._to_stored_path(dest)
+            copied_map[src_key] = stored
             copied_count += 1
-            return str(dest)
+            return stored
 
         for act in project.acts:
             for scene in act.scenes:
+                if getattr(scene, "custom_ir_path", None):
+                    scene.custom_ir_path = _copy_into_media(scene.custom_ir_path, "ir")
                 for line in scene.lines:
                     if line.audio_path:
                         line.audio_path = _copy_into_media(line.audio_path, "voice")
@@ -95,35 +117,54 @@ class MediaConsolidator:
                     if evt.asset_path:
                         evt.asset_path = _copy_into_media(evt.asset_path, evt.layer.value.lower())
 
-        spoken = (
-            f"Projeto consolidado com sucesso: {copied_count} arquivos de áudio copiados para "
-            f"a pasta {media_dir.name}."
-        )
-        return {
-            "ok": True,
-            "media_dir": str(media_dir),
-            "copied_count": copied_count,
-            "spoken": spoken,
-        }
+        spoken = f"Projeto consolidado com sucesso: {copied_count} arquivos de áudio copiados para {media_dir.name}."
+        return {"ok": True, "media_dir": str(media_dir), "copied_count": copied_count, "spoken": spoken}
 
     def _collect_paths_from_project_dict(self, data: Dict[str, Any], out_names: Set[str]) -> None:
         for act in data.get("acts") or []:
             for sc in act.get("scenes") or []:
+                if sc.get("custom_ir_path"):
+                    out_names.add(Path(str(sc["custom_ir_path"])).name.lower())
                 for ln in sc.get("lines") or []:
-                    ap = ln.get("audio_path")
-                    if ap:
-                        out_names.add(Path(str(ap)).name.lower())
+                    if ln.get("audio_path"):
+                        out_names.add(Path(str(ln["audio_path"])).name.lower())
                     for trk in ln.get("voice_tracks") or []:
-                        tp = trk.get("audio_file_path") or trk.get("audio_path")
-                        if tp:
-                            out_names.add(Path(str(tp)).name.lower())
-                        up = trk.get("unaligned_audio_path")
-                        if up:
-                            out_names.add(Path(str(up)).name.lower())
+                        for k in ("audio_file_path", "audio_path", "unaligned_audio_path"):
+                            if trk.get(k):
+                                out_names.add(Path(str(trk[k])).name.lower())
                 for ev in sc.get("scene_events") or []:
-                    ep = ev.get("asset_path")
-                    if ep:
-                        out_names.add(Path(str(ep)).name.lower())
+                    if ev.get("asset_path"):
+                        out_names.add(Path(str(ev["asset_path"])).name.lower())
+
+    def _collect_sqlite_references(self, db_path: Path, out_names: Set[str]) -> None:
+        db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(db_uri, uri=True, timeout=5.0)) as conn:
+            for (stems_raw,) in conn.execute("SELECT stems_json FROM projects WHERE stems_json IS NOT NULL"):
+                stems_obj = json.loads(stems_raw) if stems_raw else {}
+                sc_ext = stems_obj.get("__scene_acoustics__") if isinstance(stems_obj, dict) else None
+                if isinstance(sc_ext, dict):
+                    for sc_meta in sc_ext.values():
+                        if isinstance(sc_meta, dict) and sc_meta.get("custom_ir_path"):
+                            out_names.add(Path(str(sc_meta["custom_ir_path"])).name.lower())
+            for ap, trks_raw in conn.execute("SELECT audio_path, voice_tracks_json FROM dialogue_lines"):
+                if ap:
+                    out_names.add(Path(str(ap)).name.lower())
+                if trks_raw:
+                    for t in (json.loads(trks_raw) or []):
+                        if isinstance(t, dict):
+                            for k in ("audio_file_path", "audio_path", "unaligned_audio_path"):
+                                if t.get(k):
+                                    out_names.add(Path(str(t[k])).name.lower())
+            for (ev_p,) in conn.execute("SELECT asset_path FROM scene_events WHERE asset_path IS NOT NULL"):
+                if ev_p:
+                    out_names.add(Path(str(ev_p)).name.lower())
+            for (snap_raw,) in conn.execute("SELECT payload_json FROM project_snapshots WHERE payload_json IS NOT NULL"):
+                if snap_raw:
+                    snap_dict = json.loads(snap_raw)
+                    if isinstance(snap_dict, dict):
+                        proj_dict = snap_dict.get("project", snap_dict) if "acts" not in snap_dict else snap_dict
+                        if isinstance(proj_dict, dict):
+                            self._collect_paths_from_project_dict(proj_dict, out_names)
 
     def purge_orphan_takes(
         self,
@@ -131,32 +172,25 @@ class MediaConsolidator:
         undo_stack: Optional[List[Dict[str, Any]]] = None,
         redo_stack: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Remove de `assets/audio/` apenas os takes órfãos não referenciados por nenhum projeto ou Undo."""
+        """Move para `assets/audio/_trash_orphans/<ts>/` takes não referenciados por projeto, Undo ou SQLite."""
         if not self.audio_dir.exists():
-            return {
-                "ok": True,
-                "removed_count": 0,
-                "freed_bytes": 0,
-                "spoken": "Pasta de takes vazia. Nenhum arquivo órfão para limpar.",
-            }
+            return {"ok": True, "removed_count": 0, "freed_bytes": 0, "spoken": "Pasta de takes vazia. Nenhum arquivo órfão para limpar."}
 
         referenced_filenames: Set[str] = set()
         if active_project is not None:
             self._collect_paths_from_project_dict(active_project.model_dump(), referenced_filenames)
-
         for entry in (undo_stack or []) + (redo_stack or []):
             snap = entry.get("snapshot") if isinstance(entry, dict) else None
             if isinstance(snap, dict):
                 self._collect_paths_from_project_dict(snap, referenced_filenames)
-
         if self.projects_dir.exists():
             for echo_file in self.projects_dir.rglob("*.echo.json"):
                 try:
                     raw = json.loads(echo_file.read_text(encoding="utf-8"))
                     if isinstance(raw, dict):
                         self._collect_paths_from_project_dict(raw, referenced_filenames)
-                except Exception:
-                    continue
+                except Exception as exc:
+                    logger.warning("Ignorando arquivo JSON inválido durante limpeza (%s): %s", echo_file, exc)
 
         local_db = self.base_dir / "data" / "echosphere.db"
         db_env = os.environ.get("ECHOSPHERE_WORKER_DB_PATH", "").strip()
@@ -164,68 +198,45 @@ class MediaConsolidator:
         db_path = Path(db_env) if (db_env and is_repo_root) else local_db
         if db_path.exists():
             try:
-                import contextlib
-                import sqlite3
-                with contextlib.closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)) as conn:
-                    for row in conn.execute("SELECT audio_path, voice_tracks_json FROM dialogue_lines"):
-                        ap = row[0]
-                        if ap:
-                            referenced_filenames.add(Path(str(ap)).name.lower())
-                        trks_raw = row[1]
-                        if trks_raw:
-                            try:
-                                trk_list = json.loads(trks_raw)
-                                if isinstance(trk_list, list):
-                                    for t in trk_list:
-                                        p = t.get("audio_file_path") or t.get("audio_path")
-                                        if p:
-                                            referenced_filenames.add(Path(str(p)).name.lower())
-                                        up = t.get("unaligned_audio_path")
-                                        if up:
-                                            referenced_filenames.add(Path(str(up)).name.lower())
-                            except Exception:
-                                pass
-                    for row in conn.execute("SELECT asset_path FROM scene_events WHERE asset_path IS NOT NULL"):
-                        if row[0]:
-                            referenced_filenames.add(Path(str(row[0])).name.lower())
-                    for row in conn.execute("SELECT payload_json FROM project_snapshots WHERE payload_json IS NOT NULL"):
-                        if row[0]:
-                            try:
-                                snap_dict = json.loads(row[0])
-                                if isinstance(snap_dict, dict):
-                                    payload_proj = snap_dict.get("project", snap_dict) if "acts" not in snap_dict else snap_dict
-                                    if isinstance(payload_proj, dict):
-                                        self._collect_paths_from_project_dict(payload_proj, referenced_filenames)
-                            except Exception:
-                                pass
-            except Exception:
-                pass
+                self._collect_sqlite_references(db_path, referenced_filenames)
+            except Exception as exc:
+                logger.warning("Limpeza abortada por erro ao ler SQLite (%s): %s", db_path, exc)
+                return {
+                    "ok": False,
+                    "removed_count": 0,
+                    "freed_bytes": 0,
+                    "error": str(exc),
+                    "spoken": f"Limpeza abortada por segurança: erro ao ler banco SQLite ({exc}).",
+                }
 
-        removed_count = 0
-        freed_bytes = 0
+        trash_dir: Optional[Path] = None
+        ts_label = time.strftime("%Y%m%d_%H%M%S")
+        removed_count, freed_bytes = 0, 0
         for wav in sorted(self.audio_dir.glob("*.wav")):
             stem_low = wav.name.lower()
-            if not (stem_low.startswith("take_") or stem_low.startswith("import_")):
-                continue
-            if stem_low in referenced_filenames:
+            if not wav.is_file() or not (stem_low.startswith("take_") or stem_low.startswith("import_")) or stem_low in referenced_filenames:
                 continue
             try:
                 sz = wav.stat().st_size
-                wav.unlink()
+                if trash_dir is None:
+                    trash_dir = self.audio_dir / "_trash_orphans" / ts_label
+                    trash_dir.mkdir(parents=True, exist_ok=True)
+                dest = trash_dir / wav.name
+                if dest.exists():
+                    dest = trash_dir / f"{wav.stem}_{time.time_ns()}{wav.suffix}"
+                shutil.move(str(wav), str(dest))
                 removed_count += 1
                 freed_bytes += sz
-            except OSError:
-                continue
+            except OSError as exc:
+                logger.warning("Falha ao mover take órfão '%s' para lixeira: %s", wav, exc)
 
         mb = freed_bytes / (1024.0 * 1024.0)
         spoken = (
-            f"Limpeza concluída: {removed_count} takes órfãos removidos ({mb:.2f} MB liberados)."
+            f"Limpeza concluída: {removed_count} takes órfãos movidos para a lixeira ({mb:.2f} MB)."
             if removed_count > 0
             else "Nenhum take órfão encontrado em assets/audio."
         )
-        return {
-            "ok": True,
-            "removed_count": removed_count,
-            "freed_bytes": freed_bytes,
-            "spoken": spoken,
-        }
+        out: Dict[str, Any] = {"ok": True, "removed_count": removed_count, "freed_bytes": freed_bytes, "spoken": spoken}
+        if trash_dir is not None:
+            out["trash_dir"] = str(trash_dir)
+        return out

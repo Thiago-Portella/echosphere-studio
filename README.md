@@ -4,6 +4,8 @@
 
 Construído 100% em Python com controles Win32 nativos (`wxPython`) e comunicação direta com a DLL oficial do NVDA (`nvdaControllerClient64.dll`), o Echosphere Studio elimina completamente o Modo de Navegação (buffer virtual) e garante resposta imediata entre teclado, síntese vocal do leitor de telas e motor de áudio.
 
+> **Manual do Usuário:** Leia o [**Manual Completo do Echosphere Studio**](docs/MANUAL.md) para ver guias passo a passo *"Como Fazer..."*, todos os atalhos por painel e a referência da Paleta de Comandos (`/`). Dentro do programa, pressione **`Shift+F1`** (ou digite `/manual` na Paleta) para abrir o **Manual Interativo pesquisável**.
+
 ---
 
 ## Principais Recursos
@@ -13,20 +15,20 @@ Construído 100% em Python com controles Win32 nativos (`wxPython`) e comunicaç
   - Seleção em dois níveis (palavras ou falas inteiras com `Shift+Setas` ou `[` / `]`), corte com cruzamento por zero (*Zero-Crossing*) + *Ripple* automático, inserção de falas (`Insert` / `Shift+Insert`) e exclusão com Ripple (`Ctrl+Backspace`).
   - Ajuste cirúrgico de volume por personagem, seleção ou *Clip Gain* de palavras (`Alt+Up`/`Alt+Down`), além de pausa dramática e sobreposição de falas (`Alt+Left`/`Alt+Right`).
 - **Direção de Voz com ElevenLabs, Voice Design e Biblioteca da Comunidade:**
-  - Cache imutável `SHA-256` em disco e RAM para custo zero em repetições, envio automático de `previous_text`/`next_text` com timestamps palavra a palavra e regeneração cirúrgica de trechos (`G` / `Shift+G`).
-  - Hub de Vozes unificado (`V` / `Ctrl+V`) com **Minhas Vozes**, **Biblioteca da Comunidade** e **Construtor de Perfil de Voz (`F6` / `Ctrl+P`)** com 14 atributos em português que geram prompts técnicos de estúdio em inglês.
+  - Cache imutável `SHA-256` em disco e SQLite (`data/echosphere.db`) e RAM para custo zero em repetições, envio automático de `previous_text`/`next_text` com timestamps palavra a palavra e regeneração cirúrgica de trechos (`G` / `Shift+G`).
+  - Hub de Vozes unificado (`V` / `B`) com **Minhas Vozes**, **Biblioteca da Comunidade** e **Construtor de Perfil de Voz (`F6` / `Ctrl+P`)** com 14 atributos em português que geram prompts técnicos de estúdio em inglês.
   - Suporte a múltiplas camadas de voz / coro por personagem (`Shift+L`).
-- **SFX Librarian Escalável (`Alt+2`) e Gerenciador de Efeitos da Cena (`Ctrl+Tab` / `Shift+E`):**
-  - Indexação rápida de bibliotecas locais com dezenas de milhares de arquivos e análise DSP sob demanda.
-  - Ancoragem de efeitos sonoros (`SFX`), ambientes (`AMBIENCE`) e trilhas (`MUSIC`) diretamente nas palavras do roteiro, com suporte a **Pre-Roll (`offset_ms < 0`)** e modos **Ripple** ou **Overlap**.
+- **Gerenciador Unificado de Efeitos Sonoros da Cena (`E` / `Ctrl+Tab` / `Alt+2`):**
+  - Fluxo direto sem indexação externa: adição direta de áudios do disco (`A`/`Insert`), geração por IA (`G`), salto direto para plugins VST do evento (`V`) e inspeção DSP sob demanda em memória (`SfxLibrarianService`).
+  - Ancoragem de efeitos sonoros (`SFX`), ambientes (`AMBIENCE`) e trilhas (`MUSIC`) diretamente nas palavras do roteiro, com suporte a **Pre-Roll (`offset_ms < 0`)**, cópia/colagem inteligente (`Ctrl+C`/`Ctrl+V`) e modos **Ripple** ou **Overlap**.
 - **Mixer de Cena (`Alt+3`) e Rack de Efeitos DSP (`Alt+4`):**
   - Mixagem multicanal com **Solo (`S`)**, **Mute (`M`)** e **Auto-Ducking espectral (`D` / `Shift+D`)** guiado pela voz.
   - Catálogo local de **60 plugins de processamento DSP em `float32`** (GVST, ReaPlugs e Nyquist), com *Auto-Gain Match* (`B`), *Gain Reduction Probe* (`G`), *EQ Band Solo* (`S`) e Presets de Cadeia de Efeitos (`P`).
 - **Gerenciador Estrutural de Cenas (`Alt+C`) e Paleta de Comandos Naturais (`/`):**
   - Criação, divisão, fusão, reordenação e transição entre cenas.
-  - Comandos naturais com normalização Unicode `NFKD` (ex.: `/ambiente chuva -3s`, `/pausa +500ms`, `/cortar silencio`, `/criar voz ...`).
+  - Comandos naturais com normalização Unicode `NFKD` (ex.: `/ambiente chuva -3s`, `/pausa +500ms`, `/cortar silencio`, `/criar voz ...`, `/manual`).
 - **Desfazer/Refazer Multi-Nível (`Ctrl+Z` / `Ctrl+Y`) e Caixa-Preta (`AgentTelemetryService`):**
-  - Histórico profundo de até 50 níveis em todas as operações mutadoras e telemetria estruturada em JSONL com mascaramento automático de credenciais.
+  - Histórico profundo de até 50 níveis em todas as operações mutadoras persistido no SQLite WAL (`data/echosphere.db`) e telemetria estruturada em SQLite WAL (`logs/telemetry.db`) com mascaramento automático de credenciais.
 
 ---
 

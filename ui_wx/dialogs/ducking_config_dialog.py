@@ -7,7 +7,7 @@ import wx
 
 from backend.main import StemUpdateRequest, update_stem_parameters
 from backend.models.project import StemBusConfig, StemLayer
-from ui_wx.focus_guard import schedule_safe_focus
+from ui_wx.focus_guard import allow_tab_in_char, bind_dialog_safe_close, is_auto_repeat, schedule_safe_focus
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
@@ -49,6 +49,9 @@ class DuckingConfigDialog(wx.Dialog):
         self._build_ui()
         self.refresh_list()
         self.CentreOnParent()
+        self._restore_origin_focus = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id=self.origin_element_id, controller=self.ctrl,
+        )
 
         self.ctrl.record_telemetry(
             "FOCUS_CHANGE",
@@ -82,7 +85,7 @@ class DuckingConfigDialog(wx.Dialog):
         self.list_ctrl.InsertColumn(1, "Valor Atual", width=220)
 
         self.list_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
-        self.list_ctrl.Bind(wx.EVT_CHAR, lambda e: e.Skip() if e.GetKeyCode() == wx.WXK_TAB else None)
+        self.list_ctrl.Bind(wx.EVT_CHAR, allow_tab_in_char)
         root.Add(self.list_ctrl, 1, wx.ALL | wx.EXPAND, 8)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
@@ -131,20 +134,18 @@ class DuckingConfigDialog(wx.Dialog):
         self.ctrl.announce(f"{spec['label']}: {val_str}", assertive=True)
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        try:
-            self.ctrl.record_key_press(code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown())
-        except Exception:
-            pass
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._close_dialog()
+            if not is_rep:
+                self._close_dialog()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_close", None):
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused is not getattr(self, "btn_close", None)):
                 event.Skip()
                 return
-            self._close_dialog()
+            if not is_rep:
+                self._close_dialog()
             return
         event.Skip()
 
@@ -152,6 +153,7 @@ class DuckingConfigDialog(wx.Dialog):
         code = event.GetKeyCode()
         shift = event.ShiftDown()
         ctrl = event.ControlDown()
+        is_rep = is_auto_repeat(event)
 
         if code == wx.WXK_DOWN:
             self.selected_index = (self.selected_index + 1) % len(self.PARAM_SPECS)
@@ -164,14 +166,18 @@ class DuckingConfigDialog(wx.Dialog):
             self._announce_current()
             return
         if code in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_SPACE):
+            if is_rep and (code == wx.WXK_SPACE or self.PARAM_SPECS[self.selected_index]["kind"] == "bool"):
+                return
             direction = -1 if code == wx.WXK_LEFT else 1
             self._adjust_current(direction, shift=shift, ctrl=ctrl, is_space=(code == wx.WXK_SPACE))
             return
         if code == ord("R") and not ctrl:
-            self._reset_defaults()
+            if not is_rep:
+                self._reset_defaults()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self._close_dialog()
+            if not is_rep:
+                self._close_dialog()
             return
         event.Skip()
 
@@ -227,13 +233,5 @@ class DuckingConfigDialog(wx.Dialog):
         self.ctrl.announce("Parâmetros de Auto-Ducking restaurados para o padrão de fábrica.", assertive=True)
 
     def _close_dialog(self) -> None:
-        self.ctrl.record_telemetry(
-            "FOCUS_CHANGE",
-            "Diálogo de Auto-Ducking fechado; foco restaurado ao Mixer",
-            active_element_id="mixer-stem-list",
-        )
-        schedule_safe_focus(self.origin_control)
-        if self.IsModal():
-            self.EndModal(wx.ID_OK)
-        else:
-            self.Close()
+        self.EndModal(wx.ID_OK) if self.IsModal() else self.Close()
+        self._restore_origin_focus()

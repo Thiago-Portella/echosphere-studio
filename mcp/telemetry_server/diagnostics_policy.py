@@ -1,7 +1,18 @@
 # Role: policy
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+_TTS_CORRELATION_WINDOW_MS = 500
+_VOLUME_SILENCE_KEYS = frozenset({
+    "alt+arrowup", "alt+up", "alt+arrowdown", "alt+down",
+    "alt+shift+arrowup", "alt+shift+up", "alt+shift+arrowdown", "alt+shift+down",
+})
+_VOLUME_LIMIT_TOKENS = (
+    "Volume máximo", "Volume mínimo", "Limite máximo", "Limite mínimo",
+    "+24.0", "-60.0", "+12.0", "-48.0",
+)
+_TEXT_INPUT_HINTS = ("input", "textarea", "search", "txt_", "edit")
 
 
 def get_diagnostics_catalog() -> List[Dict[str, Any]]:
@@ -15,64 +26,84 @@ def get_diagnostics_catalog() -> List[Dict[str, Any]]:
     ]
 
 
-def evaluate_accessibility_tts(events: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Avalia regras de teclas mortas e fala indevida do leitor de tela."""
-    anomalies: List[Dict[str, Any]] = []
-
-    for ev in events:
+def _normalize_events_chronological(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for idx, ev in enumerate(events):
         p = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
-        cat = ev.get("category") or p.get("category")
-        key = str(ev.get("key_combo") or p.get("key_combo") or "")
-        spoken = str(ev.get("nvda_spoken_text") or p.get("nvda_spoken_text") or "")
-        details = ev.get("details") or p.get("details") or {}
-        el = str(ev.get("active_element_id") or p.get("active_element_id") or "").lower().strip()
+        details = ev.get("details") if isinstance(ev.get("details"), dict) else (p.get("details") if isinstance(p.get("details"), dict) else {})
+        spoken = str(ev.get("nvda_spoken_text") or p.get("nvda_spoken_text") or details.get("spoken_text") or "")
+        seq_raw = ev.get("seq")
+        items.append({
+            "orig_idx": idx,
+            "seq": int(seq_raw) if seq_raw is not None else None,
+            "ts_ms": int(ev.get("timestamp_ms") if ev.get("timestamp_ms") is not None else (p.get("timestamp_ms") or 0)),
+            "cat": str(ev.get("category") or p.get("category") or ""),
+            "panel": str(ev.get("active_panel") or p.get("active_panel") or ev.get("context") or p.get("context") or "").upper().strip(),
+            "key": str(ev.get("key_combo") or p.get("key_combo") or ""),
+            "el": str(ev.get("active_element_id") or p.get("active_element_id") or "").lower().strip(),
+            "details": details,
+            "spoken": spoken,
+            "event_id": str(ev.get("event_id") or p.get("event_id") or ev.get("seq") or ""),
+            "summary": str(ev.get("summary") or p.get("summary") or ""),
+        })
+    if all(it["seq"] is not None for it in items):
+        items.sort(key=lambda it: (it["ts_ms"] if it["ts_ms"] > 0 else 0, int(it["seq"])))
+    else:
+        nonzero_ts = [it["ts_ms"] for it in items if it["ts_ms"] > 0]
+        if len(nonzero_ts) >= 2:
+            desc = nonzero_ts[0] > nonzero_ts[-1]
+            items.sort(key=lambda it: (it["ts_ms"], -it["orig_idx"] if desc else it["orig_idx"]))
+    return items
 
-        # 1. DEAD_KEY
+
+def _check_tts_trample(key: str, panel: str, el: str, spoken: str, event_id: str) -> Optional[Dict[str, Any]]:
+    if not spoken.strip() or panel not in ("SCRIPT", ""):
+        return None
+    k_lower = key.lower().strip()
+    if k_lower == "p":
+        if any(hint in el for hint in _TEXT_INPUT_HINTS):
+            return None
+        return {"rule": "TTS_TRAMPLE", "severity": "HIGH", "event_id": event_id, "summary": f"Violação de silêncio cirúrgico: tecla 'P' de microloop no painel SCRIPT falou '{spoken}'"}
+    if k_lower in _VOLUME_SILENCE_KEYS and not any(tok in spoken for tok in _VOLUME_LIMIT_TOKENS):
+        return {"rule": "TTS_TRAMPLE", "severity": "HIGH", "event_id": event_id, "summary": f"Fala indevida em ajuste de volume sem limite atingido: '{spoken}'"}
+    return None
+
+
+def evaluate_accessibility_tts(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Avalia regras de teclas mortas e fala indevida do leitor de tela (correlacionando janela curta)."""
+    anomalies: List[Dict[str, Any]] = []
+    ordered = _normalize_events_chronological(events)
+    pending_key: Optional[Dict[str, Any]] = None
+    reported_keys: Set[int] = set()
+
+    for it in ordered:
+        cat, key, el, spoken, details, e_id = it["cat"], it["key"], it["el"], it["spoken"], it["details"], it["event_id"]
         if cat == "KEY_PRESS":
             is_unhandled = bool(details.get("unhandled", False))
             lat = float(details.get("latency_ms") or 0.0)
             if is_unhandled or lat > 100 or el in ("", "body", "document.body", "null"):
-                anomalies.append({
-                    "rule": "DEAD_KEY",
-                    "severity": "HIGH",
-                    "event_id": ev.get("event_id") or p.get("event_id") or str(ev.get("seq") or ""),
-                    "summary": f"Tecla morta ou sem resposta: '{key}' (foco: '{el}', latência: {lat}ms)",
-                })
-        elif cat == "ANOMALY" and "LATÊNCIA" in str(ev.get("summary") or p.get("summary") or ""):
-            anomalies.append({
-                "rule": "DEAD_KEY",
-                "severity": "HIGH",
-                "event_id": ev.get("event_id") or p.get("event_id") or str(ev.get("seq") or ""),
-                "summary": str(ev.get("summary") or p.get("summary")),
-            })
+                anomalies.append({"rule": "DEAD_KEY", "severity": "HIGH", "event_id": e_id, "summary": f"Tecla morta ou sem resposta: '{key}' (foco: '{el}', latência: {lat}ms)"})
+            pending_key = it
+            viol = _check_tts_trample(key, it["panel"], el, spoken, e_id)
+            if viol:
+                anomalies.append(viol)
+                reported_keys.add(it["orig_idx"])
+        elif cat == "ANOMALY" and "LATÊNCIA" in it["summary"]:
+            anomalies.append({"rule": "DEAD_KEY", "severity": "HIGH", "event_id": e_id, "summary": it["summary"]})
+        elif cat == "SCREEN_READER_OUTPUT":
+            if pending_key is not None and spoken.strip() and pending_key["orig_idx"] not in reported_keys:
+                in_win = True if (pending_key["ts_ms"] <= 0 or it["ts_ms"] <= 0) else (0 <= (it["ts_ms"] - pending_key["ts_ms"]) <= _TTS_CORRELATION_WINDOW_MS)
+                if in_win:
+                    viol = _check_tts_trample(pending_key["key"], pending_key["panel"], pending_key["el"], spoken, pending_key["event_id"])
+                    if viol:
+                        anomalies.append(viol)
+                        reported_keys.add(pending_key["orig_idx"])
+        elif key and spoken.strip():
+            viol = _check_tts_trample(key, it["panel"], el, spoken, e_id)
+            if viol:
+                anomalies.append(viol)
 
-        # 2. TTS_TRAMPLE (P microloop ou Alt+Setas de volume sem atingir limite com fala audível)
-        k_lower = key.lower().strip()
-        if k_lower == "p" and spoken.strip():
-            anomalies.append({
-                "rule": "TTS_TRAMPLE",
-                "severity": "HIGH",
-                "event_id": ev.get("event_id") or p.get("event_id") or str(ev.get("seq") or ""),
-                "summary": f"Violação de silêncio cirúrgico: tecla 'P' de microloop falou '{spoken}'",
-            })
-        elif k_lower in ("alt+arrowup", "alt+up", "alt+arrowdown", "alt+down") and spoken.strip():
-            if not any(
-                token in spoken
-                for token in ("Volume máximo", "Volume mínimo", "Limite máximo", "Limite mínimo", "+24.0", "-60.0", "+12.0", "-48.0")
-            ):
-                anomalies.append({
-                    "rule": "TTS_TRAMPLE",
-                    "severity": "HIGH",
-                    "event_id": ev.get("event_id") or p.get("event_id") or str(ev.get("seq") or ""),
-                    "summary": f"Fala indevida em ajuste de volume sem limite atingido: '{spoken}'",
-                })
-
-    return {
-        "status": "ANOMALY_DETECTED" if anomalies else "CLEAN",
-        "clean": len(anomalies) == 0,
-        "total_violations": len(anomalies),
-        "violations": anomalies,
-    }
+    return {"status": "ANOMALY_DETECTED" if anomalies else "CLEAN", "clean": len(anomalies) == 0, "total_violations": len(anomalies), "violations": anomalies}
 
 
 def evaluate_acoustic_and_vault(

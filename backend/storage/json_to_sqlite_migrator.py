@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List
@@ -13,6 +14,8 @@ from backend.storage.app_kv_repository import SqliteAppKvRepository
 from backend.storage.project_repository import SqliteProjectRepository
 from backend.storage.snapshot_repository import SqliteSnapshotRepository
 from backend.storage.sqlite_connection import SqliteConnectionManager
+
+logger = logging.getLogger(__name__)
 
 
 class JsonToSqliteMigrator:
@@ -56,13 +59,22 @@ class JsonToSqliteMigrator:
                             ln.acoustic_markers = []
                 slug = p.name[: -len(".echo.json")]
                 mtime = p.stat().st_mtime
+                with self.conn_mgr.connection() as conn:
+                    existing_rows = conn.execute(
+                        "SELECT id, slug, modified_at FROM projects WHERE id = ? OR slug = ?",
+                        (proj.id, slug),
+                    ).fetchall()
+                if any(str(r["id"]) != proj.id or float(r["modified_at"] or 0.0) >= mtime for r in existing_rows):
+                    logger.warning("Migração ignorada para '%s' (id=%s): projeto no SQLite preservado.", p.name, proj.id)
+                    continue
                 saved_slug = self.project_repo.save_project(proj, slug=slug, modified_at=mtime)
-                verify = self.project_repo.load_project(proj.id)
+                verify = self.project_repo.load_project_exact(proj.id)
                 if verify is not None and verify[0].id == proj.id and saved_slug:
                     count += 1
                     if cleanup:
                         p.unlink(missing_ok=True)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Falha ao migrar projeto legado '%s': %s", p.name, exc)
                 continue
         return count
 
@@ -95,7 +107,8 @@ class JsonToSqliteMigrator:
                     count += 1
                     if cleanup:
                         bkp_file.unlink(missing_ok=True)
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Falha ao migrar backup '%s': %s", bkp_file.name, exc)
                     all_clean_ok = False
             if cleanup and all_clean_ok:
                 shutil.rmtree(sub, ignore_errors=True)
@@ -135,8 +148,8 @@ class JsonToSqliteMigrator:
                         count += 1
                         if cleanup and self.kv_repo.get_config(cfg_key) is not None:
                             fpath.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Falha ao migrar configuração '%s': %s", filename, exc)
 
         presets_file = data_dir / "fx_chain_presets.json"
         if presets_file.exists() and presets_file.is_file():
@@ -149,8 +162,8 @@ class JsonToSqliteMigrator:
                     count += 1
                     if cleanup:
                         presets_file.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Falha ao migrar presets FX '%s': %s", presets_file.name, exc)
 
         drafts_file = data_dir / "ui_drafts.json"
         if drafts_file.exists() and drafts_file.is_file():
@@ -163,8 +176,8 @@ class JsonToSqliteMigrator:
                     count += 1
                     if cleanup:
                         drafts_file.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Falha ao migrar rascunhos UI '%s': %s", drafts_file.name, exc)
 
         return count
 
@@ -206,7 +219,8 @@ class JsonToSqliteMigrator:
                     )
                 )
                 valid_paths.append(meta_path)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Falha ao migrar cache ElevenLabs '%s': %s", meta_path.name, exc)
                 continue
 
         if rows_to_insert:

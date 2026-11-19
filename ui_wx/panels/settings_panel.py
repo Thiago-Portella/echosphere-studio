@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -11,6 +12,9 @@ import wx
 import backend.main as bm
 from ui_wx.controller import StudioController
 from ui_wx.dialogs.cycle_dropdown_dialog import CycleDropdownDialog, CycleDropdownItem
+from ui_wx.focus_guard import is_auto_repeat, schedule_safe_focus
+
+_LOGGER = logging.getLogger(__name__)
 
 THEME_CYCLE = ["system", "dark", "light"]
 THEME_LABELS = {
@@ -87,7 +91,7 @@ class SettingsPanel(wx.Panel):
 
         self.list_ctrl.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_item_selected)
         self.list_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
-        self.list_ctrl.Bind(wx.EVT_CHAR, lambda e: None)
+        self.list_ctrl.Bind(wx.EVT_CHAR, lambda e: e.Skip() if e.GetKeyCode() == wx.WXK_TAB else None)
         self.list_ctrl.Bind(wx.EVT_CONTEXT_MENU, self._on_context_menu)
         self.list_ctrl.Bind(wx.EVT_SET_FOCUS, self._on_list_focus)
 
@@ -95,11 +99,14 @@ class SettingsPanel(wx.Panel):
         self.btn_dropdown.Bind(wx.EVT_BUTTON, lambda e: self.open_dropdown_for_selected())
         self.btn_bug.Bind(wx.EVT_BUTTON, lambda e: self.controller.flag_user_bug("Bug reportado no painel Configurações"))
 
-    def focus_main_control(self) -> None:
+    def focus_main_control(self, announce: bool = True, deferred: bool = False) -> None:
         self.sync_from_project()
         self.controller.record_focus_change("settings-focus-zone", "SETTINGS")
-        self.list_ctrl.SetFocus()
-        self.select_row(self.selected_idx, announce=True)
+        if deferred:
+            schedule_safe_focus(self.list_ctrl)
+        else:
+            self.list_ctrl.SetFocus()
+        self.select_row(self.selected_idx, announce=announce)
 
     def select_row(self, idx: int, announce: bool = True) -> None:
         items = self._build_items_model()
@@ -333,6 +340,12 @@ class SettingsPanel(wx.Panel):
                 "value": "Grava marcador USER_BUG_MARKER instantâneo no log",
                 "hint": "Enter ou F12 registra anomalia para auditoria",
             },
+            {
+                "id": "CONTINUOUS_PREROLL",
+                "title": "15. Pré-Roll na Reprodução Contínua (Ctrl+Espaço)",
+                "value": f"{int(getattr(s, 'continuous_preroll_ms', 0) or 0)} ms",
+                "hint": "Enter/Shift+Enter ou Setas Esq/Dir cicla (0 a 5000 ms) | Ctrl+Enter lista",
+            },
         ]
 
     def _populate_rows(self) -> None:
@@ -444,8 +457,8 @@ class SettingsPanel(wx.Panel):
                 else:
                     win.SetBackgroundColour(bg)
                     win.SetForegroundColour(fg)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Erro ao aplicar tema em controle filho: %s", exc)
             for child in win.GetChildren():
                 _apply_recursive(child)
 
@@ -460,8 +473,8 @@ class SettingsPanel(wx.Panel):
                     _apply_recursive(pnl)
                     pnl.Refresh()
             top.Refresh()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Erro ao aplicar tema visual na janela principal: %s", exc)
 
     def activate_selected(self, direction: int = 1) -> None:
         items = self._build_items_model()
@@ -549,6 +562,15 @@ class SettingsPanel(wx.Panel):
             self.controller.announce(resp.get("spoken") or "Backup restaurado.")
         elif item_id == "FLAG_BUG":
             self.controller.flag_user_bug("Marcador acionado nas Configurações")
+        elif item_id == "CONTINUOUS_PREROLL":
+            opts = (0, 1000, 2000, 3000, 5000)
+            cur = int(getattr(self.controller.project.settings, "continuous_preroll_ms", 0) or 0)
+            cur_i = min(range(len(opts)), key=lambda i: abs(opts[i] - cur))
+            nxt = opts[(cur_i + direction) % len(opts)]
+            self.controller.project.settings.continuous_preroll_ms = nxt
+            self.controller.state.auto_save(reason="CONTINUOUS_PREROLL")
+            self._populate_rows()
+            self.controller.announce(f"Pré-roll na reprodução contínua: {nxt} ms ({nxt / 1000.0:.1f} segundos).")
 
     def _prompt_api_key(self) -> None:
         dlg = wx.PasswordEntryDialog(
@@ -566,7 +588,7 @@ class SettingsPanel(wx.Panel):
             self.sync_from_project()
             self.controller.announce(resp.get("spoken") or "Chave ElevenLabs atualizada.")
         dlg.Destroy()
-        self.focus_main_control()
+        self.focus_main_control(announce=False, deferred=True)
 
     def _show_cycle_dropdown(self, title: str, dd_items: List[CycleDropdownItem], cur_idx: int, on_select: Any) -> None:
         dlg = CycleDropdownDialog(
@@ -670,17 +692,43 @@ class SettingsPanel(wx.Panel):
             self._show_cycle_dropdown("Selecionar Ponto de Restauração (Backup)", dd_items, self.selected_backup_idx, _on_bk)
             return
 
+        if item_id == "CONTINUOUS_PREROLL":
+            opts = (0, 1000, 2000, 3000, 5000)
+            cur = int(getattr(self.controller.project.settings, "continuous_preroll_ms", 0) or 0)
+            cur_i = min(range(len(opts)), key=lambda i: abs(opts[i] - cur))
+            dd_items = [CycleDropdownItem(id=str(v), label=f"{v} ms ({v / 1000.0:.1f}s)", is_current=(i == cur_i)) for i, v in enumerate(opts)]
+            def _on_pre(it: CycleDropdownItem) -> None:
+                v = int(it.id)
+                self.controller.project.settings.continuous_preroll_ms = v
+                self.controller.state.auto_save(reason="CONTINUOUS_PREROLL")
+                self._populate_rows(); self.controller.announce(f"Pré-roll na reprodução contínua: {v} ms.")
+            self._show_cycle_dropdown("Selecionar Pré-Roll na Reprodução Contínua", dd_items, cur_i, _on_pre)
+            return
+
         self.activate_selected(direction=1)
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
-        if not self.handle_key_event(event.GetKeyCode(), event.ControlDown(), event.AltDown(), event.ShiftDown()):
+        if not self.handle_key_event(
+            event.GetKeyCode(), event.ControlDown(), event.AltDown(), event.ShiftDown(), is_repeat=is_auto_repeat(event)
+        ):
             event.Skip()
 
-    def handle_key_event(self, key_code: int, ctrl: bool = False, alt: bool = False, shift: bool = False) -> bool:
+    def handle_key_event(
+        self, key_code: int, ctrl: bool = False, alt: bool = False, shift: bool = False, is_repeat: bool = False
+    ) -> bool:
+        if is_repeat and key_code not in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_PAGEUP, wx.WXK_PAGEDOWN):
+            return True
         items = self._build_items_model()
         total = len(items)
         if total == 0:
             return False
+
+        if key_code == wx.WXK_ESCAPE and not ctrl and not alt:
+            frame = self.GetTopLevelParent()
+            if hasattr(frame, "switch_to_panel"):
+                frame.switch_to_panel("SCRIPT", announce=False)
+                self.controller.announce("De volta ao Roteiro Vivo.")
+            return True
 
         nav_targets = {
             wx.WXK_DOWN: min(total - 1, self.selected_idx + 1),
@@ -713,6 +761,7 @@ class SettingsPanel(wx.Panel):
                 "VISUAL_THEME",
                 "AUTOSAVE_MODE",
                 "BACKUP_CYCLE",
+                "CONTINUOUS_PREROLL",
             ):
                 self.activate_selected(direction=-1 if key_code == wx.WXK_LEFT else 1)
                 return True

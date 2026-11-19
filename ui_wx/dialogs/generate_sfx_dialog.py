@@ -7,7 +7,7 @@ import threading
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 import wx
 
-from ui_wx.focus_guard import is_window_alive, schedule_safe_focus
+from ui_wx.focus_guard import bind_dialog_safe_close, is_auto_repeat, is_window_alive, schedule_safe_focus
 
 if TYPE_CHECKING:
     from ui_wx.controller import StudioController
@@ -58,17 +58,17 @@ class GenerateSfxDialog(wx.Dialog):
         self.origin_control = origin_control
         self.on_success = on_success or on_generated
         self.is_generating = False
-
+        self.anchored_event: Optional[Dict[str, Any]] = None
+        self.generated_event: Optional[Dict[str, Any]] = None
         self._build_ui(initial_prompt=initial_prompt, anchor_at_cursor=anchor_at_cursor)
         self.CentreOnParent()
-
-        self.controller.record_telemetry(
-            "FOCUS_CHANGE",
-            "GenerateSfxDialog aberto",
-            active_element_id="generate-sfx-prompt",
+        self._restore_origin_focus = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id=self.origin_element_id, controller=self.controller,
         )
+
+        self.controller.record_telemetry("FOCUS_CHANGE", "GenerateSfxDialog aberto", active_element_id="generate-sfx-prompt")
         self.controller.announce(
-            "Geração de Efeito Sonoro por IA aberta. Descreva o som desejado e pressione Enter para gerar.",
+            "Geração de Efeito Sonoro por IA aberta. Descreva o som desejado (Enter quebra linha) e pressione Ctrl+Enter para gerar.",
             assertive=False,
         )
         schedule_safe_focus(self.txt_prompt)
@@ -131,7 +131,7 @@ class GenerateSfxDialog(wx.Dialog):
 
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.btn_cancel = wx.Button(self, wx.ID_CANCEL, label="&Cancelar (Escape)")
-        self.btn_generate = wx.Button(self, wx.ID_OK, label="&Gerar Efeito Agora (Enter)")
+        self.btn_generate = wx.Button(self, wx.ID_OK, label="&Gerar Efeito Agora (Ctrl+Enter)")
         self.btn_generate.SetDefault()
 
         btn_sizer.AddStretchSpacer(1)
@@ -166,7 +166,7 @@ class GenerateSfxDialog(wx.Dialog):
         payload = self.get_generate_payload()
         if not payload["prompt"]:
             self.controller.announce("Por favor, digite uma descrição para o efeito sonoro.")
-            self.txt_prompt.SetFocus()
+            schedule_safe_focus(self.txt_prompt, delay_ms=0)
             return
 
         self.is_generating = True
@@ -189,6 +189,8 @@ class GenerateSfxDialog(wx.Dialog):
             try:
                 res = self.controller.generate_sfx(payload)
                 if res.get("ok"):
+                    self.anchored_event = res.get("event")
+                    self.generated_event = res.get("event")
                     msg = res.get("spoken") or f"Efeito sonoro gerado com sucesso: '{payload['prompt']}'."
                     _say(msg)
                     if self.on_success:
@@ -206,38 +208,32 @@ class GenerateSfxDialog(wx.Dialog):
             threading.Thread(target=_do_generate, daemon=True).start()
 
     def _finish_and_close(self) -> None:
+        self.is_generating = False
         if not is_window_alive(self):
             return
-        self._restore_origin_focus()
         self.EndModal(wx.ID_OK) if self.IsModal() else self.Close()
+        self._restore_origin_focus()
 
     def _on_cancel_click(self, _event: wx.CommandEvent) -> None:
         if self.is_generating:
             self.controller.announce("Geração de efeito sonoro em andamento, aguarde.", assertive=True)
             return
         self.controller.announce("Geração de efeito sonoro cancelada.")
-        self._restore_origin_focus()
         self.EndModal(wx.ID_CANCEL) if self.IsModal() else self.Close()
-
-    def _restore_origin_focus(self) -> None:
-        self.controller.record_focus_change(self.origin_element_id)
-        schedule_safe_focus(self.origin_control)
+        self._restore_origin_focus()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        try:
-            self.controller.record_key_press(code, ctrl=event.ControlDown(), alt=event.AltDown(), shift=event.ShiftDown())
-        except Exception:
-            pass
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._on_cancel_click(event)
+            if not is_rep:
+                self._on_cancel_click(event)
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_generate", None):
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused is not getattr(self, "btn_generate", None)):
                 event.Skip()
                 return
-            if event.ControlDown():
+            if event.ControlDown() and not is_rep:
                 self._on_generate_click(event)
                 return
         event.Skip()

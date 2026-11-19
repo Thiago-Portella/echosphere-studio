@@ -4,61 +4,29 @@
 from __future__ import annotations
 
 import os
-import unicodedata
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import soundfile as sf
 
 from backend.engine.audio_engine import DspAnalyzer
+from backend.services.sfx_metadata_policy import (
+    SEMANTIC_TAGS_MAP,
+    SUPPORTED_AUDIO_EXTS,
+    _infer_category_and_tags,
+    _strip_accents,
+    compute_sfx_id,
+    rank_sfx_items,
+)
 
-SEMANTIC_TAGS_MAP: Dict[str, List[str]] = {
-    "door": ["porta", "rangido", "madeira", "terror", "suspense", "abertura"],
-    "creak": ["rangido", "velho", "madeira", "tensao", "step"],
-    "heavy": ["pesado", "grande", "forte", "grave", "impacto"],
-    "footstep": ["passo", "passos", "andar", "caminhada", "piso", "pe"],
-    "rain": ["chuva", "agua", "tempestade", "pingo", "clima", "ambiente"],
-    "thunder": ["trovao", "raio", "relampago", "tempestade", "estrondo"],
-    "drone": ["atmosfera", "clima", "tensao", "zumbido", "fundo", "suspense"],
-    "ambience": ["ambiente", "fundo", "atmosfera", "cena", "som ambiente"],
-    "music": ["musica", "trilha", "melodia", "piano", "tema", "harmonia"],
-    "piano": ["piano", "tecla", "melodia", "triste", "drama", "musica"],
-    "scream": ["grito", "berro", "susto", "panico", "horror", "terror"],
-    "knife": ["faca", "lamina", "espada", "corte", "metal"],
-    "gun": ["tiro", "arma", "disparo", "pistola", "acao"],
-    "wind": ["vento", "ventania", "uivo", "brisa", "ar"],
-    "fire": ["fogo", "fogueira", "chama", "incendio", "lareira"],
-    "clock": ["relogio", "tique-taque", "tempo", "alarme"],
-    "glass": ["vidro", "quebra", "estilhaco", "copo", "janela"],
-    "car": ["carro", "motor", "veiculo", "buzina", "freio"],
-    "heart": ["coracao", "batimento", "pulso", "medo"],
-}
-
-SUPPORTED_AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".aiff", ".aif", ".m4a"}
-
-
-def _strip_accents(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text or "")
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
-
-
-def _infer_category_and_tags(stem: str, parent_hint: str = "") -> Tuple[str, str]:
-    tokens = _strip_accents(stem.replace("_", " ").replace("-", " ")).split()
-    if parent_hint:
-        tokens.extend(_strip_accents(parent_hint).split())
-    tags = set(tokens)
-    for en_key, pt_syns in SEMANTIC_TAGS_MAP.items():
-        if en_key in tokens or any(pt in tokens for pt in pt_syns):
-            tags.add(en_key)
-            tags.update(pt_syns)
-    lower = _strip_accents(stem + " " + parent_hint)
-    if any(w in lower for w in ("ambience", "ambiente", "rain", "wind", "drone", "city", "forest")):
-        category = "Ambiente"
-    elif any(w in lower for w in ("music", "musica", "piano", "score", "theme", "trilha")):
-        category = "Música"
-    else:
-        category = "Efeitos"
-    return category, " ".join(sorted(tags))
+__all__ = [
+    "SEMANTIC_TAGS_MAP",
+    "SUPPORTED_AUDIO_EXTS",
+    "SfxLibrarianService",
+    "_infer_category_and_tags",
+    "_strip_accents",
+]
 
 
 class SfxLibrarianService:
@@ -84,18 +52,54 @@ class SfxLibrarianService:
         return [self.base_dir / "assets" / "sfx_library", self.base_dir / "assets" / "elevenlabs_sfx_cache"]
 
     def _scan_builtin_dirs(self) -> None:
+        discovered: List[Tuple[Path, Path]] = []
         for folder in self._builtin_dirs():
             if not folder.exists() or not folder.is_dir():
                 continue
-            for root, _dirs, files in os.walk(folder):
-                for fname in files:
+            for root, dirs, files in os.walk(folder):
+                dirs.sort()
+                for fname in sorted(files):
                     if os.path.splitext(fname)[1].lower() in SUPPORTED_AUDIO_EXTS:
-                        self._register_metadata_only(Path(root) / fname, root_folder=folder)
+                        discovered.append((Path(root) / fname, folder))
+        stem_counts = Counter(fp.stem.lower() for fp, _ in discovered)
+        for fpath, folder in discovered:
+            self._register_metadata_only(
+                fpath,
+                root_folder=folder,
+                force_disambiguate=(stem_counts[fpath.stem.lower()] > 1),
+            )
 
-    def _register_metadata_only(self, fpath: Path, root_folder: Optional[Path] = None) -> Dict[str, Any]:
+    def _register_metadata_only(
+        self,
+        fpath: Path,
+        root_folder: Optional[Path] = None,
+        *,
+        force_disambiguate: bool = False,
+    ) -> Dict[str, Any]:
         resolved = str(fpath.resolve())
+        try:
+            stat = fpath.stat()
+            mtime_ns: Optional[int] = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)))
+        except OSError:
+            mtime_ns = None
+        existing = self._mem_items.get(resolved)
+        cached = self._path_cache.get(resolved)
+        if existing is not None and existing.get("is_analyzed"):
+            cached_mtime = cached[0] if cached else None
+            if mtime_ns is not None and cached_mtime == mtime_ns:
+                self._by_id[existing["id"]] = existing
+                return existing
+            if mtime_ns is not None and cached is not None and cached_mtime != mtime_ns:
+                self._path_cache.pop(resolved, None)
+
         stem = fpath.stem
-        sfx_id = f"sfx-{stem.lower()}"
+        sfx_id = compute_sfx_id(
+            stem,
+            resolved,
+            self._mem_items,
+            self._by_id,
+            force_disambiguate=force_disambiguate,
+        )
         category, tags = _infer_category_and_tags(stem, fpath.parent.name)
         item = {
             "id": sfx_id,
@@ -135,7 +139,11 @@ class SfxLibrarianService:
         mtime_ns = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)))
         cached = self._path_cache.get(resolved)
         if cached and cached[0] == mtime_ns:
-            item = dict(cached[1])
+            base_item = dict(cached[1])
+            if not self._mem_items.get(resolved, {}).get("is_analyzed"):
+                self._mem_items[resolved] = dict(base_item)
+                self._by_id[base_item["id"]] = dict(base_item)
+            item = dict(base_item)
             if custom_name:
                 item["name"] = custom_name.strip()
             if category:
@@ -146,7 +154,7 @@ class SfxLibrarianService:
         dur_ms = int(round((len(audio) / float(file_sr or self.sr)) * 1000.0))
         stem = (custom_name or fpath.stem).strip() or fpath.stem
         inferred_cat, tags = _infer_category_and_tags(fpath.stem, fpath.parent.name)
-        sfx_id = f"sfx-{fpath.stem.lower()}"
+        sfx_id = compute_sfx_id(fpath.stem, resolved, self._mem_items, self._by_id)
         item = {
             "id": sfx_id,
             "name": stem,
@@ -223,23 +231,7 @@ class SfxLibrarianService:
     def search(self, query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
         """Search built-in stems and runtime-inspected files in memory cleanly."""
         self._scan_builtin_dirs()
-        items = list(self._mem_items.values())
-        q_norm = _strip_accents((query or "").strip())
-        if not q_norm:
-            items.sort(key=lambda item: item["name"].lower())
-            return [dict(it) for it in items[:limit]]
-        tokens = [t.rstrip("*") for t in q_norm.replace('"', "").replace("'", "").split() if t.strip("*")]
-        if not tokens:
-            return []
-        scored: List[Tuple[int, Dict[str, Any]]] = []
-        for item in items:
-            hay_name = _strip_accents(item["name"])
-            hay_all = _strip_accents(f"{item['name']} {item['category']} {item['tags']}")
-            if all(tok in hay_all for tok in tokens):
-                score = 2 if all(tok in hay_name for tok in tokens) else 1
-                scored.append((score, item))
-        scored.sort(key=lambda pair: (-pair[0], pair[1]["name"].lower()))
-        return [dict(pair[1]) for pair in scored[:limit]]
+        return rank_sfx_items(list(self._mem_items.values()), query=query, limit=limit)
 
     def list_builtin_stems(self, limit: int = 100) -> List[Dict[str, Any]]:
         """Return all local built-in demo and AI SFX stems resolved in memory."""

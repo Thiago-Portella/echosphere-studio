@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 import wx
 
 from ui_wx.controller import StudioController
-from ui_wx.focus_guard import safe_focus, schedule_safe_focus
+from ui_wx.focus_guard import allow_tab_in_char, bind_dialog_safe_close, is_auto_repeat, schedule_safe_focus
 from ui_wx.voice_profile import normalize_nfkd
 
 
@@ -52,9 +52,11 @@ class CycleDropdownDialog(wx.Dialog):
 
         safe_idx = max(0, min(len(self.filtered_items) - 1, initial_selected_idx)) if self.filtered_items else 0
         self.selected_idx: int = safe_idx
-
         self._build_ui()
         self._populate_listbox()
+        self._restore_origin_focus = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id=self.origin_element_id, controller=self.controller,
+        )
 
         self.controller.record_focus_change("cycle-dropdown-search-input")
         cur = self.filtered_items[self.selected_idx] if self.filtered_items else None
@@ -65,8 +67,7 @@ class CycleDropdownDialog(wx.Dialog):
             else "Nenhuma opção disponível"
         )
         self.controller.announce(
-            f"Menu {title} aberto ({len(self.filtered_items)} opções). {cur_txt}. "
-            "Digite para filtrar, Setas Cima e Baixo escolhem, Enter aplica, Escape cancela."
+            f"{title} ({len(self.filtered_items)} opções). {cur_txt}.",
         )
         self.controller.record_client_action(
             "DROPDOWN_OPENED",
@@ -84,18 +85,9 @@ class CycleDropdownDialog(wx.Dialog):
         )
         root_sizer.Add(lbl_search, 0, wx.ALL | wx.EXPAND, 10)
 
-        self.search_input = wx.TextCtrl(
-            self,
-            style=wx.TE_PROCESS_ENTER,
-            name=f"Pesquisar {self.dropdown_title}",
-        )
+        self.search_input = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER, name=f"Pesquisar {self.dropdown_title}")
         root_sizer.Add(self.search_input, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
-
-        self.listbox = wx.ListBox(
-            self,
-            style=wx.LB_SINGLE | wx.LB_NEEDED_SB,
-            name=f"Opções de {self.dropdown_title}",
-        )
+        self.listbox = wx.ListBox(self, style=wx.LB_SINGLE | wx.LB_NEEDED_SB, name=f"Opções de {self.dropdown_title}")
         root_sizer.Add(self.listbox, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -112,6 +104,7 @@ class CycleDropdownDialog(wx.Dialog):
         self.search_input.Bind(wx.EVT_TEXT, self._on_search_text)
         self.search_input.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
         self.listbox.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
+        self.listbox.Bind(wx.EVT_CHAR, allow_tab_in_char)
         self.listbox.Bind(wx.EVT_LISTBOX, self._on_listbox_select)
         self.listbox.Bind(wx.EVT_LISTBOX_DCLICK, lambda _e: self._confirm_selection())
         self.btn_ok.Bind(wx.EVT_BUTTON, lambda _e: self._confirm_selection())
@@ -144,10 +137,16 @@ class CycleDropdownDialog(wx.Dialog):
             return
         it = self.filtered_items[self.selected_idx]
         cur_tag = " [Atual]" if it.is_current else ""
-        desc_tag = f" — {it.description}" if it.description else ""
-        self.controller.announce(
-            f"{self.selected_idx + 1} de {len(self.filtered_items)}: {it.label}{cur_tag}{desc_tag}."
-        )
+        self.controller.announce(f"{self.selected_idx + 1} de {len(self.filtered_items)}: {it.label}{cur_tag}.")
+
+    def _announce_current_details(self) -> None:
+        if not self.filtered_items:
+            self.controller.announce("Nenhuma opção encontrada para este filtro.")
+            return
+        it = self.filtered_items[self.selected_idx]
+        cur_tag = " [Atual]" if it.is_current else ""
+        desc_tag = f" — {it.description}" if it.description else " — Sem descrição adicional."
+        self.controller.announce(f"{self.selected_idx + 1} de {len(self.filtered_items)}: {it.label}{cur_tag}{desc_tag}")
 
     def _on_search_text(self, _event: wx.CommandEvent) -> None:
         q = normalize_nfkd(self.search_input.GetValue())
@@ -188,30 +187,29 @@ class CycleDropdownDialog(wx.Dialog):
         self._announce_current()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, is_rep = event.GetKeyCode(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._cancel()
+            if not is_rep: self._cancel()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if (event.AltDown() and code == ord("H")) or code == wx.WXK_F1:
+            if not is_rep: self._announce_current_details()
+            return
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
             focused = wx.Window.FindFocus()
-            if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_ok", None):
-                event.Skip()
-                return
-            self._confirm_selection()
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused is not getattr(self, "btn_ok", None)):
+                event.Skip(); return
+            if not is_rep: self._confirm_selection()
             return
         event.Skip()
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if code == ord("H") and self.FindFocus() is self.listbox and not event.ControlDown() and not event.AltDown():
+            self._announce_current_details(); return
         step_map = {wx.WXK_DOWN: (1, True), wx.WXK_UP: (-1, True), wx.WXK_PAGEDOWN: (5, False), wx.WXK_PAGEUP: (-5, False)}
         if code in step_map:
-            self.move_selection(*step_map[code])
-            return
+            self.move_selection(*step_map[code]); return
         event.Skip()
-
-    def _restore_origin_focus(self) -> None:
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change(self.origin_element_id)
 
     def _confirm_selection(self) -> None:
         if not self.filtered_items:

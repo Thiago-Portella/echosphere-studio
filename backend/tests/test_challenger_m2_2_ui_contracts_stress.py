@@ -475,6 +475,7 @@ class TestVstRack4LevelTargetCyclingAdversarial:
         finally:
             bm.state.project = orig_proj
             vst.sync_from_project()
+            frame.script_panel.sync_from_project()
 
     def test_full_360_target_cycling_forward_and_backward(self, studio_env) -> None:
         frame, ctrl = studio_env
@@ -760,8 +761,12 @@ class TestScriptTimelinePanelShortcutsAndEdgeConditionsAdversarial:
         cur_line = script_panel.current_line
         assert cur_line is not None
 
-        # 1. Ctrl+Alt+V: Foca Rack VST no Personagem
-        handled_v = script_panel.handle_key_event(key_code=ord("V"), ctrl=True, alt=True)
+        # Atalhos duplicados antigos (Ctrl+Alt+V / Ctrl+Alt+F) foram removidos na Spec 0012
+        assert script_panel.handle_key_event(key_code=ord("V"), ctrl=True, alt=True) is False
+        assert script_panel.handle_key_event(key_code=ord("F"), ctrl=True, alt=True) is False
+
+        # 1. Shift+S: Foca Rack VST no Personagem
+        handled_v = script_panel.handle_key_event(key_code=ord("S"), shift=True)
         assert handled_v is True
         assert ctrl.active_panel == "VST_RACK"
         assert frame.vst_panel.current_target.target_type == "CHARACTER"
@@ -769,8 +774,8 @@ class TestScriptTimelinePanelShortcutsAndEdgeConditionsAdversarial:
         # Retorna ao SCRIPT
         frame.switch_to_panel("SCRIPT", announce=False)
 
-        # 2. Ctrl+Alt+F: Foca Rack VST na Fala Atual
-        handled_f = script_panel.handle_key_event(key_code=ord("F"), ctrl=True, alt=True)
+        # 2. S: Foca Rack VST na Fala Atual
+        handled_f = script_panel.handle_key_event(key_code=ord("S"))
         assert handled_f is True
         assert ctrl.active_panel == "VST_RACK"
         assert frame.vst_panel.current_target.target_type == "LINE"
@@ -799,9 +804,26 @@ class TestScriptTimelinePanelShortcutsAndEdgeConditionsAdversarial:
         inside = script_panel.is_inside_selection(script_panel.current_global_idx, script_panel.word_idx, resolved)
         assert inside is False
 
-        # Alt+E deve operar na fala do cursor atual (fala 1), e não na seleção distante
-        handled_e = script_panel.handle_key_event(key_code=ord("E"), alt=True)
-        assert handled_e is True
+        cur_sc = script_panel.current_scene
+        orig_events = list(cur_sc.scene_events) if cur_sc else []
+        if cur_sc is not None:
+            cur_sc.scene_events = [
+                AnchoredEvent(
+                    id="adv-music-cursor-outside",
+                    name="Trilha Cursor Fora",
+                    sfx_id="music-out-1",
+                    asset_path="assets/sfx_library/test.wav",
+                    layer=StemLayer.MUSIC,
+                    gain_db=-10.0,
+                )
+            ]
+        try:
+            # Alt+E deve operar na fala do cursor atual (fala 1), e não na seleção distante
+            handled_e = script_panel.handle_key_event(key_code=ord("E"), alt=True)
+            assert handled_e is True
+        finally:
+            if cur_sc is not None:
+                cur_sc.scene_events = orig_events
 
         # Limpa seleção com Escape
         handled_esc = script_panel.handle_key_event(key_code=wx.WXK_ESCAPE)

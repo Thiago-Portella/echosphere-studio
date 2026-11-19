@@ -11,9 +11,24 @@ Cumpre estritamente:
 from __future__ import annotations
 
 import ctypes
+import logging
 import re
 from pathlib import Path
 from typing import Any, Callable, List, Optional
+
+_LOGGER = logging.getLogger(__name__)
+
+
+_SPEAKER_PREFIX_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?"
+    r"(?:"
+    r"Coro\s*\([^)]+\)"
+    r"|[A-ZÀ-Ú0-9_ -]{2,}(?:\s*\([^)]+\))?"
+    r"|(?:[A-ZÀ-Ú][a-zà-ú]+\.\s+(?:de|da|do|dos|das|e|[A-ZÀ-Ú][A-Za-zÀ-ú0-9_.-]*)(?:\s+(?:de|da|do|dos|das|e|[A-ZÀ-Ú][A-Za-zÀ-ú0-9_.-]*)){0,3}(?:\s*\([^)]+\))?)"
+    r"|(?:[A-ZÀ-Ú][A-Za-zÀ-ú0-9_.-]+(?:\s+(?:de|da|do|dos|das|e|[A-ZÀ-Ú][A-Za-zÀ-ú0-9_.-]*)){1,3}(?:\s*\([^)]+\))?)"
+    r"):\s*\"?"
+)
+_ABBREV_TOKENS = {"dr", "dra", "sr", "sra", "prof", "profa"}
 
 
 class NvdaSpeaker:
@@ -37,7 +52,7 @@ class NvdaSpeaker:
         self.speech_rate: float = 1.2
         self.history: List[str] = []
 
-        self._nvda_dll: Optional[ Any ] = None
+        self._nvda_dll: Optional[Any] = None
         self._load_nvda_dll()
 
     def _load_nvda_dll(self) -> None:
@@ -64,7 +79,8 @@ class NvdaSpeaker:
                     dll.nvdaController_testIfRunning.restype = ctypes.c_long
                     self._nvda_dll = dll
                     break
-                except Exception:
+                except Exception as exc:
+                    _LOGGER.debug("Falha ao carregar biblioteca NVDA %s: %s", path, exc)
                     self._nvda_dll = None
 
     def set_context(
@@ -90,18 +106,26 @@ class NvdaSpeaker:
             self.speech_rate = float(speech_rate)
 
     def apply_smart_ducking(self, message: str) -> str:
-        """Aplica Smart Ducking durante reprodução sem jamais quebrar números decimais."""
+        """Aplica Smart Ducking durante reprodução sem truncar decimais, coros nem itens numerados."""
         if not self.is_playing or not self.smart_ducking_enabled:
             return message
-        # Se for navegação de fala de personagem (ex: "NARRADOR: Era uma vez..."), preserva integralmente!
-        if re.match(r'^(\[[^\]]+\]\s*)?[A-ZÀ-Ú0-9_ -]{2,}:\s*"?', message):
+        if _SPEAKER_PREFIX_RE.match(message):
             return message
-        # Divide apenas por ponto seguido de espaço ('. ') para NUNCA truncar decimais como '0.27s'
-        parts = [s.strip() for s in message.split(". ") if s.strip()]
-        if len(parts) <= 1:
-            return message
-        first = parts[0]
-        return first if first.endswith(".") else f"{first}."
+        for m in re.finditer(r"\.\s+", message):
+            before = message[: m.start()]
+            after = message[m.end() :]
+            if not before.strip() or not after.strip():
+                continue
+            if before.strip().isdigit():
+                continue
+            m_tok = re.search(r"([A-Za-zÀ-ú0-9_]+)$", before)
+            tok = m_tok.group(1) if m_tok else ""
+            if tok.isdigit() and after[:1].isdigit():
+                continue
+            if tok.lower() in _ABBREV_TOKENS:
+                continue
+            return f"{before.strip()}."
+        return message
 
     def silence(self) -> None:
         """Cala imediatamente a voz do NVDA (Regra 2: Escuta Crítica em P, Alt+Setas, etc.)."""
@@ -109,13 +133,13 @@ class NvdaSpeaker:
         if self._nvda_dll is not None:
             try:
                 self._nvda_dll.nvdaController_cancelSpeech()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha ao cancelar fala NVDA: %s", exc)
         if self.on_caption_change:
             try:
                 self.on_caption_change("")
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha no callback de legenda vazia: %s", exc)
 
     def announce(
         self,
@@ -124,7 +148,7 @@ class NvdaSpeaker:
         active_panel: Optional[str] = None,
         cursor_ms: Optional[int] = None,
     ) -> str:
-        """Envia texto diretamente ao NVDA e grava na Caixa-Preta JSONL."""
+        """Envia texto diretamente ao NVDA e grava na Caixa-Preta SQLite."""
         if not message or not message.strip():
             return ""
         panel = active_panel or self.active_panel
@@ -136,17 +160,15 @@ class NvdaSpeaker:
         if len(self.history) > 200:
             self.history.pop(0)
 
-        # 1. Envia diretamente ao NVDA via nvdaControllerClient64.dll
         if self._nvda_dll is not None:
             try:
                 if priority == "assertive":
                     self._nvda_dll.nvdaController_cancelSpeech()
                 self._nvda_dll.nvdaController_speakText(final_message)
                 self._nvda_dll.nvdaController_brailleMessage(final_message)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha ao enviar fala ao NVDA: %s", exc)
 
-        # 2. Registra na Caixa-Preta (AgentTelemetryService)
         if self.telemetry is not None:
             try:
                 self.telemetry.record_event(
@@ -164,13 +186,13 @@ class NvdaSpeaker:
                         },
                     }
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha ao registrar saída de leitor de tela: %s", exc)
 
         if self.on_caption_change:
             try:
                 self.on_caption_change(final_message)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha no callback de legenda: %s", exc)
 
         return final_message

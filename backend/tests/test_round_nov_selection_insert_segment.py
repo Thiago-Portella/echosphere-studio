@@ -733,6 +733,121 @@ def test_align_multi_track_chorus_phrases_subblocks_selection_and_restore() -> N
             p.unlink(missing_ok=True)
 
 
+def test_chorus_alignment_no_mid_phrase_cuts_or_dead_air_gaps(tmp_path: Path) -> None:
+    """Garante que PHRASES não corte frases ligadas sem pausa, localize vales reais e SUBBLOCKS não abra buracos mudos."""
+    import soundfile as sf
+    from backend.engine.chorus_alignment_policy import find_phrase_valley_cut_sample
+    from backend.models.project import VoiceTrack, WordToken
+
+    sr = state.audio_engine.sr
+    words_txt = [
+        "Muito", "mais", "do", "que", "quem", "só", "lucra",
+        "com", "o", "nosso", "trabalho", "pesado.", "Somos", "dignos!",
+    ]
+    # Faixa A (lenta: 250ms/palavra na 1ª frase) vs Faixa B (rápida: 180ms/palavra), com fonação contínua sem pausa na frase 1
+    def _build_continuous_voice(step_ms: int, pause_ms: int, freq_hz: float, fname: str) -> tuple[Path, list[WordToken], int]:
+        p1_dur_ms = 12 * step_ms
+        p2_dur_ms = 2 * step_ms
+        total_ms = 100 + p1_dur_ms + pause_ms + p2_dur_ms + 80
+        n_samp = int(sr * total_ms / 1000.0)
+        sig = np.zeros((n_samp, 2), dtype=np.float32)
+        t = np.arange(n_samp, dtype=np.float32) / float(sr)
+        p1_s, p1_e = int(sr * 0.100), int(sr * (100 + p1_dur_ms) / 1000.0)
+        p2_s = int(sr * (100 + p1_dur_ms + pause_ms) / 1000.0)
+        p2_e = int(sr * (100 + p1_dur_ms + pause_ms + p2_dur_ms) / 1000.0)
+        sig[p1_s:p1_e, :] = (0.28 * np.sin(2.0 * np.pi * freq_hz * t[p1_s:p1_e]))[:, None]
+        sig[p2_s:p2_e, :] = (0.28 * np.sin(2.0 * np.pi * (freq_hz * 1.15) * t[p2_s:p2_e]))[:, None]
+        wav_p = tmp_path / fname
+        sf.write(str(wav_p), sig, sr, subtype="FLOAT")
+        toks: list[WordToken] = []
+        for wi, wtxt in enumerate(words_txt):
+            if wi < 12:
+                ws = 100 + wi * step_ms
+                # Simula end_ms esticado sobre a pausa da pontuação (como ocorre na ElevenLabs antes de tags [loudly])
+                we = (100 + p1_dur_ms + pause_ms - 30) if wi == 11 else (ws + step_ms - 10)
+            else:
+                ws = 100 + p1_dur_ms + pause_ms + (wi - 12) * step_ms
+                we = ws + step_ms - 10
+            toks.append(WordToken(id=f"w-adv-{wi+1}", text=wtxt, start_ms=ws, end_ms=we, confidence=1.0))
+        return wav_p, toks, total_ms
+
+    wav_a, toks_a, dur_a = _build_continuous_voice(250, 260, 220.0, "coro_adv_a.wav")
+    wav_b, toks_b, dur_b = _build_continuous_voice(180, 260, 330.0, "coro_adv_b.wav")
+
+    # 1. Valida que find_phrase_valley_cut_sample recua do end_ms esticado para o vale silencioso real (RMS < 0.005)
+    sig_b, _ = sf.read(str(wav_b), dtype="float32")
+    cut_b = find_phrase_valley_cut_sample(
+        sig_b, sr, toks_b[11].start_ms, toks_b[11].end_ms, toks_b[12].start_ms, toks_b[12].end_ms
+    )
+    win_chk = int(sr * 0.015)
+    rms_at_cut = float(np.sqrt(np.mean(sig_b[max(0, cut_b - win_chk) : cut_b + win_chk] ** 2)))
+    assert rms_at_cut < 0.005, f"Corte após pontuação caiu sobre áudio ativo (RMS={rms_at_cut:.4f})"
+
+    line_id = "line-chorus-adv-continuous"
+    ln = DialogueLine(
+        id=line_id,
+        speaker="RAIMUNDA, SEVERINO",
+        speakers=["RAIMUNDA", "SEVERINO"],
+        is_chorus=True,
+        is_multi_track=True,
+        text=" ".join(words_txt),
+        start_ms=0,
+        end_ms=max(dur_a, dur_b),
+        audio_path=str(wav_a),
+        words=[w.model_copy(deep=True) for w in toks_a],
+        voice_tracks=[
+            VoiceTrack(
+                id="trk-adv-a", speaker="RAIMUNDA", label="RAIMUNDA",
+                audio_file_path=str(wav_a), enabled=True, duration_ms=dur_a,
+                words=[w.model_copy(deep=True) for w in toks_a],
+            ),
+            VoiceTrack(
+                id="trk-adv-b", speaker="SEVERINO", label="SEVERINO",
+                audio_file_path=str(wav_b), enabled=True, duration_ms=dur_b,
+                words=[w.model_copy(deep=True) for w in toks_b],
+            ),
+        ],
+    )
+    state.project.acts[0].scenes[0].lines.append(ln)
+    try:
+        # 2. PHRASES não pode dividir as 12 palavras da 1ª frase sem pontuação (mantém 2 grupos: Frase 1 e Frase 2)
+        res_p = state.audio_engine.align_multi_track_chorus(
+            state.project, line_id, technique="PHRASES", auto_play=False
+        )
+        assert res_p["ok"] is True
+        assert res_p["group_count"] == 2
+
+        # 3. SUBBLOCKS deve usar WSOLA contínuo sem criar nenhum buraco mudo (> 40ms com RMS < 1e-4) dentro da Frase 1
+        res_s = state.audio_engine.align_multi_track_chorus(
+            state.project, line_id, technique="SUBBLOCKS", auto_play=False
+        )
+        assert res_s["ok"] is True
+        assert res_s["group_count"] >= 4
+        for trk in ln.voice_tracks:
+            out_sig, _ = sf.read(trk.audio_file_path, dtype="float32")
+            p1_a = int(sr * (trk.words[0].start_ms + 40) / 1000.0)
+            p1_b = int(sr * max(trk.words[0].start_ms + 80, trk.words[11].start_ms + 100) / 1000.0)
+            phrase_mono = 0.5 * (out_sig[p1_a:p1_b, 0] + out_sig[p1_a:p1_b, 1])
+            step_10ms = int(sr * 0.010)
+            win_20ms = int(sr * 0.020)
+            max_silent_ms = 0
+            cur_silent_ms = 0
+            for pos in range(0, max(0, phrase_mono.shape[0] - win_20ms), step_10ms):
+                if float(np.sqrt(np.mean(phrase_mono[pos : pos + win_20ms] ** 2))) < 1e-4:
+                    cur_silent_ms += 10
+                    max_silent_ms = max(max_silent_ms, cur_silent_ms)
+                else:
+                    cur_silent_ms = 0
+            assert max_silent_ms <= 40, f"Buraco mudo detectado em {trk.speaker}: {max_silent_ms}ms"
+            assert not np.isnan(out_sig).any() and not np.isinf(out_sig).any()
+    finally:
+        for p in AUDIO_DIR.glob(f"take_{line_id}*"):
+            p.unlink(missing_ok=True)
+        for p in (CACHE_DIR / "takes").glob(f"take_{line_id}*"):
+            p.unlink(missing_ok=True)
+        _reset_demo_fast()
+
+
 # ---------------------------------------------------------------------------
 # 10. Ajuste inteligente de volume por escopo contextual (/grill-me Q1..Q10)
 # ---------------------------------------------------------------------------
@@ -955,6 +1070,70 @@ def test_live_playback_hot_swap_and_micro_preview_and_command_parser_volume() ->
     ).json()
     assert sim["anomalies_detected"] == 0
     assert "Volume:" in sim["results"][-1]["spoken"]
+
+
+def test_consecutive_character_volume_switch_and_chorus_ref_gain() -> None:
+    ins = client.post(
+        "/api/script/insert-lines",
+        json={
+            "anchor_line_id": "line-1",
+            "position": "after",
+            "script_text": (
+                "RAIMUNDA: Primeira fala solo.\n"
+                "KLEBERSON: Segunda fala solo.\n"
+                "RAIMUNDA, KLEBERSON: Coro dos dois personagens."
+            ),
+        },
+    ).json()
+    assert ins["ok"] is True
+    r_id, k_id, ch_id = ins["inserted_line_ids"]
+    try:
+        client.post("/api/elevenlabs/generate-line", json={"line_id": r_id, "auto_play": False})
+        client.post("/api/elevenlabs/generate-line", json={"line_id": k_id, "auto_play": False})
+        client.post("/api/elevenlabs/generate-line", json={"line_id": ch_id, "speaker": "RAIMUNDA", "auto_play": False})
+        client.post("/api/elevenlabs/generate-line", json={"line_id": ch_id, "speaker": "KLEBERSON", "auto_play": False})
+
+        # 1. Toca fala de RAIMUNDA e aumenta para +12 dB
+        client.post("/api/transport/play", json={"line_id": r_id, "mode": "LINE_ONLY"})
+        res_r = client.post(
+            "/api/script/adjust-volume",
+            json={"line_id": r_id, "delta_db": 12.0, "selection_kind": "none", "auto_preview": True},
+        ).json()
+        assert res_r["ok"] is True
+        assert res_r["gain_db"] == 12.0
+
+        # 2. Muda seleção para fala de KLEBERSON (sem pausar antes) e aumenta +3 dB
+        state.project.selected_line_id = k_id
+        res_k = client.post(
+            "/api/script/adjust-volume",
+            json={"line_id": k_id, "delta_db": 3.0, "selection_kind": "none", "auto_preview": True},
+        ).json()
+        assert res_k["ok"] is True
+        assert res_k["speaker"] == "KLEBERSON"
+        assert res_k["gain_db"] == 3.0
+        assert res_k["preview"]["mode"] == "MICRO_PREVIEW"
+        assert res_k["preview"]["line_id"] == k_id
+        assert state.project.selected_line_id == k_id
+
+        # 3. Na fala de coro, ln.gain_db e spoken refletem o último personagem ajustado e não ficam travados em spks[0]
+        ch_line = next(l for l in _all_lines() if l.id == ch_id)
+        assert ch_line.gain_db == 3.0
+        assert next(t for t in ch_line.voice_tracks if t.speaker == "RAIMUNDA").gain_db == 12.0
+        assert next(t for t in ch_line.voice_tracks if t.speaker == "KLEBERSON").gain_db == 3.0
+
+        # 4. Comando /volume na fala de coro com speaker explícito KLEBERSON retorna +5.0 dB e não +12.0 dB
+        state.project.selected_line_id = ch_id
+        state.project.selected_word_id = ch_line.words[0].id if ch_line.words else None
+        cmd_k = client.post("/api/command", json={"command": "/volume KLEBERSON +2db"}).json()
+        assert cmd_k["ok"] is True
+        assert cmd_k["gain_db"] == 5.0
+        assert next(l for l in _all_lines() if l.id == ch_id).gain_db == 5.0
+    finally:
+        for lid in (r_id, k_id, ch_id):
+            for p in AUDIO_DIR.glob(f"take_{lid}*"):
+                p.unlink(missing_ok=True)
+        client.post("/api/transport/stop")
+
 
 
 

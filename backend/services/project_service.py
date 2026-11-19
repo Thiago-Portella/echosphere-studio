@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -35,6 +37,8 @@ from backend.storage import (
 if TYPE_CHECKING:
     from backend.services.agent_telemetry import AgentTelemetryService
     from backend.services.demo_generator import DemoAssetGenerator
+
+logger = logging.getLogger(__name__)
 
 
 def slugify(text: str) -> str:
@@ -93,11 +97,17 @@ class ProjectStorageService:
     def __init__(
         self,
         base_dir: Path,
-        telemetry: AgentTelemetryService,
-        demo_gen: DemoAssetGenerator,
+        telemetry: Optional[AgentTelemetryService] = None,
+        demo_gen: Optional[DemoAssetGenerator] = None,
         conn_mgr: Optional[SqliteConnectionManager] = None,
     ) -> None:
         self.base_dir = base_dir
+        if telemetry is None:
+            from backend.services.agent_telemetry import AgentTelemetryService as _TelemetrySvc
+            telemetry = _TelemetrySvc(base_dir)
+        if demo_gen is None:
+            from backend.services.demo_generator import DemoAssetGenerator as _DemoGen
+            demo_gen = _DemoGen(base_dir)
         self.telemetry = telemetry
         self.demo_gen = demo_gen
         self.projects_dir = base_dir / "projects"
@@ -127,8 +137,48 @@ class ProjectStorageService:
         clean_slug = slug.replace(".echo.json", "").strip() or "projeto"
         return (self.projects_dir / f"{clean_slug}.echo.json").resolve()
 
+    def _quarantine_conflict_file(
+        self,
+        src_path: Path,
+        reason: str,
+        project_id: Optional[str] = None,
+        slug: Optional[str] = None,
+    ) -> Path:
+        quarantine_dir = self.projects_dir / "_quarantine_conflicts"
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        dest = quarantine_dir / src_path.name
+        if dest.exists():
+            ts_ms = int(time.time() * 1000)
+            if src_path.name.endswith(".echo.json"):
+                stem, suffix = src_path.name[: -len(".echo.json")], ".echo.json"
+            else:
+                stem, suffix = src_path.stem, src_path.suffix
+            dest = quarantine_dir / f"{stem}_{ts_ms}{suffix}"
+            counter = 2
+            while dest.exists():
+                dest = quarantine_dir / f"{stem}_{ts_ms}_{counter}{suffix}"
+                counter += 1
+        shutil.move(str(src_path), str(dest))
+        msg = f"Conflito na ingestão de '{src_path.name}' ({reason}); arquivo movido para '{dest.name}'."
+        logger.warning(msg)
+        self.telemetry.record_event({
+            "category": "PROJECT_INGEST_CONFLICT",
+            "source": "BACKEND",
+            "active_panel": "SCRIPT",
+            "cursor_ms": 0,
+            "summary": msg,
+            "details": {
+                "source_file": src_path.name,
+                "quarantine_path": str(dest),
+                "reason": reason,
+                "project_id": project_id,
+                "slug": slug,
+            },
+        })
+        return dest
+
     def _ingest_stray_json_projects(self) -> None:
-        """Importa automaticamente eventuais arquivos .echo.json recém-colocados em projects/ sem sobrescrever existentes."""
+        """Importa arquivos `.echo.json` inéditos em `projects/` preservando conflitos em quarentena."""
         if not self.projects_dir.exists():
             return
         for p in sorted(self.projects_dir.glob("*.echo.json")):
@@ -136,20 +186,44 @@ class ProjectStorageService:
                 continue
             try:
                 slug_cand = p.name[: -len(".echo.json")]
-                existing = self.project_repo.load_project(slug_cand)
-                if existing is not None:
-                    p.unlink(missing_ok=True)
+                if self.project_repo.project_exists_exact(slug=slug_cand):
+                    self._quarantine_conflict_file(p, "slug já existente no banco SQLite", slug=slug_cand)
                     continue
                 raw = p.read_text(encoding="utf-8")
                 proj = ProjectModel.model_validate_json(raw)
                 self.clear_legacy_acoustic_markers(proj)
-                if self.project_repo.load_project(proj.id) is not None:
-                    p.unlink(missing_ok=True)
+                if proj.id == "proj-echosphere-demo" or self.project_repo.project_exists_exact(project_id=proj.id):
+                    self._quarantine_conflict_file(
+                        p, "project_id já existente ou reservado", project_id=proj.id, slug=slug_cand
+                    )
                     continue
                 mtime = p.stat().st_mtime
-                self.project_repo.save_project(proj, slug=slug_cand, modified_at=mtime)
-                p.unlink(missing_ok=True)
-            except Exception:
+                saved_slug = self.project_repo.save_project(proj, slug=slug_cand, modified_at=mtime)
+                verified = self.project_repo.load_project_exact(proj.id)
+                if verified is not None and verified[0].id == proj.id and saved_slug:
+                    p.unlink(missing_ok=True)
+                else:
+                    msg = f"Persistência não confirmada para '{p.name}'; arquivo mantido em projects/."
+                    logger.warning(msg)
+                    self.telemetry.record_event({
+                        "category": "PROJECT_INGEST_WARNING",
+                        "source": "BACKEND",
+                        "active_panel": "SCRIPT",
+                        "cursor_ms": 0,
+                        "summary": msg,
+                        "details": {"source_file": p.name, "project_id": proj.id},
+                    })
+            except Exception as exc:
+                msg = f"Falha ao ingerir arquivo solto '{p.name}': {exc}"
+                logger.warning(msg)
+                self.telemetry.record_event({
+                    "category": "PROJECT_INGEST_WARNING",
+                    "source": "BACKEND",
+                    "active_panel": "SCRIPT",
+                    "cursor_ms": 0,
+                    "summary": msg,
+                    "details": {"source_file": p.name, "error": str(exc)},
+                })
                 continue
 
     def save_last_project_pointer(self, project: ProjectModel, file_path: Optional[Path] = None) -> None:
@@ -161,7 +235,7 @@ class ProjectStorageService:
                     and isinstance(existing.get("project_id"), str)
                     and existing["project_id"] != "proj-echosphere-demo"
                 ):
-                    loaded = self.project_repo.load_project(existing["project_id"])
+                    loaded = self.project_repo.load_project_exact(existing["project_id"])
                     if loaded is not None:
                         return
                 recent = self.find_most_recent_saved_project()
@@ -223,7 +297,7 @@ class ProjectStorageService:
                     or pointer.get("project_file")
                 )
                 if isinstance(target, str) and target.strip() and pointer.get("project_id") != "proj-echosphere-demo":
-                    loaded = self.project_repo.load_project(target.strip())
+                    loaded = self.project_repo.load_project_exact(target.strip())
                     if loaded is not None and loaded[0].id != "proj-echosphere-demo":
                         proj, slug = loaded
                         self.clear_legacy_acoustic_markers(proj)
@@ -334,8 +408,10 @@ class ProjectStorageService:
 
     def _prune_orphan_backups(self) -> None:
         with self._lock:
-            valid_slugs = {str(r["slug"]) for r in self.project_repo.list_projects_metadata()}
-            self.snapshot_repo.prune_orphan_backups(valid_slugs)
+            metas = self.project_repo.list_projects_metadata()
+            valid_slugs = {str(r["slug"]) for r in metas}
+            valid_project_ids = {str(r["id"]) for r in metas}
+            self.snapshot_repo.prune_orphan_backups(valid_slugs, valid_project_ids=valid_project_ids)
 
     def _compute_structural_hash(self, project: ProjectModel) -> str:
         return compute_structural_hash(project)
@@ -396,8 +472,8 @@ class ProjectStorageService:
                         self.snapshot_repo.save_undo_redo_stacks(
                             project.id, u_stack, r_stack, slug=new_slug
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Falha ao migrar pilhas Undo/Redo de '%s' para '%s': %s", old_id, project.id, exc)
 
             # Em CURSOR_SYNC, preserva o modified_at anterior do banco de dados para não simular edição de conteúdo
             custom_mtime = None
@@ -489,8 +565,8 @@ class ProjectStorageService:
                     idx = int(target_clean) - 1
                     if 0 <= idx < len(backups):
                         chosen = backups[idx]
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    logger.debug("Identificador de backup tratado como texto (%s): %s", target_clean, exc)
                 if chosen is None:
                     for b in backups:
                         if target_clean in (b["backup_id"], b["filename"]) or target_clean.lower() in b["backup_id"].lower():
@@ -774,12 +850,8 @@ class ProjectStorageService:
             slug = source_file.name.replace(".echo.json", "").replace(".json", "")
             mtime = source_file.stat().st_mtime if source_file.exists() else time.time()
             saved_slug = self.project_repo.save_project(loaded_project, slug=slug, modified_at=mtime)
-            if cleanup_if_inside_projects_dir:
-                try:
-                    source_file.resolve().relative_to(self.projects_dir.resolve())
-                    source_file.unlink(missing_ok=True)
-                except ValueError:
-                    pass
+            if cleanup_if_inside_projects_dir and source_file.resolve().is_relative_to(self.projects_dir.resolve()):
+                source_file.unlink(missing_ok=True)
             if current_settings:
                 if current_settings.agent_diagnostic_enabled:
                     loaded_project.settings.agent_diagnostic_enabled = True

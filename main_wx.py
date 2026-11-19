@@ -1,23 +1,18 @@
 # Role: controller
-"""Ponto de Entrada Principal do Echosphere Studio (100% Python / wxPython Nativo e Executável Único).
-
-Inicia:
-1. Servidor FastAPI (`backend.main.app`) em uma thread daemon em `127.0.0.1:8765`
-   (permitindo injeção ao vivo de histórias pela skill `echosphere-story-coauthor` e diagnósticos HTTP)
-2. Aplicação nativa `wx.App` com `EchosphereMainFrame` conectada diretamente em memória ao backend
-   e falando com o NVDA via controles nativos Win32 + `nvdaControllerClient64.dll`.
-"""
+"""Ponto de Entrada Principal do Echosphere Studio (100% Python / wxPython Nativo e Executável Único)."""
 
 from __future__ import annotations
 
 import argparse
 import io
+import logging
 import multiprocessing
-import os
 import socket
 import sys
 import threading
 from typing import Optional
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class _NullStream(io.TextIOBase):
@@ -55,8 +50,8 @@ def _init_standard_streams() -> None:
                 if ftype_err in (1, 2, 3):
                     fd_err = msvcrt.open_osfhandle(h_err, 0)
                     sys.stderr = io.TextIOWrapper(io.FileIO(fd_err, mode="w", closefd=False), encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Falha ao inicializar streams padrão Win32: %s", exc)
 
     if sys.stdout is None:
         sys.stdout = _NullStream()
@@ -73,8 +68,8 @@ if any(arg in ("--version", "-v") for arg in sys.argv[1:]):
     try:
         sys.stdout.write(f"{_vinfo['app_name']} {_vinfo['version']}\n")
         sys.stdout.flush()
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("Falha ao imprimir versão em stdout: %s", exc)
     if __name__ == "__main__":
         sys.exit(0)
 
@@ -83,7 +78,7 @@ import wx
 
 import backend.main as bm
 from ui_wx.controller import StudioController
-from ui_wx.main_frame import EchosphereMainFrame
+from ui_wx.main_frame import EchosphereMainFrame, MODIFIER_KEYCODES, keycode_to_name
 
 
 def _is_port_in_use(host: str, port: int) -> bool:
@@ -139,6 +134,34 @@ class EchosphereWxApp(wx.App):
         self.main_frame.Raise()
         return True
 
+    def FilterEvent(self, event: wx.Event) -> int:
+        if (
+            self.controller is not None
+            and event.GetEventType() == wx.wxEVT_CHAR_HOOK
+            and isinstance(event, wx.KeyEvent)
+        ):
+            code = event.GetKeyCode()
+            if code not in MODIFIER_KEYCODES and not event.IsAutoRepeat():
+                win = wx.Window.FindFocus() or event.GetEventObject()
+                in_dialog = False
+                while isinstance(win, wx.Window):
+                    if isinstance(win, wx.Dialog):
+                        in_dialog = True
+                        break
+                    win = win.GetParent()
+                if in_dialog:
+                    key_name = keycode_to_name(code)
+                    if key_name:
+                        self.controller.record_key_press(
+                            key_name=key_name,
+                            code=key_name,
+                            ctrl=event.ControlDown(),
+                            alt=event.AltDown(),
+                            shift=event.ShiftDown(),
+                            is_repeat=False,
+                        )
+        return self.Event_Skip
+
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION} — Interface Nativa wxPython")
@@ -154,8 +177,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         try:
             sys.stdout.write(msg + "\n")
             sys.stdout.flush()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Falha ao exibir versão no CLI: %s", exc)
         return 0
 
     if not args.no_api:

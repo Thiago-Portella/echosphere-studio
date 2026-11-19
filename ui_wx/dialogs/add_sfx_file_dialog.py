@@ -2,27 +2,16 @@
 """Accessible dialog to anchor a direct audio file or built-in stem into a scene."""
 
 from __future__ import annotations
-
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
 import wx
-
-from backend.main import (
-    AnchorSfxRequest,
-    SfxPreviewRequest,
-    anchor_sfx,
-    audition_sfx_in_place,
-    preview_sfx_isolated,
-    state,
-)
+from backend.main import AnchorSfxRequest, SfxPreviewRequest, anchor_sfx, audition_sfx_in_place, preview_sfx_isolated, state
 from backend.models.project import SpatialPreset, StemLayer
-from ui_wx.focus_guard import schedule_safe_focus
+from ui_wx.focus_guard import bind_dialog_safe_close, is_auto_repeat, schedule_safe_focus
 
-AUDIO_WILDCARD = (
-    "Arquivos de Áudio (*.wav;*.mp3;*.ogg;*.flac;*.aiff;*.m4a)|"
-    "*.wav;*.mp3;*.ogg;*.flac;*.aiff;*.m4a|Todos (*.*)|*.*"
-)
+_LOGGER = logging.getLogger(__name__)
+AUDIO_WILDCARD = "Arquivos de Áudio (*.wav;*.mp3;*.ogg;*.flac;*.aiff;*.m4a)|*.wav;*.mp3;*.ogg;*.flac;*.aiff;*.m4a|Todos (*.*)|*.*"
 
 
 class AddSfxFileDialog(wx.Dialog):
@@ -33,41 +22,42 @@ class AddSfxFileDialog(wx.Dialog):
         (StemLayer.AMBIENCE, "Ambiência Contínua (Loop na Cena)"),
         (StemLayer.MUSIC, "Música / Trilha (Loop com Auto-Ducking)"),
     ]
-    ENTRY_MODES: List[Tuple[str, str]] = [
-        ("RIPPLE", "Abrir Espaço (Ripple na timeline)"),
-        ("OVERLAP", "Sobrepor Fala Anterior (Overlap)"),
-    ]
+    ENTRY_MODES: List[Tuple[str, str]] = [("RIPPLE", "Abrir Espaço (Ripple na timeline)"), ("OVERLAP", "Sobrepor Fala Anterior (Overlap)")]
+    DEFAULT_LAYER_GAIN: Dict[StemLayer, float] = {StemLayer.SFX: -2.0, StemLayer.AMBIENCE: -14.0, StemLayer.MUSIC: -8.0}
 
     def __init__(
-        self,
-        parent: Optional[wx.Window],
-        controller: Any,
-        word_id: Optional[str] = None,
-        origin_control: Optional[wx.Window] = None,
+        self, parent: Optional[wx.Window], controller: Any, word_id: Optional[str] = None,
+        origin_control: Optional[wx.Window] = None, initial_file_path: Optional[str] = None,
+        origin_element_id: str = "scene-events-manager-list",
     ) -> None:
         super().__init__(parent, title="Adicionar Efeito Sonoro / Áudio na Cena", size=(640, 440))
         self.ctrl = controller
         self.word_id = word_id or getattr(state.project, "selected_word_id", None)
-        self.origin_control = origin_control
+        self.origin_control, self.origin_element_id = origin_control, origin_element_id
         self.anchored_event: Optional[Dict[str, Any]] = None
         self.builtin_items: List[Dict[str, Any]] = state.sfx_librarian.list_builtin_stems(limit=60)
         self._build_ui()
+        if initial_file_path:
+            self.txt_path.SetValue(str(initial_file_path))
+            self.txt_name.SetValue(Path(str(initial_file_path)).stem)
+            self._apply_suggested_layer(str(initial_file_path))
         self._bind_events()
         self.CentreOnParent()
+        self._restore_origin_focus = bind_dialog_safe_close(
+            self, origin_control=self.origin_control, origin_element_id=self.origin_element_id,
+            controller=self.ctrl, origin_panel="SCRIPT",
+        )
         self.ctrl.record_focus_change("add-sfx-file-dialog", "SCRIPT")
-        schedule_safe_focus(self.txt_path, lambda: self.ctrl.announce(
+        self.ctrl.announce(
             "Adicionar Efeito Sonoro ou Áudio. Selecione um arquivo de áudio, ajuste camada e antecedência e pressione Enter para ancorar.",
             assertive=True,
-        ))
+        )
+        schedule_safe_focus(self.txt_path, delay_ms=30)
 
     def _build_ui(self) -> None:
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
-        root.Add(
-            wx.StaticText(panel, label="Escolha um arquivo de áudio no disco ou um stem integrado:"),
-            0, wx.ALL | wx.EXPAND, 8,
-        )
-
+        root.Add(wx.StaticText(panel, label="Escolha um arquivo de áudio no disco ou um stem integrado:"), 0, wx.ALL | wx.EXPAND, 8)
         path_row = wx.BoxSizer(wx.HORIZONTAL)
         self.txt_path = wx.TextCtrl(panel, value="")
         self.txt_path.SetName("Caminho do Arquivo de Áudio")
@@ -77,9 +67,7 @@ class AddSfxFileDialog(wx.Dialog):
         path_row.Add(self.btn_browse, 0)
         root.Add(path_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
 
-        builtin_choices = ["(Usar caminho do arquivo acima)"] + [
-            f"{it['name']} [{it.get('category', 'Efeitos')}]" for it in self.builtin_items
-        ]
+        builtin_choices = ["(Usar caminho do arquivo acima)"] + [f"{it['name']} [{it.get('category', 'Efeitos')}]" for it in self.builtin_items]
         self.choice_builtin = wx.Choice(panel, choices=builtin_choices)
         self.choice_builtin.SetName("Atalho para Stems Internos e IA")
         self.choice_builtin.SetSelection(0)
@@ -122,8 +110,8 @@ class AddSfxFileDialog(wx.Dialog):
         self.btn_audition = wx.Button(panel, label="Ouvir no &Contexto (A)")
         self.btn_anchor = wx.Button(panel, wx.ID_OK, label="A&ncorar na Cena (Enter)")
         self.btn_cancel = wx.Button(panel, wx.ID_CANCEL, label="Cancelar (Esc)")
-        for btn in (self.btn_preview, self.btn_audition):
-            btn_row.Add(btn, 0, wx.RIGHT, 6)
+        btn_row.Add(self.btn_preview, 0, wx.RIGHT, 6)
+        btn_row.Add(self.btn_audition, 0, wx.RIGHT, 6)
         btn_row.AddStretchSpacer()
         btn_row.Add(self.btn_anchor, 0, wx.RIGHT, 6)
         btn_row.Add(self.btn_cancel, 0)
@@ -141,44 +129,55 @@ class AddSfxFileDialog(wx.Dialog):
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 
     def _close_with(self, code: int) -> None:
-        self.ctrl.record_focus_change("scene-events-manager-list", "SCRIPT")
         if self.IsModal():
             self.EndModal(code)
         else:
             self.SetReturnCode(code)
             self.Hide()
-        if self.origin_control is not None:
-            schedule_safe_focus(self.origin_control)
+        self._restore_origin_focus()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
+        code, focused, is_repeat = event.GetKeyCode(), self.FindFocus(), is_auto_repeat(event)
         if code == wx.WXK_ESCAPE:
-            self._close_with(wx.ID_CANCEL)
+            if not is_repeat:
+                self._close_with(wx.ID_CANCEL)
             return
-        focused = self.FindFocus()
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            if not isinstance(focused, wx.Button) or focused is self.btn_anchor:
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.ControlDown() and not event.AltDown():
+            if isinstance(focused, wx.Choice) or (isinstance(focused, wx.Button) and focused is not self.btn_anchor):
+                event.Skip()
+                return
+            if not is_repeat:
                 self._on_anchor()
-                return
+            return
         if not isinstance(focused, wx.TextCtrl) and not event.ControlDown() and not event.AltDown():
-            if code == ord("P"):
-                self._on_preview()
-                return
-            if code == ord("A"):
-                self._on_audition()
-                return
+            if code == ord("P") and not is_repeat:
+                self._on_preview(); return
+            if code == ord("A") and not is_repeat:
+                self._on_audition(); return
         event.Skip()
 
+    def _apply_suggested_layer(self, file_path: str) -> None:
+        low, dur_s = str(file_path or "").lower(), 0.0
+        try:
+            dur_s = float(state.sfx_librarian.inspect_audio_file(file_path).get("duration_ms", 0) or 0) / 1000.0
+        except Exception as exc:
+            _LOGGER.debug("Falha ao inspecionar duração para sugestão de camada (%s): %s", file_path, exc)
+        if any(k in low for k in ("music", "musica", "música", "trilha", "piano", "song")) or dur_s >= 45.0:
+            self.choice_layer.SetSelection(2); self.choice_mode.SetSelection(1)
+        elif any(k in low for k in ("ambience", "ambiente", "ambiência", "fundo", "rain", "chuva", "wind", "vento")) or dur_s >= 20.0:
+            self.choice_layer.SetSelection(1); self.choice_mode.SetSelection(1)
+        else:
+            self.choice_layer.SetSelection(0); self.choice_mode.SetSelection(0)
+
     def _on_browse(self, _evt: wx.CommandEvent) -> None:
-        with wx.FileDialog(
-            self, "Selecionar Arquivo de Áudio", wildcard=AUDIO_WILDCARD, style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST
-        ) as fd:
+        with wx.FileDialog(self, "Selecionar Arquivo de Áudio", wildcard=AUDIO_WILDCARD, style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as fd:
             if fd.ShowModal() == wx.ID_OK:
                 picked = fd.GetPath()
                 self.txt_path.SetValue(picked)
                 self.choice_builtin.SetSelection(0)
                 if not self.txt_name.GetValue().strip():
                     self.txt_name.SetValue(Path(picked).stem)
+                self._apply_suggested_layer(picked)
                 self.ctrl.announce(f"Arquivo selecionado: {Path(picked).name}.", assertive=True)
         schedule_safe_focus(self.txt_path)
 
@@ -191,11 +190,9 @@ class AddSfxFileDialog(wx.Dialog):
                 self.txt_name.SetValue(item["name"])
 
     def _current_request_kwargs(self) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-        raw_path = self.txt_path.GetValue().strip()
-        idx = self.choice_builtin.GetSelection()
+        raw_path, idx = self.txt_path.GetValue().strip(), self.choice_builtin.GetSelection()
         sfx_id = self.builtin_items[idx - 1]["id"] if idx > 0 and (idx - 1) < len(self.builtin_items) else None
-        custom_name = self.txt_name.GetValue().strip() or None
-        return (raw_path or None), sfx_id, custom_name
+        return (raw_path or None), sfx_id, (self.txt_name.GetValue().strip() or None)
 
     def _on_preview(self) -> None:
         fpath, sfx_id, cname = self._current_request_kwargs()
@@ -211,8 +208,9 @@ class AddSfxFileDialog(wx.Dialog):
         spatial = self._spatial_presets[sp_idx] if sp_idx < len(self._spatial_presets) else SpatialPreset.CENTER_CLOSE
         self.ctrl.silence_announcer()
         res = audition_sfx_in_place(AnchorSfxRequest(
-            sfx_id=sfx_id, file_path=fpath, custom_name=cname, word_id=self.word_id,
-            layer=layer, spatial_preset=spatial, offset_ms=int(self.spin_offset.GetValue()), active_panel="SCRIPT",
+            sfx_id=sfx_id, file_path=fpath, custom_name=cname, word_id=self.word_id, layer=layer,
+            spatial_preset=spatial, gain_db=self.DEFAULT_LAYER_GAIN.get(layer, -2.0),
+            offset_ms=int(self.spin_offset.GetValue()), active_panel="SCRIPT",
         ))
         if not res.get("ok"):
             self.ctrl.announce(res.get("spoken", "Falha na audição em contexto."), assertive=True)
@@ -221,21 +219,20 @@ class AddSfxFileDialog(wx.Dialog):
         fpath, sfx_id, cname = self._current_request_kwargs()
         if not fpath and not sfx_id:
             self.ctrl.announce("Informe ou selecione um arquivo de áudio antes de ancorar.", assertive=True)
-            schedule_safe_focus(self.txt_path)
-            return
+            schedule_safe_focus(self.txt_path); return
         layer = self.LAYER_OPTIONS[max(0, self.choice_layer.GetSelection())][0]
         mode = self.ENTRY_MODES[max(0, self.choice_mode.GetSelection())][0]
         sp_idx = max(0, self.choice_spatial.GetSelection())
         spatial = self._spatial_presets[sp_idx] if sp_idx < len(self._spatial_presets) else SpatialPreset.CENTER_CLOSE
         res = anchor_sfx(AnchorSfxRequest(
-            sfx_id=sfx_id, file_path=fpath, custom_name=cname, word_id=self.word_id,
-            layer=layer, spatial_preset=spatial, offset_ms=int(self.spin_offset.GetValue()),
-            entry_mode=mode, loop_scene=(layer in (StemLayer.AMBIENCE, StemLayer.MUSIC)), active_panel="SCRIPT",
+            sfx_id=sfx_id, file_path=fpath, custom_name=cname, word_id=self.word_id, layer=layer,
+            spatial_preset=spatial, gain_db=self.DEFAULT_LAYER_GAIN.get(layer, -2.0),
+            offset_ms=int(self.spin_offset.GetValue()), entry_mode=mode,
+            loop_scene=(layer in (StemLayer.AMBIENCE, StemLayer.MUSIC)), active_panel="SCRIPT",
         ))
         if not res.get("ok"):
             self.ctrl.announce(res.get("spoken", "Falha ao ancorar o efeito sonoro."), assertive=True)
-            schedule_safe_focus(self.txt_path)
-            return
+            schedule_safe_focus(self.txt_path); return
         self.anchored_event = res.get("event")
         self.ctrl.announce(res.get("spoken", "Efeito sonoro ancorado na cena."), assertive=True)
         self.ctrl._notify_state_change()

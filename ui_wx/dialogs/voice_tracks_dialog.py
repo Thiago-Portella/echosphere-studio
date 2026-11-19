@@ -1,18 +1,7 @@
 # Role: controller
 """Diálogo Nativo de Gerenciamento de Faixas e Takes da Fala (`Shift+L` / `Alt+T`).
-
-Implementa todas as regras do Gerenciador de Faixas de Voz em `wx.Dialog` + `wx.ListCtrl`:
-- `Setas Cima/Baixo`: Navegam entre as faixas de voz da fala.
-- `Espaço`: Ativa ou desativa (Mute) a faixa selecionada.
-- `Enter`: Define a faixa como Voz Principal / Take Ativo Exclusivo.
-- `M`: Alterna entre Camadas Simultâneas (`SIMULTANEOUS`) e Take Exclusivo (`EXCLUSIVE`).
-- `Esquerda/Direita` ou `[` / `]`: Ajustam o volume em `-1/+1 dB` (`Shift` = `-3/+3 dB`) com
-  **Silêncio Absoluto no NVDA** (Regra 2: Escuta Crítica), anunciando apenas ao bater no teto
-  (`+24.0 dB`) ou piso (`-60.0 dB`).
-- `<` / `>` ou `,` / `.`: Ajustam o Pan (`-10%` / `+10%`, `Shift` = `20%`).
-- `Delete`: Exclui a faixa selecionada (se houver mais de 1 faixa).
-- `P`: Toca pré-escuta solo da faixa selecionada.
-- `AppsKey` / `Shift+F10`: Abre Menu de Contexto Nativo do Windows (`wx.Menu`).
+Atalhos: Setas (navega), Espaço (muta), Enter (principal), M (modo), Esq/Dir ou [/] (volume),
+,/. (pan com pré-escuta), E/Shift+E (espalhar estéreo), V (Rack VST), Delete (exclui), P (solo), Esc (fecha).
 """
 
 from __future__ import annotations
@@ -23,71 +12,54 @@ import wx
 
 import backend.main as bm
 from ui_wx.controller import StudioController
-from ui_wx.focus_guard import safe_focus
-from ui_wx.focus_guard import schedule_safe_focus
+from ui_wx.focus_guard import allow_tab_in_char, is_auto_repeat, schedule_safe_focus
+from ui_wx.script_text import clean_voice_track_label, format_speaker_group_short
 
 MIN_GAIN_DB = -60.0
 MAX_GAIN_DB = 24.0
 
 
 def format_source_type(source_type: Any) -> str:
-    norm = str(source_type or "").lower()
-    if norm == "elevenlabs":
-        return "ElevenLabs TTS"
-    if norm in ("mic", "microphone"):
-        return "Microfone / Overdub"
-    if norm in ("imported", "import"):
-        return "Arquivo Importado"
-    if norm == "demo_synth":
-        return "Sintetizador Demo"
-    return "Faixa de Áudio"
+    return {"elevenlabs": "ElevenLabs TTS", "mic": "Microfone / Overdub", "microphone": "Microfone / Overdub", "imported": "Arquivo Importado", "import": "Arquivo Importado", "demo_synth": "Sintetizador Demo"}.get(str(source_type or "").lower(), "Faixa de Áudio")
+
+
+def _format_pan_short(pan_val: float, verbose: bool = False) -> str:
+    if pan_val == 0:
+        return "Centro"
+    pct = abs(int(round(pan_val * 100)))
+    return f"{pct}% {'à Esquerda' if pan_val < 0 else 'à Direita'}" if verbose else f"{pct}% {'Esq' if pan_val < 0 else 'Dir'}"
 
 
 class VoiceTracksDialog(wx.Dialog):
     """Gerenciador de Faixas e Takes de Voz da Fala (`Shift+L` / `Alt+T`)."""
 
-    def __init__(
-        self,
-        parent: wx.Window,
-        controller: StudioController,
-        line_id: str,
-        selected_line_ids: Optional[List[str]] = None,
-        origin_element_id: str = "script-timeline-focus-zone",
-        origin_control: Optional[wx.Window] = None,
-    ) -> None:
-        super().__init__(
-            parent,
-            title="Gerenciador de Faixas e Takes da Fala (Shift+L)",
-            size=(780, 460),
-            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
-        )
+    def __init__(self, parent: wx.Window, controller: StudioController, line_id: str, selected_line_ids: Optional[List[str]] = None, origin_element_id: str = "script-timeline-focus-zone", origin_control: Optional[wx.Window] = None) -> None:
+        super().__init__(parent, title="Gerenciador de Faixas e Takes da Fala (Shift+L)", size=(780, 460), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.controller = controller
         self.line_id = line_id
         self.selected_line_ids = selected_line_ids or []
         self.origin_element_id = origin_element_id
         self.origin_control = origin_control
+        self.origin_panel: str = getattr(controller, "active_panel", "SCRIPT") or "SCRIPT"
+        self._closed_handled: bool = False
         self.selected_idx: int = 0
         self._optimistic_gains: Dict[str, float] = {}
-
+        self.open_vst_for_track_target_id: Optional[str] = None
         self._build_ui()
         self._refresh_tracks_list()
-
         line = self._get_current_line()
         tracks = self._get_tracks(line)
-        take_mode = getattr(line, "take_mode", "SIMULTANEOUS") if line else "SIMULTANEOUS"
-        is_exclusive = take_mode in ("EXCLUSIVE", "TAKE_EXCLUSIVE")
-
+        is_exclusive = (getattr(line, "take_mode", "SIMULTANEOUS") if line else "SIMULTANEOUS") in ("EXCLUSIVE", "TAKE_EXCLUSIVE")
         self.controller.record_focus_change("voice-tracks-listbox", "SCRIPT")
         if tracks:
+            spk_short = format_speaker_group_short(line) if line else "Personagem"
+            mode_short = "Take Exclusivo" if is_exclusive else "Camadas"
             self.controller.announce(
-                f"Gerenciador de Faixas e Takes em Modo de Foco da fala de {getattr(line, 'speaker', 'Personagem')}. "
-                f"{len(tracks)} faixa(s). Modo atual: {'Take Exclusivo' if is_exclusive else 'Camadas Simultâneas'}. "
-                "Setas Cima e Baixo navegam, Espaço ativa ou desativa, Enter define como principal, M alterna modo, "
-                "Colchetes ou Esquerda/Direita ajustam volume, Menor/Maior ajustam pan, Delete exclui faixa, P toca preview solo, Escape fecha."
+                f"Faixas de voz de {spk_short} ({len(tracks)} faixas, {mode_short}). "
+                f"{self._format_track_short(0, tracks, line)}"
             )
         else:
             self.controller.announce("Nenhuma faixa de áudio encontrada para esta fala.")
-
         schedule_safe_focus(self.list_ctrl)
 
     def _get_current_line(self) -> Optional[Any]:
@@ -106,19 +78,7 @@ class VoiceTracksDialog(wx.Dialog):
                 elif isinstance(t, dict):
                     out.append(dict(t))
             return out
-        return [
-            {
-                "id": getattr(line, "active_track_id", None) or f"trk-primary-{line.id}",
-                "label": f"Voz de {line.speaker}",
-                "speaker": line.speaker,
-                "source_type": "elevenlabs",
-                "enabled": True,
-                "volume": 1.0,
-                "gain_db": float(getattr(line, "gain_db", 0.0) or 0.0),
-                "pan": 0.0,
-                "is_primary": True,
-            }
-        ]
+        return [{"id": getattr(line, "active_track_id", None) or f"trk-primary-{line.id}", "label": f"Voz de {line.speaker}", "speaker": line.speaker, "source_type": "elevenlabs", "enabled": True, "volume": 1.0, "gain_db": float(getattr(line, "gain_db", 0.0) or 0.0), "pan": 0.0, "is_primary": True}]
 
     def _get_track_gain_db(self, trk: Dict[str, Any]) -> float:
         tid = str(trk.get("id", ""))
@@ -159,6 +119,8 @@ class VoiceTracksDialog(wx.Dialog):
         self.btn_toggle = wx.Button(self, label="&Ativar/Mutar (Espaço)")
         self.btn_primary = wx.Button(self, label="&Principal (Enter)")
         self.btn_mode = wx.Button(self, label="Alternar &Modo (M)")
+        self.btn_spread = wx.Button(self, label="&Espalhar Estéreo (E)")
+        self.btn_vst = wx.Button(self, label="Rack &VST da Faixa (V)")
         self.btn_solo = wx.Button(self, label="Preview &Solo (P)")
         self.btn_delete = wx.Button(self, label="E&xcluir Faixa (Delete)")
         self.btn_close = wx.Button(self, wx.ID_CANCEL, label="&Fechar (Escape)")
@@ -166,6 +128,8 @@ class VoiceTracksDialog(wx.Dialog):
         btn_sizer.Add(self.btn_toggle, 0, wx.RIGHT, 6)
         btn_sizer.Add(self.btn_primary, 0, wx.RIGHT, 6)
         btn_sizer.Add(self.btn_mode, 0, wx.RIGHT, 6)
+        btn_sizer.Add(self.btn_spread, 0, wx.RIGHT, 6)
+        btn_sizer.Add(self.btn_vst, 0, wx.RIGHT, 6)
         btn_sizer.Add(self.btn_solo, 0, wx.RIGHT, 6)
         btn_sizer.Add(self.btn_delete, 0, wx.RIGHT, 6)
         btn_sizer.AddStretchSpacer(1)
@@ -176,13 +140,17 @@ class VoiceTracksDialog(wx.Dialog):
         self.CentreOnParent()
 
         self.list_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_key_down)
+        self.list_ctrl.Bind(wx.EVT_CHAR, allow_tab_in_char)
         self.list_ctrl.Bind(wx.EVT_CONTEXT_MENU, self._on_context_menu)
         self.btn_toggle.Bind(wx.EVT_BUTTON, lambda _e: self.action_toggle_track())
         self.btn_primary.Bind(wx.EVT_BUTTON, lambda _e: self.action_set_primary())
         self.btn_mode.Bind(wx.EVT_BUTTON, lambda _e: self.action_toggle_mode())
+        self.btn_spread.Bind(wx.EVT_BUTTON, lambda _e: self.action_spread_stereo(False))
+        self.btn_vst.Bind(wx.EVT_BUTTON, lambda _e: self.action_open_track_vst())
         self.btn_solo.Bind(wx.EVT_BUTTON, lambda _e: self.action_preview_solo())
         self.btn_delete.Bind(wx.EVT_BUTTON, lambda _e: self.action_delete_track())
         self.btn_close.Bind(wx.EVT_BUTTON, lambda _e: self._close_dialog())
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
 
     def _refresh_tracks_list(self) -> None:
@@ -194,49 +162,24 @@ class VoiceTracksDialog(wx.Dialog):
 
         self.list_ctrl.Freeze()
         try:
-            if self.list_ctrl.GetItemCount() == len(tracks):
-                for idx, trk in enumerate(tracks):
-                    is_primary = bool(trk.get("is_primary") or trk.get("id") == active_track_id)
-                    role = ("Take Ativo" if is_exclusive else "Voz Principal") if is_primary else "Camada"
-                    state_lbl = "Ativa" if trk.get("enabled", True) else "Muda"
-                    gain_val = self._get_track_gain_db(trk)
-                    pan_val = float(trk.get("pan") or 0.0)
-                    pan_str = (
-                        "Centro"
-                        if pan_val == 0
-                        else f"{abs(int(round(pan_val * 100)))}% Esq"
-                        if pan_val < 0
-                        else f"{abs(int(round(pan_val * 100)))}% Dir"
-                    )
-                    self.list_ctrl.SetItem(idx, 0, str(idx + 1))
-                    self.list_ctrl.SetItem(idx, 1, str(trk.get("label") or trk.get("name") or "Sem nome"))
-                    self.list_ctrl.SetItem(idx, 2, format_source_type(trk.get("source_type")))
-                    self.list_ctrl.SetItem(idx, 3, role)
-                    self.list_ctrl.SetItem(idx, 4, state_lbl)
-                    self.list_ctrl.SetItem(idx, 5, f"{gain_val:+.1f} dB")
-                    self.list_ctrl.SetItem(idx, 6, pan_str)
-            else:
+            same_count = self.list_ctrl.GetItemCount() == len(tracks)
+            if not same_count:
                 self.list_ctrl.DeleteAllItems()
-                for idx, trk in enumerate(tracks):
-                    is_primary = bool(trk.get("is_primary") or trk.get("id") == active_track_id)
-                    role = ("Take Ativo" if is_exclusive else "Voz Principal") if is_primary else "Camada"
-                    state_lbl = "Ativa" if trk.get("enabled", True) else "Muda"
-                    gain_val = self._get_track_gain_db(trk)
-                    pan_val = float(trk.get("pan") or 0.0)
-                    pan_str = (
-                        "Centro"
-                        if pan_val == 0
-                        else f"{abs(int(round(pan_val * 100)))}% Esq"
-                        if pan_val < 0
-                        else f"{abs(int(round(pan_val * 100)))}% Dir"
-                    )
-                    row = self.list_ctrl.InsertItem(idx, str(idx + 1))
-                    self.list_ctrl.SetItem(row, 1, str(trk.get("label") or trk.get("name") or "Sem nome"))
-                    self.list_ctrl.SetItem(row, 2, format_source_type(trk.get("source_type")))
-                    self.list_ctrl.SetItem(row, 3, role)
-                    self.list_ctrl.SetItem(row, 4, state_lbl)
-                    self.list_ctrl.SetItem(row, 5, f"{gain_val:+.1f} dB")
-                    self.list_ctrl.SetItem(row, 6, pan_str)
+            for idx, trk in enumerate(tracks):
+                is_primary = bool(trk.get("is_primary") or trk.get("id") == active_track_id)
+                role = ("Take Ativo" if is_exclusive else "Voz Principal") if is_primary else "Camada"
+                state_lbl = "Ativa" if trk.get("enabled", True) else "Muda"
+                gain_val = self._get_track_gain_db(trk)
+                pan_str = _format_pan_short(float(trk.get("pan") or 0.0), verbose=False)
+                row = idx if same_count else self.list_ctrl.InsertItem(idx, str(idx + 1))
+                if same_count:
+                    self.list_ctrl.SetItem(row, 0, str(idx + 1))
+                self.list_ctrl.SetItem(row, 1, str(trk.get("label") or trk.get("name") or "Sem nome"))
+                self.list_ctrl.SetItem(row, 2, format_source_type(trk.get("source_type")))
+                self.list_ctrl.SetItem(row, 3, role)
+                self.list_ctrl.SetItem(row, 4, state_lbl)
+                self.list_ctrl.SetItem(row, 5, f"{gain_val:+.1f} dB")
+                self.list_ctrl.SetItem(row, 6, pan_str)
 
             if tracks:
                 self.selected_idx = max(0, min(len(tracks) - 1, self.selected_idx))
@@ -249,31 +192,52 @@ class VoiceTracksDialog(wx.Dialog):
         finally:
             self.list_ctrl.Thaw()
 
+    def _format_track_short(self, idx: int, tracks: List[Dict[str, Any]], line: Optional[Any]) -> str:
+        trk = tracks[idx]
+        take_mode = getattr(line, "take_mode", "SIMULTANEOUS") if line else "SIMULTANEOUS"
+        is_exclusive = take_mode in ("EXCLUSIVE", "TAKE_EXCLUSIVE")
+        is_primary = bool(trk.get("is_primary") or trk.get("id") == getattr(line, "active_track_id", None))
+        short_label = clean_voice_track_label(str(trk.get("label") or trk.get("name") or "Sem nome"))
+        gain_val = self._get_track_gain_db(trk)
+        extras: List[str] = []
+        if not trk.get("enabled", True):
+            extras.append("Muda")
+        if is_primary:
+            extras.append("Take Ativo" if is_exclusive else "Principal")
+        pan_val = float(trk.get("pan") or 0.0)
+        if abs(pan_val) >= 0.005:
+            extras.append(f"Pan {_format_pan_short(pan_val, verbose=False)}")
+        raw_src = str(trk.get("source_type") or "").lower()
+        if raw_src and raw_src != "elevenlabs":
+            extras.append(format_source_type(raw_src))
+        tail = f", {', '.join(extras)}" if extras else ""
+        return f"{idx + 1} de {len(tracks)}: {short_label}, {gain_val:+.1f} dB{tail}."
+
     def announce_track(self, idx: int) -> None:
         line = self._get_current_line()
         tracks = self._get_tracks(line)
         if not (0 <= idx < len(tracks)):
             return
-        trk = tracks[idx]
+        self.controller.announce(self._format_track_short(idx, tracks, line))
+
+    def announce_track_details(self) -> None:
+        line = self._get_current_line()
+        tracks = self._get_tracks(line)
+        if not (0 <= self.selected_idx < len(tracks)):
+            return
+        trk = tracks[self.selected_idx]
         take_mode = getattr(line, "take_mode", "SIMULTANEOUS") if line else "SIMULTANEOUS"
         is_exclusive = take_mode in ("EXCLUSIVE", "TAKE_EXCLUSIVE")
         is_primary = bool(trk.get("is_primary") or trk.get("id") == getattr(line, "active_track_id", None))
         primary_note = (" [Take Ativo]" if is_exclusive else " [Voz Principal]") if is_primary else " [Camada]"
         status_note = "Ativa" if trk.get("enabled", True) else "Muda / Desativada"
         gain_val = self._get_track_gain_db(trk)
-        pan_val = float(trk.get("pan") or 0.0)
-        pan_str = (
-            "Centro"
-            if pan_val == 0
-            else f"{abs(int(round(pan_val * 100)))}% à Esquerda"
-            if pan_val < 0
-            else f"{abs(int(round(pan_val * 100)))}% à Direita"
-        )
+        pan_str = _format_pan_short(float(trk.get("pan") or 0.0), verbose=True)
         src = format_source_type(trk.get("source_type"))
         label = trk.get("label") or trk.get("name") or "Sem nome"
         self.controller.announce(
-            f"Faixa {idx + 1} de {len(tracks)}: {label} [{src}]{primary_note}. "
-            f"Estado: {status_note}. Volume: {gain_val:.1f} dB. Pan: {pan_str}."
+            f"Faixa {self.selected_idx + 1} de {len(tracks)}: {label} [{src}]{primary_note}. "
+            f"Estado: {status_note}. Volume: {gain_val:+.1f} dB. Pan: {pan_str}."
         )
 
     def move_selection(self, delta: int) -> None:
@@ -299,15 +263,14 @@ class VoiceTracksDialog(wx.Dialog):
         trk = tracks[self.selected_idx]
         new_enabled = not bool(trk.get("enabled", True))
         label = trk.get("label") or trk.get("name") or "Faixa"
-        self.controller.announce(f"Faixa {label} {'ativada' if new_enabled else 'desativada'}.")
-        self.controller.record_client_action(
-            "VOICE_TRACK_TOGGLE",
-            f"Alternou ativação da faixa {label}: {new_enabled}",
-            {"track_id": trk.get("id"), "enabled": new_enabled},
-        )
-        bm.toggle_voice_track(bm.LineTrackToggleRequest(line_id=line.id, track_id=str(trk.get("id"))))
+        res = bm.toggle_voice_track(bm.LineTrackToggleRequest(line_id=line.id, track_id=str(trk.get("id"))))
+        if not res.get("ok"):
+            self.controller.announce(res.get("spoken") or "Não foi possível alterar o estado da faixa.")
+            return
+        self.controller.record_client_action("VOICE_TRACK_TOGGLE", f"Alternou ativação da faixa {label}: {new_enabled}", {"track_id": trk.get("id"), "enabled": new_enabled})
         self._refresh_tracks_list()
         self.controller._notify_state_change()
+        self.controller.announce(res.get("spoken") or f"Faixa {label} {'ativada' if new_enabled else 'desativada'}.")
 
     def action_set_primary(self) -> None:
         line = self._get_current_line()
@@ -318,20 +281,15 @@ class VoiceTracksDialog(wx.Dialog):
         take_mode = getattr(line, "take_mode", "SIMULTANEOUS")
         is_exclusive = take_mode in ("EXCLUSIVE", "TAKE_EXCLUSIVE")
         label = trk.get("label") or trk.get("name") or "Faixa"
-        msg = (
-            f"Take {label} definido como ativo exclusivo."
-            if is_exclusive
-            else f"Faixa {label} definida como voz principal da fala."
-        )
-        self.controller.announce(msg)
-        self.controller.record_client_action(
-            "VOICE_TRACK_PRIMARY",
-            msg,
-            {"track_id": trk.get("id")},
-        )
-        bm.set_primary_voice_track(bm.LineTrackPrimaryRequest(line_id=line.id, track_id=str(trk.get("id"))))
+        res = bm.set_primary_voice_track(bm.LineTrackPrimaryRequest(line_id=line.id, track_id=str(trk.get("id"))))
+        if not res.get("ok"):
+            self.controller.announce(res.get("spoken") or "Não foi possível definir a faixa principal.")
+            return
+        msg = f"Take {label} definido como ativo exclusivo." if is_exclusive else (res.get("spoken") or f"Faixa {label} definida como voz principal da fala.")
+        self.controller.record_client_action("VOICE_TRACK_PRIMARY", msg, {"track_id": trk.get("id")})
         self._refresh_tracks_list()
         self.controller._notify_state_change()
+        self.controller.announce(msg)
 
     def action_toggle_mode(self) -> None:
         line = self._get_current_line()
@@ -340,23 +298,18 @@ class VoiceTracksDialog(wx.Dialog):
         take_mode = getattr(line, "take_mode", "SIMULTANEOUS")
         is_exclusive = take_mode in ("EXCLUSIVE", "TAKE_EXCLUSIVE")
         target_mode = "SIMULTANEOUS" if is_exclusive else "EXCLUSIVE"
-        msg = (
-            "Modo de faixas alterado para Camadas Simultâneas."
-            if target_mode == "SIMULTANEOUS"
-            else "Modo de faixas alterado para Take Exclusivo."
-        )
-        self.controller.announce(msg)
-        self.controller.record_client_action(
-            "VOICE_TAKE_MODE_TOGGLE",
-            msg,
-            {"take_mode": target_mode},
-        )
-        bm.set_voice_track_mode(bm.LineTrackModeRequest(line_id=line.id, take_mode=target_mode))
+        res = bm.set_voice_track_mode(bm.LineTrackModeRequest(line_id=line.id, take_mode=target_mode))
+        if not res.get("ok"):
+            self.controller.announce(res.get("spoken") or "Não foi possível alternar o modo de faixas.")
+            return
+        msg = res.get("spoken") or ("Modo de faixas alterado para Camadas Simultâneas." if target_mode == "SIMULTANEOUS" else "Modo de faixas alterado para Take Exclusivo.")
+        self.controller.record_client_action("VOICE_TAKE_MODE_TOGGLE", msg, {"take_mode": target_mode})
         self._refresh_tracks_list()
         self.controller._notify_state_change()
+        self.controller.announce(msg)
 
     def action_adjust_gain(self, delta_db: float) -> None:
-        """Ajusta volume da faixa com Silêncio Cirúrgico do NVDA (fala apenas nos limites -60 ou +24 dB)."""
+        """Ajusta volume da faixa com Silêncio Cirúrgico do NVDA (fala apenas no limite retornado pelo backend)."""
         line = self._get_current_line()
         tracks = self._get_tracks(line)
         if not line or not tracks:
@@ -364,66 +317,76 @@ class VoiceTracksDialog(wx.Dialog):
         trk = tracks[self.selected_idx]
         tid = str(trk.get("id", ""))
         cur_gain = self._get_track_gain_db(trk)
-        next_gain = max(MIN_GAIN_DB, min(MAX_GAIN_DB, cur_gain + delta_db))
+        self.controller.silence_announcer()
+        batch_ids = self.selected_line_ids if len(self.selected_line_ids) > 1 else None
+        res = bm.set_voice_track_gain(bm.LineTrackGainRequest(line_id=line.id, track_id=tid, delta_db=delta_db, line_ids=batch_ids, auto_preview=True))
+        if not res.get("ok"):
+            self._optimistic_gains.pop(tid, None)
+            self.controller.announce(res.get("spoken") or "Não foi possível ajustar o volume da faixa.")
+            return
+        next_gain = float(res["gain_db"]) if isinstance(res.get("gain_db"), (int, float)) else max(MIN_GAIN_DB, min(MAX_GAIN_DB, cur_gain + delta_db))
         self._optimistic_gains[tid] = next_gain
-
-        hit_max = delta_db > 0 and next_gain >= MAX_GAIN_DB
-        hit_min = delta_db < 0 and next_gain <= MIN_GAIN_DB
-        if hit_max:
-            self.controller.announce(f"Limite máximo de volume atingido (+{MAX_GAIN_DB:.1f} dB).")
-        elif hit_min:
-            self.controller.announce(f"Limite mínimo de volume atingido ({MIN_GAIN_DB:.1f} dB).")
-        else:
-            self.controller.silence_announcer()
-
-        self.controller.record_client_action(
-            "VOICE_TRACK_GAIN",
-            f"Ajuste de volume: {delta_db:+.1f} dB ({next_gain:.1f} dB)",
-            {"track_id": tid, "delta_db": delta_db, "gain_db": next_gain, "hit_limit": hit_max or hit_min},
-        )
-
-        res = bm.set_voice_track_gain(
-            bm.LineTrackGainRequest(
-                line_id=line.id,
-                track_id=tid,
-                delta_db=delta_db,
-                line_ids=self.selected_line_ids if len(self.selected_line_ids) > 1 else None,
-                auto_preview=True,
-            )
-        )
-        if isinstance(res.get("gain_db"), (int, float)):
-            self._optimistic_gains[tid] = float(res["gain_db"])
+        self.controller.record_client_action("VOICE_TRACK_GAIN", f"Ajuste de volume: {delta_db:+.1f} dB ({next_gain:.1f} dB)", {"track_id": tid, "delta_db": delta_db, "gain_db": next_gain, "hit_limit": bool(res.get("hit_limit"))})
         if res.get("hit_limit") and res.get("limit_spoken"):
             self.controller.announce(res["limit_spoken"])
         self._refresh_tracks_list()
         self.controller._notify_state_change()
 
     def action_adjust_pan(self, delta_pan: float) -> None:
+        """Ajusta Pan da faixa com Escuta Crítica (Silêncio do NVDA + pré-escuta; fala só nos limites e centro)."""
         line = self._get_current_line()
         tracks = self._get_tracks(line)
         if not line or not tracks:
             return
         trk = tracks[self.selected_idx]
         tid = str(trk.get("id", ""))
-        cur_pan = float(trk.get("pan") or 0.0)
+        cur_pan = round(float(trk.get("pan") or 0.0), 2)
         next_pan = max(-1.0, min(1.0, round(cur_pan + delta_pan, 2)))
-        pan_desc = (
-            "Centro"
-            if next_pan == 0
-            else f"{abs(int(round(next_pan * 100)))}% à Esquerda"
-            if next_pan < 0
-            else f"{abs(int(round(next_pan * 100)))}% à Direita"
-        )
-        label = trk.get("label") or trk.get("name") or "Faixa"
-        self.controller.announce(f"Pan de {label}: {pan_desc}.")
-        self.controller.record_client_action(
-            "VOICE_TRACK_PAN",
-            f"Ajuste de pan: {next_pan:.2f}",
-            {"track_id": tid, "pan": next_pan},
-        )
-        bm.set_voice_track_pan(bm.LineTrackPanRequest(line_id=line.id, track_id=tid, delta_pan=delta_pan))
+        self.controller.silence_announcer()
+        batch_ids = self.selected_line_ids if len(self.selected_line_ids) > 1 else None
+        res = bm.set_voice_track_pan(bm.LineTrackPanRequest(line_id=line.id, track_id=tid, delta_pan=delta_pan, line_ids=batch_ids, auto_preview=True, update_cast=False))
+        if not res.get("ok"):
+            self.controller.announce(res.get("spoken") or "Não foi possível ajustar o pan da faixa.")
+            return
+        self.controller.record_client_action("VOICE_TRACK_PAN", f"Ajuste de pan: {next_pan:.2f}", {"track_id": tid, "pan": next_pan, "line_ids": self.selected_line_ids})
+        if res.get("hit_limit") and res.get("limit_spoken"):
+            self.controller.announce(res["limit_spoken"])
         self._refresh_tracks_list()
         self.controller._notify_state_change()
+
+    def action_spread_stereo(self, reverse: bool = False) -> None:
+        """Cicla modos de Auto-Espalhamento Estéreo nas faixas da fala ou seleção atual."""
+        line = self._get_current_line()
+        tracks = self._get_tracks(line)
+        if not line or not tracks:
+            return
+        if len(tracks) < 2:
+            self.controller.announce("O auto-espalhamento estéreo requer 2 ou mais faixas nesta fala.")
+            return
+        mode = "CYCLE_REV" if reverse else "CYCLE"
+        batch_ids = self.selected_line_ids if len(self.selected_line_ids) > 1 else None
+        res = bm.set_voice_track_pan(bm.LineTrackPanRequest(line_id=line.id, spread_mode=mode, line_ids=batch_ids, auto_preview=True, update_cast=False))
+        if not res.get("ok"):
+            self.controller.announce(res.get("spoken") or "Não foi possível aplicar o espalhamento estéreo.")
+            return
+        self.controller.record_client_action("VOICE_TRACK_SPREAD", f"Espalhamento estéreo ({mode}) na fala {line.id}", {"line_id": line.id, "mode": mode, "line_ids": self.selected_line_ids})
+        self._refresh_tracks_list()
+        self.controller._notify_state_change()
+        if res.get("spoken"):
+            self.controller.announce(res["spoken"])
+
+    def action_open_track_vst(self) -> None:
+        """Abre o Rack VST focado exclusivamente na faixa de voz selecionada."""
+        line = self._get_current_line()
+        tracks = self._get_tracks(line)
+        if not line or not tracks:
+            return
+        trk = tracks[self.selected_idx]
+        tid = str(trk.get("id", ""))
+        self.open_vst_for_track_target_id = f"{line.id}::{tid}"
+        self._closed_handled = True
+        self.controller.record_client_action("VOICE_TRACK_OPEN_VST", f"Abrindo Rack VST da faixa {trk.get('label', tid)}", {"target_id": self.open_vst_for_track_target_id})
+        self.EndModal(wx.ID_OK) if self.IsModal() else self.Close()
 
     def action_delete_track(self) -> None:
         line = self._get_current_line()
@@ -436,16 +399,15 @@ class VoiceTracksDialog(wx.Dialog):
         trk = tracks[self.selected_idx]
         tid = str(trk.get("id", ""))
         label = trk.get("label") or trk.get("name") or "Faixa"
-        self.controller.announce(f"Faixa {label} removida da fala.")
-        self.controller.record_client_action(
-            "VOICE_TRACK_DELETE",
-            f"Faixa removida: {label}",
-            {"track_id": tid},
-        )
-        bm.delete_voice_track(line_id=line.id, track_id=tid)
+        res = bm.delete_voice_track(line_id=line.id, track_id=tid)
+        if not res.get("ok"):
+            self.controller.announce(res.get("spoken") or "Não foi possível remover a faixa.")
+            return
         self.selected_idx = max(0, self.selected_idx - 1)
+        self.controller.record_client_action("VOICE_TRACK_DELETE", f"Faixa removida: {label}", {"track_id": tid})
         self._refresh_tracks_list()
         self.controller._notify_state_change()
+        self.controller.announce(res.get("spoken") or f"Faixa {label} removida da fala.")
 
     def action_preview_solo(self) -> None:
         line = self._get_current_line()
@@ -456,11 +418,7 @@ class VoiceTracksDialog(wx.Dialog):
         tid = str(trk.get("id", ""))
         label = trk.get("label") or trk.get("name") or "Faixa"
         self.controller.silence_announcer()
-        self.controller.record_client_action(
-            "VOICE_TRACK_SOLO_PREVIEW",
-            f"Preview solo da faixa {label}",
-            {"track_id": tid},
-        )
+        self.controller.record_client_action("VOICE_TRACK_SOLO_PREVIEW", f"Preview solo da faixa {label}", {"track_id": tid})
         bm.preview_voice_track(bm.LineTrackPreviewRequest(line_id=line.id, track_id=tid))
 
     def _on_context_menu(self, _event: wx.ContextMenuEvent) -> None:
@@ -468,6 +426,8 @@ class VoiceTracksDialog(wx.Dialog):
         m_toggle = menu.Append(wx.ID_ANY, "Ativar / Mutar Faixa\tEspaço")
         m_primary = menu.Append(wx.ID_ANY, "Definir como Voz Principal / Take Ativo\tEnter")
         m_mode = menu.Append(wx.ID_ANY, "Alternar Modo (Simultâneo / Exclusivo)\tM")
+        m_spread = menu.Append(wx.ID_ANY, "Espalhar Vozes em Palco Estéreo\tE")
+        m_vst = menu.Append(wx.ID_ANY, "Abrir Plugins VST desta Faixa\tV")
         menu.AppendSeparator()
         m_vol_up = menu.Append(wx.ID_ANY, "Aumentar Volume (+1 dB)\t]")
         m_vol_down = menu.Append(wx.ID_ANY, "Diminuir Volume (-1 dB)\t[")
@@ -478,6 +438,8 @@ class VoiceTracksDialog(wx.Dialog):
         self.Bind(wx.EVT_MENU, lambda _e: self.action_toggle_track(), m_toggle)
         self.Bind(wx.EVT_MENU, lambda _e: self.action_set_primary(), m_primary)
         self.Bind(wx.EVT_MENU, lambda _e: self.action_toggle_mode(), m_mode)
+        self.Bind(wx.EVT_MENU, lambda _e: self.action_spread_stereo(False), m_spread)
+        self.Bind(wx.EVT_MENU, lambda _e: self.action_open_track_vst(), m_vst)
         self.Bind(wx.EVT_MENU, lambda _e: self.action_adjust_gain(1.0), m_vol_up)
         self.Bind(wx.EVT_MENU, lambda _e: self.action_adjust_gain(-1.0), m_vol_down)
         self.Bind(wx.EVT_MENU, lambda _e: self.action_preview_solo(), m_solo)
@@ -489,7 +451,8 @@ class VoiceTracksDialog(wx.Dialog):
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         if code == wx.WXK_ESCAPE:
-            self._close_dialog()
+            if not is_auto_repeat(event):
+                self._close_dialog()
             return
         event.Skip()
 
@@ -500,6 +463,7 @@ class VoiceTracksDialog(wx.Dialog):
         shift = event.ShiftDown()
         ctrl = event.ControlDown()
         alt = event.AltDown()
+        rep = is_auto_repeat(event)
 
         if code == wx.WXK_DOWN:
             self.move_selection(1)
@@ -508,13 +472,24 @@ class VoiceTracksDialog(wx.Dialog):
             self.move_selection(-1)
             return
         if code == wx.WXK_SPACE:
-            self.action_toggle_track()
+            if not rep:
+                self.action_toggle_track()
             return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self.action_set_primary()
+            if not rep:
+                self.action_set_primary()
             return
         if ch == "m" and not ctrl and not alt:
-            self.action_toggle_mode()
+            if not rep:
+                self.action_toggle_mode()
+            return
+        if ch == "e" and not ctrl and not alt:
+            if not rep:
+                self.action_spread_stereo(reverse=shift)
+            return
+        if ch == "v" and not ctrl and not alt:
+            if not rep:
+                self.action_open_track_vst()
             return
         if (code in (wx.WXK_LEFT, wx.WXK_RIGHT) or ch in ("[", "]")) and not ctrl and not alt:
             step = 3.0 if shift else 1.0
@@ -526,19 +501,32 @@ class VoiceTracksDialog(wx.Dialog):
             is_left = ch in (",", "<")
             self.action_adjust_pan(-step if is_left else step)
             return
-        if code in (wx.WXK_DELETE, wx.WXK_BACK) and not ctrl and not alt:
-            self.action_delete_track()
+        if code == wx.WXK_DELETE and not ctrl and not alt:
+            if not rep:
+                self.action_delete_track()
             return
         if ch == "p" and not ctrl and not alt:
-            self.action_preview_solo()
+            if not rep:
+                self.action_preview_solo()
+            return
+        if ch == "h" and not ctrl and not alt:
+            if not rep:
+                self.announce_track_details()
             return
         event.Skip()
 
-    def _close_dialog(self) -> None:
-        if self.IsModal():
-            self.EndModal(wx.ID_CANCEL)
-        else:
-            self.Close()
-        safe_focus(self.origin_control)
-        self.controller.record_focus_change(self.origin_element_id, "SCRIPT")
+    def _finalize_close(self) -> None:
+        if self._closed_handled:
+            return
+        self._closed_handled = True
+        self.controller.record_focus_change(self.origin_element_id, self.origin_panel)
+        schedule_safe_focus(self.origin_control)
         self.controller.announce("Gerenciador de camadas de voz fechado.")
+
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        self._finalize_close()
+        event.Skip()
+
+    def _close_dialog(self) -> None:
+        self._finalize_close()
+        self.EndModal(wx.ID_CANCEL) if self.IsModal() else self.Close()

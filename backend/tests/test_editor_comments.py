@@ -16,7 +16,11 @@ from fastapi.testclient import TestClient
 from backend.main import app, state
 from backend.models.project import DialogueLine
 from backend.services import elevenlabs_service as el_mod
-from backend.services.editor_comments import split_editor_comment, strip_editor_comments
+from backend.services.editor_comments import (
+    format_line_comment_only_spoken,
+    split_editor_comment,
+    strip_editor_comments,
+)
 
 client = TestClient(app)
 
@@ -205,3 +209,30 @@ class TestRestEditorComments:
         ln = next(l for l in _all_lines() if l.id == line.id)
         assert ln.speaker == old_speaker
         assert ln.text == original_text
+
+    def test_format_and_palette_comment_only_command(self) -> None:
+        assert format_line_comment_only_spoken(None) == "Nenhum comentário nesta fala."
+        assert format_line_comment_only_spoken(["  ", ""]) == "Nenhum comentário nesta fala."
+        assert format_line_comment_only_spoken(["respirar antes"]) == "Comentário: respirar antes."
+        assert (
+            format_line_comment_only_spoken(["nota 1", "nota 2"])
+            == "Comentário: nota 1; nota 2."
+        )
+
+        state.open_project("proj-echosphere-demo")
+        ln = _all_lines()[0]
+        state.project.selected_line_id = ln.id
+        state.project.selected_word_id = ln.words[0].id if ln.words else None
+        ln.editor_notes = []
+
+        r_empty = state.cmd_parser.execute("/comentario", state.project)
+        assert r_empty["ok"] is True
+        assert r_empty["action"] == "LINE_COMMENT_READ"
+        assert r_empty["spoken"] == "Nenhum comentário nesta fala."
+
+        ln.editor_notes = ["entrar após o trovão"]
+        r_filled = state.cmd_parser.execute("/ler comentario", state.project)
+        assert r_filled["ok"] is True
+        assert r_filled["action"] == "LINE_COMMENT_READ"
+        assert r_filled["spoken"] == "Comentário: entrar após o trovão."
+        assert ln.text not in r_filled["spoken"]

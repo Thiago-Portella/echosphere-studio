@@ -10,14 +10,18 @@ Responsabilidades:
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import OrderedDict
+from fractions import Fraction
+import math
 from pathlib import Path
 from typing import Iterator, Optional
 import numpy as np
 import soundfile as sf
 from scipy import signal
 
+_LOGGER = logging.getLogger(__name__)
 DEFAULT_MAX_RAM_BYTES: int = 512 * 1024 * 1024  # 512 MB
 
 
@@ -69,21 +73,25 @@ class LruWavCache:
     def __delitem__(self, key: str) -> None:
         self.pop(key, None)
 
-    def put(self, key: str, value: np.ndarray) -> None:
-        if not isinstance(value, np.ndarray):
-            return
-        arr = np.ascontiguousarray(np.nan_to_num(value, nan=0.0, posinf=1.0, neginf=-1.0), dtype=np.float32)
+    def _store_sanitized(self, key: str, arr: np.ndarray) -> None:
         item_bytes = int(arr.nbytes)
         with self._lock:
             if key in self._store:
                 old = self._store.pop(key)
                 self._current_bytes -= int(old.nbytes)
-            # Se um único arquivo for maior que o limite total, ainda armazena sozinho após esvaziar
+            # Se um único arquivo exceder o limite, ainda pode ficar isolado se maior que max_bytes?
+            # Evicta entradas antigas até caber ou esvaziar
             while self._store and (self._current_bytes + item_bytes > self.max_bytes):
                 _, evicted = self._store.popitem(last=False)
                 self._current_bytes -= int(evicted.nbytes)
             self._store[key] = arr
             self._current_bytes = max(0, self._current_bytes + item_bytes)
+
+    def put(self, key: str, value: np.ndarray) -> None:
+        if not isinstance(value, np.ndarray):
+            return
+        arr = np.ascontiguousarray(np.nan_to_num(value, copy=True, nan=0.0, posinf=1.0, neginf=-1.0), dtype=np.float32)
+        self._store_sanitized(key, arr)
 
     def pop(self, key: str, default: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
         with self._lock:
@@ -118,11 +126,21 @@ class LruWavCache:
             elif sig.shape[1] > 2:
                 sig = sig[:, :2]
             if sr != self.target_sr and sr > 0 and sig.shape[0] > 0:
-                target_len = max(1, int(round(sig.shape[0] * (float(self.target_sr) / float(sr)))))
-                if target_len != sig.shape[0]:
-                    sig = signal.resample(sig, target_len, axis=0).astype(np.float32)
-            stereo = np.ascontiguousarray(np.nan_to_num(sig, nan=0.0, posinf=1.0, neginf=-1.0), dtype=np.float32)
-            self.put(path_str, stereo)
-            return stereo
-        except Exception:
+                in_sr = int(sr)
+                g = math.gcd(self.target_sr, in_sr)
+                up = self.target_sr // g
+                down = in_sr // g
+                if max(up, down) > 2048:
+                    frac = Fraction(self.target_sr, in_sr).limit_denominator(1024)
+                    up, down = frac.numerator, frac.denominator
+                if up != down:
+                    sig = signal.resample_poly(sig, up, down, axis=0).astype(np.float32)
+            stereo = np.ascontiguousarray(
+                np.nan_to_num(sig, copy=False, nan=0.0, posinf=1.0, neginf=-1.0),
+                dtype=np.float32,
+            )
+            self._store_sanitized(path_str, stereo)
+            return stereo.copy()
+        except Exception as exc:
+            _LOGGER.debug("Falha ao carregar áudio para cache LRU '%s': %s", path_str, exc)
             return None

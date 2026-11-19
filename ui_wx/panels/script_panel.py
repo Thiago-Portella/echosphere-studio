@@ -15,7 +15,18 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import wx
 
 import backend.main as bm
+from backend.engine.spatial_stack_policy import (
+    ACOUSTIC_PAINTER_PLUGIN_ID,
+    extract_stacked_spatial_presets,
+)
 from backend.models.project import SpatialPreset, StemLayer
+from backend.services.editor_comments import format_line_comment_only_spoken
+from ui_wx.clipboard_sfx_helper import (
+    handle_alt_e_exit_point,
+    handle_script_copy_sfx,
+    handle_script_copy_text,
+    handle_script_paste,
+)
 from ui_wx.controller import GenJob, StudioController
 from ui_wx.dialogs.cycle_dropdown_dialog import CycleDropdownDialog, CycleDropdownItem
 from ui_wx.dialogs.jump_dialog import JumpDirectDialog
@@ -32,8 +43,10 @@ from ui_wx.dialogs.unified_search_dialog import UnifiedSearchDialog
 from ui_wx.dialogs.voice_catalog_dialog import VoiceCatalogDialog
 from ui_wx.dialogs.voice_tracks_dialog import VoiceTracksDialog
 from ui_wx.script_text import (
+    clean_spoken_voice_name,
     extract_audio_tags,
     format_seconds,
+    format_speaker_group_short,
     get_line_speakers,
     strip_audio_tags,
 )
@@ -345,6 +358,10 @@ class ScriptTimelinePanel(wx.Panel):
 
         self._refresh_ui()
 
+    def _set_list_cell_if_changed(self, row: int, col: int, text: str) -> None:
+        if self.list_ctrl.GetItemText(row, col) != text:
+            self.list_ctrl.SetItem(row, col, text)
+
     def _refresh_ui(self) -> None:
         flat = self.flat_lines
         cur_g = self.current_global_idx
@@ -364,14 +381,14 @@ class ScriptTimelinePanel(wx.Panel):
                 gain_db = float(getattr(ln, "gain_db", 0.0) or 0.0)
                 time_str = f"{format_seconds(ln.start_ms)}–{format_seconds(ln.end_ms)}"
 
-                self.list_ctrl.SetItem(idx, 0, f"{f['l_idx'] + 1}/{len(sc.lines)}")
-                self.list_ctrl.SetItem(idx, 1, sc.title)
-                self.list_ctrl.SetItem(idx, 2, ln.speaker)
-                self.list_ctrl.SetItem(idx, 3, strip_audio_tags(ln.text) or "(fala vazia)")
-                self.list_ctrl.SetItem(idx, 4, tags or "—")
-                self.list_ctrl.SetItem(idx, 5, voice)
-                self.list_ctrl.SetItem(idx, 6, f"{gain_db:+.1f} dB")
-                self.list_ctrl.SetItem(idx, 7, time_str)
+                self._set_list_cell_if_changed(idx, 0, f"{f['l_idx'] + 1}/{len(sc.lines)}")
+                self._set_list_cell_if_changed(idx, 1, sc.title)
+                self._set_list_cell_if_changed(idx, 2, ln.speaker)
+                self._set_list_cell_if_changed(idx, 3, strip_audio_tags(ln.text) or "(fala vazia)")
+                self._set_list_cell_if_changed(idx, 4, tags or "—")
+                self._set_list_cell_if_changed(idx, 5, voice)
+                self._set_list_cell_if_changed(idx, 6, f"{gain_db:+.1f} dB")
+                self._set_list_cell_if_changed(idx, 7, time_str)
 
             if 0 <= cur_g < len(flat):
                 self.list_ctrl.SetItemState(
@@ -462,24 +479,42 @@ class ScriptTimelinePanel(wx.Panel):
             return ""
         return " (dentro da seleção)" if after_inside else " (fora da seleção)"
 
+    def _sync_controller_selection_context(self) -> Optional[Dict[str, Any]]:
+        resolved = self.resolve_selection(self.selection)
+        inside = self.is_inside_selection(self.current_global_idx, self.word_idx, resolved)
+        if resolved and inside:
+            if resolved.get("kind") == "lines":
+                ids = list(resolved["line_ids"])
+                first_ln = self.flat_lines[resolved["ga"]]["line"]
+                self.controller.selected_line_ids = ids
+                self.controller.active_selection_info = {
+                    "kind": "lines", "line_ids": ids, "count": len(ids),
+                    "start_ms": int(resolved["start_ms"]), "end_ms": int(resolved["end_ms"]),
+                    "first_line_id": first_ln.id, "first_word_id": first_ln.words[0].id if first_ln.words else None,
+                }
+            else:
+                ln_sel = resolved["line"]
+                sw = ln_sel.words
+                a_idx, b_idx = int(resolved["a"]), int(resolved["b"])
+                start_ms = ln_sel.start_ms if a_idx == 0 else int(resolved["start_ms"])
+                self.controller.selected_line_ids = []
+                self.controller.active_selection_info = {
+                    "kind": "words", "line_id": ln_sel.id, "word_count": b_idx - a_idx + 1, "text": resolved["text"],
+                    "start_ms": start_ms, "end_ms": int(resolved["end_ms"]), "first_word_id": sw[a_idx].id if sw else None,
+                }
+        else:
+            self.controller.selected_line_ids = []
+            self.controller.active_selection_info = None
+        return self.controller.active_selection_info
+
     def apply_selection(self, next_sel: Optional[Dict[str, Any]], telemetry_category: str) -> Optional[Dict[str, Any]]:
         self.selection = next_sel
         res = self.resolve_selection(next_sel)
+        self._sync_controller_selection_context()
         if res:
-            bm.set_script_selection(
-                bm.ScriptSelectionRequest(start_ms=int(res["start_ms"]), end_ms=int(res["end_ms"]), clear=False)
-            )
-            summary = (
-                f'Seleção de palavras: "{res["text"]}" ({res["b"] - res["a"] + 1} palavras)'
-                if res["kind"] == "words"
-                else f"Seleção de falas: {res['gb'] - res['ga'] + 1} falas"
-            )
-            self.controller.record_client_action(
-                telemetry_category,
-                summary,
-                {"kind": res["kind"], "start_ms": res["start_ms"], "end_ms": res["end_ms"]},
-                panel="SCRIPT",
-            )
+            bm.set_script_selection(bm.ScriptSelectionRequest(start_ms=int(res["start_ms"]), end_ms=int(res["end_ms"]), clear=False))
+            summary = f'Seleção de palavras: "{res["text"]}" ({res["b"] - res["a"] + 1} palavras)' if res["kind"] == "words" else f"Seleção de falas: {res['gb'] - res['ga'] + 1} falas"
+            self.controller.record_client_action(telemetry_category, summary, {"kind": res["kind"], "start_ms": res["start_ms"], "end_ms": res["end_ms"]}, panel="SCRIPT")
         else:
             bm.set_script_selection(bm.ScriptSelectionRequest(clear=True))
         self._refresh_ui()
@@ -505,11 +540,19 @@ class ScriptTimelinePanel(wx.Panel):
         cast = self.controller.project.voice_cast.get((speaker or "").upper())
         if not cast:
             return "Voz Padrão"
-        return str(cast.voice_name).split("(")[0].strip()
+        return clean_spoken_voice_name(str(cast.voice_name))
 
     def get_editor_notes_spoken(self, ln: Any) -> str:
         notes = [n.strip() for n in (getattr(ln, "editor_notes", None) or []) if n and n.strip()]
         return f" Comentário do editor: {'; '.join(notes)}." if notes else ""
+
+    def format_credits_status_short(self, res: Dict[str, Any]) -> str:
+        sub = res.get("subscription") or {}
+        rem = int(sub.get("remaining_credits", 10000) or 0)
+        lim = int(sub.get("character_limit", 10000) or 10000)
+        mode_short = "Estúdio v4" if str(res.get("quality_mode", "DRAFT_FLASH")) == "STUDIO_V3" else "Rascunho v4 Turbo"
+        line_cred = float(res.get("current_line_estimated_credits", 0.0) or 0.0)
+        return f"{rem} de {lim} créditos ({mode_short}, {line_cred} créditos nesta fala)."
 
     def get_line_track_notes(self, ln: Any) -> str:
         if not ln:
@@ -532,6 +575,19 @@ class ScriptTimelinePanel(wx.Panel):
         overdub_note = " [contém overdub]" if has_overdub else ""
         return f"{track_note}{overdub_note}"
 
+    def describe_word_selection_short(
+        self,
+        res: Optional[Dict[str, Any]],
+        edge_word_text: str,
+        is_home_end: bool = False,
+    ) -> str:
+        if not res:
+            return ""
+        n = res["b"] - res["a"] + 1
+        word_noun = "palavra" if n == 1 else "palavras"
+        prefix = f'Até "{edge_word_text}"' if is_home_end else f'"{edge_word_text}"'
+        return f"{prefix} (seleção: {n} {word_noun})"
+
     def line_announcement(
         self,
         ln: Any,
@@ -541,7 +597,8 @@ class ScriptTimelinePanel(wx.Panel):
         prev_line: Optional[Any] = None,
     ) -> str:
         spoken = strip_audio_tags(ln.text) or "fala vazia"
-        out = f"{ln.speaker}: {spoken} ({idx_in_scene + 1} de {total_in_scene})"
+        spk_display = format_speaker_group_short(ln)
+        out = f"{spk_display}: {spoken} ({idx_in_scene + 1} de {total_in_scene})"
         out += self.get_line_track_notes(ln)
         tags = ", ".join(extract_audio_tags(ln.text))
         prev_tags = ", ".join(extract_audio_tags(prev_line.text)) if prev_line else ""
@@ -552,16 +609,12 @@ class ScriptTimelinePanel(wx.Panel):
         if self.last_voice_by_speaker.get(spk_key) != voice:
             self.last_voice_by_speaker[spk_key] = voice
             out += f". Voz: {voice}"
-        sfx_count = (
-            len([ev for ev in scene.scene_events if any(w.id == ev.anchor_word_id for w in ln.words)])
-            if scene
-            else 0
-        )
+        sfx_count = len([ev for ev in scene.scene_events if any(w.id == ev.anchor_word_id for w in ln.words)]) if scene else 0
         if sfx_count > 0:
             out += f" ({sfx_count} efeitos ancorados)"
-        out += "."
-        out += self.get_editor_notes_spoken(ln)
-        return out
+        if any(n and n.strip() for n in (getattr(ln, "editor_notes", None) or [])):
+            out += " (com nota)"
+        return f"{out}."
 
     def line_details(self, ln: Any, idx_in_scene: int, total_in_scene: int, scene: Optional[Any]) -> str:
         tags = extract_audio_tags(ln.text)
@@ -574,10 +627,25 @@ class ScriptTimelinePanel(wx.Panel):
         )
         gain_db = float(getattr(ln, "gain_db", 0.0) or 0.0)
         gain_sign = "+" if gain_db >= 0 else ""
+        vol_text = f"Volume: {gain_sign}{gain_db:.1f} dB"
+        v_tracks = getattr(ln, "voice_tracks", None) or []
+        unique_track_spks: List[str] = []
+        for trk in v_tracks:
+            t_spk = (getattr(trk, "speaker", None) or "").strip().upper()
+            if t_spk and t_spk not in unique_track_spks:
+                unique_track_spks.append(t_spk)
+        if len(v_tracks) > 1 and len(unique_track_spks) > 1:
+            trk_vol_parts: List[str] = []
+            for trk in v_tracks:
+                t_lbl = (getattr(trk, "speaker", None) or getattr(trk, "label", None) or "Voz").strip()
+                t_gain = float(getattr(trk, "gain_db", 0.0) or 0.0)
+                t_sign = "+" if t_gain >= 0 else ""
+                trk_vol_parts.append(f"{t_lbl}: {t_sign}{t_gain:.1f} dB")
+            vol_text += f" ({', '.join(trk_vol_parts)})"
         parts = [
             f"Detalhes da fala {idx_in_scene + 1} de {total_in_scene}{f', {scene.title}' if scene else ''}",
             f"Personagem {ln.speaker}, voz {voice}",
-            f"Volume: {gain_sign}{gain_db:.1f} dB",
+            vol_text,
             f"Tags de instrução: {', '.join(tags) if tags else 'nenhuma'}",
             f"De {format_seconds(ln.start_ms)} a {format_seconds(ln.end_ms)}",
         ]
@@ -613,6 +681,11 @@ class ScriptTimelinePanel(wx.Panel):
                 for s in sfx
             ]
             parts.append(f"Efeitos ancorados: {', '.join(sfx_descs)}")
+        from backend.engine.dialogue_hygiene_policy import describe_hygiene_mode, resolve_effective_hygiene_mode
+        spk_k = (ln.speaker or "").strip().upper()
+        cast_m = self.controller.project.voice_cast.get(spk_k)
+        eff_h = resolve_effective_hygiene_mode(getattr(ln, "hygiene_mode", "INHERIT"), getattr(cast_m, "voice_profile", None), getattr(self.controller.project.settings, "default_hygiene_mode", "SMOOTH"))
+        parts.append(f"Higiene vocal: {describe_hygiene_mode(eff_h)}")
         return f"{'. '.join(parts)}.{self.get_editor_notes_spoken(ln)}"
 
     def word_announcement(self, w_idx: int) -> str:
@@ -621,17 +694,17 @@ class ScriptTimelinePanel(wx.Panel):
             return ""
         w = ln.words[w_idx]
         anchored = self.get_anchored_events_for_word(w.id)
+        sfx_label = ""
         if anchored:
             labels = [
-                f"{a.name} ({abs(int(getattr(a, 'offset_ms', 0) or 0)) / 1000.0:.1f}s antes)"
-                if int(getattr(a, "offset_ms", 0) or 0) < 0
-                else a.name
+                f"{a.name} ({abs(int(getattr(a, 'offset_ms', 0) or 0)) / 1000.0:.1f}s antes)" if int(getattr(a, "offset_ms", 0) or 0) < 0 else a.name
                 for a in anchored
             ]
             sfx_label = f". Âncora ativa: {', '.join(labels)}"
-        else:
-            sfx_label = ""
-        return f"{w.text}{sfx_label}"
+        sc = self.current_scene
+        kfs = [ev.name for ev in (getattr(sc, "scene_events", None) or []) if any(kf.anchor_word_id == w.id for kf in (getattr(ev, "automation_keyframes", None) or []))] if sc else []
+        auto_lbl = f". Automação em {', '.join(kfs)}" if kfs else ""
+        return f"{w.text}{sfx_label}{auto_lbl}"
 
     # ---------- Movimentação de Fala e Palavra ----------
     def move_to_global(self, g: int) -> None:
@@ -650,6 +723,7 @@ class ScriptTimelinePanel(wx.Panel):
             f["line"].id,
             f["scene"].id,
         )
+        self._sync_controller_selection_context()
         self._refresh_ui()
 
     def move_to_word(self, w_idx: int) -> None:
@@ -660,6 +734,7 @@ class ScriptTimelinePanel(wx.Panel):
         self.word_idx = w_idx
         w = ln.words[w_idx]
         self.controller.select_word_cursor(w.id, w.start_ms, ln.id, sc.id)
+        self._sync_controller_selection_context()
         self._refresh_ui()
 
     def announce_line_at(self, g: int, prefix: str = "", suffix: str = "", prev_line: Optional[Any] = None) -> None:
@@ -729,7 +804,7 @@ class ScriptTimelinePanel(wx.Panel):
             }
             self.move_to_word(final_w)
             res = self.apply_selection(final_sel, "SELECTION_EXTEND" if same_sel else "SELECTION_START")
-            self.controller.announce(f'"{words[final_w].text}" — {self.describe_selection(res)}')
+            self.controller.announce(self.describe_word_selection_short(res, words[final_w].text, is_home_end=False))
             return True
 
         # 2. Seleção: Shift + Cima/Baixo (Falas inteiras)
@@ -770,7 +845,7 @@ class ScriptTimelinePanel(wx.Panel):
             }
             self.move_to_word(final_w)
             res = self.apply_selection(final_sel, "SELECTION_EXTEND" if same_sel else "SELECTION_START")
-            self.controller.announce(f'"{words[final_w].text}" — {self.describe_selection(res)}')
+            self.controller.announce(self.describe_word_selection_short(res, words[final_w].text, is_home_end=True))
             return True
 
         # 4. Seleção: Ctrl + Shift + Home / End (até início / fim da cena)
@@ -802,6 +877,8 @@ class ScriptTimelinePanel(wx.Panel):
 
         # 5. Escape: Limpa a seleção (Regra 1)
         if key_code == wx.WXK_ESCAPE and not ctrl and not alt:
+            if is_repeat:
+                return True
             if self.selection or self.pending_anchor:
                 self.pending_anchor = None
                 self.apply_selection(None, "SELECTION_CLEARED")
@@ -814,71 +891,7 @@ class ScriptTimelinePanel(wx.Panel):
         if key_code == wx.WXK_SPACE and not alt:
             if is_repeat:
                 return True
-            if self.controller.is_currently_playing():
-                self.controller.pause_playback()
-                return True
-            loop = bool(shift)
-            if ctrl:
-                start_ms = (
-                    cur_word.start_ms
-                    if cur_word
-                    else (cur_line.start_ms if cur_line else self.controller.project.cursor_ms)
-                )
-                self.controller.start_playback(
-                    cursor_ms=start_ms,
-                    mode="CONTINUOUS",
-                    line_id=cur_line.id if cur_line else None,
-                    word_id=cur_word.id if cur_word else None,
-                    loop=loop,
-                )
-                return True
-            if resolved and inside:
-                if resolved["kind"] == "words":
-                    first_word = resolved["line"].words[resolved["a"]]
-                    start_ms = resolved["line"].start_ms if resolved["a"] == 0 else resolved["start_ms"]
-                    self.controller.record_client_action(
-                        "SELECTION_PLAY",
-                        f'Reproduzindo seleção "{resolved["text"]}"{" em loop" if loop else ""}',
-                        {"start_ms": start_ms, "end_ms": resolved["end_ms"], "loop": loop},
-                    )
-                    self.controller.start_playback(
-                        cursor_ms=start_ms,
-                        duration_ms=max(50, resolved["end_ms"] - start_ms),
-                        mode="LINE_ONLY",
-                        line_id=resolved["line"].id,
-                        word_id=first_word.id if first_word else None,
-                        loop=loop,
-                    )
-                else:
-                    first_f = flat[resolved["ga"]]
-                    self.controller.record_client_action(
-                        "SELECTION_PLAY",
-                        f'Reproduzindo {resolved["gb"] - resolved["ga"] + 1} falas selecionadas{" em loop" if loop else ""}',
-                        {"start_ms": resolved["start_ms"], "end_ms": resolved["end_ms"], "loop": loop},
-                    )
-                    self.controller.start_playback(
-                        cursor_ms=resolved["start_ms"],
-                        duration_ms=max(50, resolved["end_ms"] - resolved["start_ms"]),
-                        mode="CONTINUOUS",
-                        line_id=first_f["line"].id,
-                        word_id=first_f["line"].words[0].id if first_f["line"].words else None,
-                        loop=loop,
-                    )
-                return True
-            if cur_line:
-                start_ms = (
-                    cur_line.start_ms
-                    if (not cur_word or self.word_idx == 0)
-                    else cur_word.start_ms
-                )
-                self.controller.start_playback(
-                    cursor_ms=start_ms,
-                    mode="LINE_ONLY",
-                    line_id=cur_line.id,
-                    word_id=cur_word.id if cur_word else None,
-                    loop=loop,
-                )
-            return True
+            return self.trigger_contextual_space_playback(loop=bool(shift), ctrl=bool(ctrl))
 
         # 7. Saltar entre Cenas: Ctrl + Seta Cima / Baixo
         if ctrl and not alt and not shift and key_code == wx.WXK_DOWN:
@@ -980,36 +993,35 @@ class ScriptTimelinePanel(wx.Panel):
             )
             if res.get("hit_limit") and res.get("limit_spoken"):
                 self.controller.announce(res["limit_spoken"])
-            self._refresh_ui()
             self.controller._notify_state_change()
             return True
 
-        # 8b. Alt+Seta Esquerda / Direita (e Alt+Shift+Setas): Ajuste de Pausa Dramática / Sobreposição entre Falas (Silêncio Cirúrgico — Regra 2)
+        # 8b. Alt+Seta Esquerda/Direita: Pausa da Fala (1ª palavra) ou Micro-Pausa Interna (2ª+ palavra)
         if alt and not ctrl and key_code in (wx.WXK_LEFT, wx.WXK_RIGHT):
-            if not cur_line:
-                return True
-            step_ms = 500 if shift else 100
-            delta_ms = step_ms if key_code == wx.WXK_RIGHT else -step_ms
-            sel_line_ids: Optional[List[str]] = None
-            if resolved and inside and resolved["kind"] == "lines":
-                sel_line_ids = resolved["line_ids"]
+            if is_repeat or not cur_line: return True
+            delta_ms = (500 if shift else 100) * (1 if key_code == wx.WXK_RIGHT else -1)
+            sel_line_ids = resolved["line_ids"] if (resolved and inside and resolved["kind"] == "lines") else None
             self.controller.silence_announcer()
-            res = bm.adjust_script_timing(
-                bm.ScriptAdjustTimingRequest(
-                    line_id=cur_line.id,
-                    delta_ms=delta_ms,
-                    line_ids=sel_line_ids,
-                    auto_preview=True,
-                    active_panel="SCRIPT",
-                )
-            )
-            if res.get("hit_limit") and res.get("limit_spoken"):
-                self.controller.announce(res["limit_spoken"])
-            self.sync_from_project()
-            self.controller._notify_state_change()
+            if self.word_idx >= 1 and cur_word and not sel_line_ids:
+                from backend.services.workstation_pro_service import adjust_contextual_word_or_line_timing
+                res = adjust_contextual_word_or_line_timing(self.controller.project, self.controller.audio_engine, cur_line.id, cur_word.id, delta_ms, auto_preview=True)
+            else:
+                res = bm.adjust_script_timing(bm.ScriptAdjustTimingRequest(line_id=cur_line.id, delta_ms=delta_ms, line_ids=sel_line_ids, auto_preview=True, active_panel="SCRIPT"))
+            if res.get("hit_limit") and res.get("limit_spoken"): self.controller.announce(res["limit_spoken"])
+            self.sync_from_project(); self.controller._notify_state_change()
             return True
 
-        # 8c. Alt+C: Abrir Gerenciador Estrutural de Cenas
+        # 8c. Alt+C: Gerenciador de Cenas | Alt+L: Auto-Level | Alt+V: Expressão e Pronúncia
+        if ch == "l" and alt and not ctrl and not shift and not is_repeat:
+            from backend.services.workstation_pro_service import auto_level_project_dialogues
+            res = auto_level_project_dialogues(self.controller.project, self.controller.audio_engine, scope="SCENE")
+            self.sync_from_project(); self.controller.announce(res["spoken"])
+            return True
+        if ch == "v" and alt and not ctrl and not shift and not is_repeat and cur_line:
+            from ui_wx.dialogs.studio_diagnostics_dialogs import LineVoiceExpressionDialog
+            dlg = LineVoiceExpressionDialog(self, self.controller, cur_line, origin_control=self.list_ctrl)
+            dlg.ShowModal(); dlg.Destroy(); self.sync_from_project()
+            return True
         if ch == "c" and alt and not ctrl and not shift:
             if is_repeat:
                 return True
@@ -1122,12 +1134,9 @@ class ScriptTimelinePanel(wx.Panel):
             self.controller.announce(f"{self.word_announcement(next_w)}{note}")
             return True
 
-        # 13. Tab / Shift+Tab / Ctrl+Tab: Navegar Efeitos Sonoros Ancorados na Cena Atual
-        if key_code == wx.WXK_TAB and not alt:
+        # 13. Tab / Shift+Tab: Navegar Efeitos Sonoros Ancorados na Cena Atual
+        if key_code == wx.WXK_TAB and not alt and not ctrl:
             if is_repeat:
-                return True
-            if ctrl:
-                self._open_markers_dropdown()
                 return True
             events = (getattr(cur_scene, "scene_events", None) or []) if cur_scene else []
             if not events:
@@ -1151,16 +1160,14 @@ class ScriptTimelinePanel(wx.Panel):
             self.open_insert_lines_dialog(pos)
             return True
 
-        # 15. H: Detalhes Completos da Fala Atual
+        # 15. H: Detalhes Completos da Fala Atual | Shift+H: Ler Apenas o Comentário da Fala
         if ch == "h" and not ctrl and not alt:
-            if is_repeat or not cur_line:
+            if is_repeat or not cur_line: return True
+            if shift:
+                self.announce_line_comment()
                 return True
             self.controller.announce(self.line_details(cur_line, self.line_idx, len(lines), cur_scene))
-            self.controller.record_client_action(
-                "LINE_DETAILS",
-                f"Detalhes da fala {cur_line.id}",
-                {"line_id": cur_line.id},
-            )
+            self.controller.record_client_action("LINE_DETAILS", f"Detalhes da fala {cur_line.id}", {"line_id": cur_line.id})
             return True
 
         # 16. U: Status da Fila de Geração em Segundo Plano
@@ -1170,20 +1177,7 @@ class ScriptTimelinePanel(wx.Panel):
             self.controller.announce_queue_status()
             return True
 
-        # 17. Enter / Ctrl+Enter: Ouvir fala atual a partir da palavra
-        if key_code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not alt:
-            if is_repeat or not cur_line:
-                return True
-            start_ms = cur_word.start_ms if cur_word else cur_line.start_ms
-            self.controller.start_playback(
-                cursor_ms=start_ms,
-                mode="CONTINUOUS" if ctrl else "LINE_ONLY",
-                line_id=cur_line.id,
-                word_id=cur_word.id if cur_word else None,
-            )
-            return True
-
-        # 18. J, K, L e Shift+L / Alt+T (Gerenciador de Faixas de Voz)
+        # 18. J, L e Shift+L (Gerenciador de Faixas de Voz)
         if ch == "j" and not ctrl and not alt:
             if not words or not cur_line or not cur_scene:
                 return True
@@ -1200,21 +1194,7 @@ class ScriptTimelinePanel(wx.Panel):
             self.controller.start_playback(cursor_ms=w.start_ms, mode="LINE_ONLY", line_id=cur_line.id, word_id=w.id)
             return True
 
-        if ch == "k" and not ctrl and not alt:
-            if is_repeat:
-                return True
-            if self.controller.project.is_playing:
-                self.controller.pause_playback()
-            elif cur_line:
-                self.controller.start_playback(
-                    cursor_ms=cur_word.start_ms if cur_word else self.controller.project.cursor_ms,
-                    mode="LINE_ONLY",
-                    line_id=cur_line.id,
-                    word_id=cur_word.id if cur_word else None,
-                )
-            return True
-
-        if (ch == "l" and shift and not ctrl and not alt) or (ch == "t" and alt and not ctrl):
+        if ch == "l" and shift and not ctrl and not alt:
             if is_repeat or not cur_line:
                 return True
             self.open_voice_tracks_dialog()
@@ -1222,6 +1202,12 @@ class ScriptTimelinePanel(wx.Panel):
 
         if ch == "l" and not shift and not ctrl and not alt:
             if not words or not cur_line or not cur_scene:
+                return True
+            if resolved and inside and resolved["kind"] == "words" and len(getattr(cur_line, "voice_tracks", []) or []) >= 2:
+                if is_repeat:
+                    return True
+                from ui_wx.studio_pro_actions import trigger_script_word_comping
+                trigger_script_word_comping(self, cur_line, words[resolved["a"]].id, words[resolved["b"]].id)
                 return True
             if self.word_idx >= len(words) - 1:
                 self.controller.announce(f"Fim da fala: {words[-1].text}")
@@ -1232,17 +1218,11 @@ class ScriptTimelinePanel(wx.Panel):
             self.controller.start_playback(cursor_ms=w.start_ms, mode="LINE_ONLY", line_id=cur_line.id, word_id=w.id)
             return True
 
-        # 19. Shift+E: Gerenciador de Efeitos Sonoros Ancorados na Cena | E: Abrir Bibliotecário SFX para a palavra atual
+        # 19. E: Gerenciador Unificado de Efeitos Sonoros da Cena | Alt+E: Ponto de Saída de Fundo
         if ch == "e" and alt and not ctrl:
             if is_repeat:
                 return True
             self.set_exit_anchor_point_at_cursor()
-            return True
-
-        if ch == "e" and shift and not ctrl and not alt:
-            if is_repeat:
-                return True
-            self._open_markers_dropdown()
             return True
 
         if ch == "e" and not shift and not ctrl and not alt:
@@ -1261,79 +1241,39 @@ class ScriptTimelinePanel(wx.Panel):
             bm.preview_cut(word_id=cur_word.id)
             return True
 
-        # 21. [ e ]: Marcar Início e Fim de Seleção
-        if ch == "[" and not ctrl and not alt:
-            if is_repeat or not cur_line or not cur_word:
-                return True
-            self.pending_anchor = {"line_id": cur_line.id, "word_id": cur_word.id}
-            self.apply_selection(
-                {"kind": "words", "line_id": cur_line.id, "anchor_word_id": cur_word.id, "focus_word_id": cur_word.id},
-                "SELECTION_START",
-            )
-            self.controller.announce(
-                f'Início de seleção marcado em "{cur_word.text}" ({cur_word.start_ms / 1000.0:.2f}s).'
-            )
-            return True
-
-        if ch == "]" and not ctrl and not alt:
-            if is_repeat or not cur_line or not cur_word:
-                return True
-            anchor = (
-                self.pending_anchor
-                or (
-                    {"line_id": self.selection["line_id"], "word_id": self.selection["anchor_word_id"]}
-                    if (self.selection and self.selection.get("kind") == "words")
-                    else None
-                )
-                or {"line_id": cur_line.id, "word_id": cur_line.words[0].id if cur_line.words else cur_word.id}
-            )
-            if anchor["line_id"] == cur_line.id:
-                res = self.apply_selection(
-                    {"kind": "words", "line_id": cur_line.id, "anchor_word_id": anchor["word_id"], "focus_word_id": cur_word.id},
-                    "SELECTION_END",
-                )
-            else:
-                res = self.apply_selection(
-                    {"kind": "lines", "anchor_line_id": anchor["line_id"], "focus_line_id": cur_line.id},
-                    "SELECTION_END",
-                )
-            self.pending_anchor = None
-            self.controller.announce(f"Fim de seleção marcado. {self.describe_selection(res)}.")
-            return True
-
         # 22. R / Shift+R: Gravação Microfone ou Overdub Multipista
         if ch == "r" and not ctrl and not alt:
             if is_repeat or not cur_line:
                 return True
             is_overdub = bool(shift)
             if not self.controller.project.is_recording:
-                self.controller.announce(
-                    "Iniciando Overdub: gravando nova camada com reprodução das vozes existentes..."
-                    if is_overdub
-                    else "Gravando linha..."
-                )
-                self.controller.record_client_action(
-                    "OVERDUB_RECORD_START" if is_overdub else "RECORD_START",
-                    f"{'Overdub' if is_overdub else 'Gravação'} iniciada: {cur_line.speaker}",
-                    {"line_id": cur_line.id, "is_overdub": is_overdub},
-                )
-                bm.start_mic_recording(
+                res = bm.start_mic_recording(
                     bm.ScriptRecordStartRequest(
-                        line_id=cur_line.id,
-                        scene_id=cur_scene.id if cur_scene else None,
-                        is_overdub=is_overdub,
-                        monitor_existing=is_overdub,
-                        as_layer=is_overdub,
+                        line_id=cur_line.id, scene_id=cur_scene.id if cur_scene else None,
+                        is_overdub=is_overdub, monitor_existing=is_overdub, as_layer=is_overdub,
                     )
                 )
+                if res.get("ok", True):
+                    self.controller.record_client_action(
+                        "OVERDUB_RECORD_START" if is_overdub else "RECORD_START",
+                        f"{'Overdub' if is_overdub else 'Gravação'} iniciada: {cur_line.speaker}",
+                        {"line_id": cur_line.id, "is_overdub": is_overdub},
+                    )
+                    self.controller.announce(
+                        res.get("spoken")
+                        or ("Iniciando Overdub: gravando nova camada com reprodução das vozes existentes..." if is_overdub else "Gravando linha...")
+                    )
+                elif res.get("spoken"):
+                    self.controller.announce(res["spoken"])
             else:
-                self.controller.announce("Gravação finalizada. Áudio alinhado.")
-                self.controller.record_client_action(
-                    "RECORD_STOP",
-                    f"Gravação finalizada: {cur_line.speaker}",
-                    {"line_id": cur_line.id},
-                )
-                bm.stop_mic_recording(bm.ScriptRecordStopRequest(line_id=cur_line.id))
+                res = bm.stop_mic_recording(bm.ScriptRecordStopRequest(line_id=cur_line.id))
+                if res.get("ok", True):
+                    self.controller.record_client_action(
+                        "RECORD_STOP", f"Gravação finalizada: {cur_line.speaker}", {"line_id": cur_line.id},
+                    )
+                    self.controller.announce(res.get("spoken") or "Gravação finalizada. Áudio alinhado.")
+                elif res.get("spoken"):
+                    self.controller.announce(res["spoken"])
             self._refresh_ui()
             return True
 
@@ -1347,12 +1287,11 @@ class ScriptTimelinePanel(wx.Panel):
             self.sync_from_project()
             return True
 
-        # 24. Ctrl+Backspace (ou Delete/Backspace em seleção de falas): Apagar fala(s) com Ripple
+        # 24. Ctrl+Backspace (ou Delete em seleção de falas): Apagar fala(s) com Ripple
         is_ctrl_backspace = ctrl and not alt and key_code == wx.WXK_BACK
         is_line_sel_del = (
-            not ctrl
-            and not alt
-            and key_code in (wx.WXK_DELETE, wx.WXK_BACK)
+            not ctrl and not alt and not shift
+            and key_code == wx.WXK_DELETE
             and bool(resolved and inside and resolved["kind"] == "lines")
         )
         if is_ctrl_backspace or is_line_sel_del:
@@ -1373,62 +1312,45 @@ class ScriptTimelinePanel(wx.Panel):
             self.remove_anchored_sfx_at_cursor()
             return True
 
-        # 25. Delete / Backspace: Cortar palavra ou intervalo de palavras selecionado com Zero-Crossing + Ripple
-        if key_code in (wx.WXK_DELETE, wx.WXK_BACK) and not ctrl and not alt:
+        # 25. Delete: Cortar palavra ou intervalo de palavras selecionado com Zero-Crossing + Ripple
+        if key_code == wx.WXK_DELETE and not ctrl and not alt:
             if is_repeat:
                 return True
             if resolved and inside and resolved["kind"] == "words":
-                self.controller.announce(
-                    f'Trecho "{resolved["text"]}" cortado com Zero-Crossing e micro-crossfade.'
-                )
-                self.controller.record_client_action(
-                    "SELECTION_CUT",
-                    f"Corte de seleção: {resolved['start_ms']}-{resolved['end_ms']}ms",
-                    {"selection_start_ms": resolved["start_ms"], "selection_end_ms": resolved["end_ms"]},
-                )
-                bm.cut_word(start_ms=int(resolved["start_ms"]), end_ms=int(resolved["end_ms"]))
-                self.selection = None
-                self.pending_anchor = None
-                self.sync_from_project()
+                sel_txt, s_ms, e_ms = resolved["text"], int(resolved["start_ms"]), int(resolved["end_ms"])
+                res = bm.cut_word(start_ms=s_ms, end_ms=e_ms)
+                if res.get("ok", True):
+                    self.controller.record_client_action(
+                        "SELECTION_CUT", f"Corte de seleção: {s_ms}-{e_ms}ms",
+                        {"selection_start_ms": s_ms, "selection_end_ms": e_ms},
+                    )
+                    self.selection = None
+                    self.controller.selected_line_ids = []
+                    self.pending_anchor = None
+                    self.sync_from_project()
+                    self.controller.announce(f'Trecho "{sel_txt}" cortado com Zero-Crossing e micro-crossfade.')
+                else:
+                    self.controller.announce(res.get("spoken") or "Não foi possível cortar o trecho selecionado.")
                 return True
             if cur_word:
                 w_txt = cur_word.text
-                self.controller.announce(f"Palavra '{w_txt}' cortada com Zero-Crossing e Ripple aplicado.")
-                bm.cut_word(word_id=cur_word.id)
-                self.word_idx = max(0, self.word_idx - 1)
-                self.sync_from_project()
+                res = bm.cut_word(word_id=cur_word.id)
+                if res.get("ok", True):
+                    self.word_idx = max(0, self.word_idx - 1)
+                    self.sync_from_project()
+                    self.controller.announce(f"Palavra '{w_txt}' cortada com Zero-Crossing e Ripple aplicado.")
+                else:
+                    self.controller.announce(res.get("spoken") or "Não foi possível cortar a palavra.")
             return True
 
-        # 26. S / Shift+S / Alt+S / Ctrl+Shift+S: Pintura Acústica (Espacialização)
-        if ch == "s" and ((ctrl and shift) or (alt and not ctrl)):
-            if is_repeat or not cur_line:
-                return True
-            self._open_spatial_dropdown()
-            return True
-
+        # 26. S / Shift+S: Abrir Rack de Plugins VST focado na Fala atual ou no Personagem atual
         if ch == "s" and not ctrl and not alt:
             if is_repeat or not cur_line:
                 return True
-            presets = self.controller.spatial_presets or DEFAULT_SPATIAL_PRESETS
-            cur_idx = next((i for i, p in enumerate(presets) if p["id"] == cur_line.spatial_preset), self.spatial_idx)
-            step = -1 if shift else 1
-            next_idx = (cur_idx + step + len(presets)) % len(presets)
-            self.spatial_idx = next_idx
-            preset = presets[next_idx]
-            target_spk = (
-                getattr(cur_line, "last_generated_speaker", None)
-                or get_line_speakers(cur_line)[0]
-                or cur_line.speaker
-            )
-            self.controller.announce(f"Pintura Acústica do personagem {target_spk}: {preset['label']}.")
-            bm.apply_spatial(
-                bm.SpatialUpdateRequest(
-                    line_id=cur_line.id,
-                    preset=SpatialPreset(preset["id"]),
-                    speaker=target_spk,
-                )
-            )
-            self._refresh_ui()
+            if shift:
+                self.focus_vst_for_character(select_painter=True)
+            else:
+                self.focus_vst_for_line(select_painter=True)
             return True
 
         # 27. G / Shift+G: Gerar Voz na ElevenLabs (fala, regeneração de trecho ou lote) | Ctrl+G: Salto Direto
@@ -1445,29 +1367,24 @@ class ScriptTimelinePanel(wx.Panel):
             self.trigger_generation(force_new=force_new)
             return True
 
-        # 28. V / B / Ctrl+V / Shift+V: Catálogo de Vozes | Ctrl+Alt+V: Focar Rack VST no Personagem
-        if ch == "v" and ctrl and alt:
+        # 28. Ctrl+V / Ctrl+Shift+V: Colagem Inteligente | V / Shift+V / B: Vozes
+        if ch == "v" and ctrl and not alt:
             if is_repeat:
                 return True
-            self.focus_vst_for_character()
-            return True
+            return handle_script_paste(self, open_dialog=shift)
 
-        if ch == "v" and not alt:
+        if ch == "v" and not ctrl and not alt:
             if is_repeat or not cur_line:
                 return True
-            if shift and not ctrl:
-                self.controller.announce(f"Alternando voz do personagem {cur_line.speaker} no elenco...")
+            if shift:
+                spks = get_line_speakers(cur_line)
+                target_spk = (getattr(cur_line, "last_generated_speaker", None) or (spks[0] if spks else cur_line.speaker) or "NARRADOR").strip().upper()
                 res = bm.update_elevenlabs_cast(
-                    bm.ElevenLabsCastUpdateRequest(
-                        speaker=cur_line.speaker,
-                        character_name=cur_line.speaker,
-                        direction=-1,
-                        active_panel="SCRIPT",
-                    )
+                    bm.ElevenLabsCastUpdateRequest(speaker=target_spk, character_name=target_spk, direction=-1, active_panel="SCRIPT")
                 )
+                self._refresh_ui()
                 if res.get("spoken"):
                     self.controller.announce(res["spoken"])
-                self._refresh_ui()
                 return True
             self.open_voice_catalog_dialog(initial_tab="MY_VOICES")
             return True
@@ -1489,14 +1406,28 @@ class ScriptTimelinePanel(wx.Panel):
             self.cycle_quality_mode(direction=direction)
             return True
 
-        # 30. C: Consultar Saldo de Créditos e Economia de Cache ElevenLabs
+        # 30. Ctrl+C: Copiar Efeito Ancorado | Ctrl+Shift+C: Copiar Texto | C: Saldo de Créditos
+        if ch == "c" and ctrl and not alt:
+            if is_repeat:
+                return True
+            if shift:
+                return handle_script_copy_text(self)
+            return handle_script_copy_sfx(self)
+
         if ch == "c" and not ctrl and not alt:
             if is_repeat or not cur_line:
                 return True
-            self.controller.announce("Consultando saldo de créditos e economia de cache ElevenLabs...")
-            res = bm.get_elevenlabs_status(line_id=cur_line.id, active_panel="SCRIPT")
-            if res.get("spoken"):
-                self.controller.announce(res["spoken"])
+            res = bm.get_elevenlabs_status(line_id=cur_line.id, active_panel="SCRIPT", fetch_live=False)
+            self.controller.announce(self.format_credits_status_short(res))
+            if bm.state.elevenlabs.has_api_key() and not bm.state.elevenlabs._is_test_runtime():
+                import threading
+                line_ref = cur_line.id
+                def _refresh_credits_bg() -> None:
+                    live = bm.get_elevenlabs_status(line_id=line_ref, active_panel="SCRIPT", fetch_live=True)
+                    if live.get("subscription", {}).get("live_from_api"):
+                        msg = self.format_credits_status_short(live)
+                        self.controller._dispatch_ui(lambda txt=msg: self.controller.announce(txt, priority="polite"))
+                threading.Thread(target=_refresh_credits_bg, daemon=True).start()
             return True
 
         # 31. A / Shift+A / Ctrl+A: Alinhamento de Coro Multi-Faixa
@@ -1528,11 +1459,6 @@ class ScriptTimelinePanel(wx.Panel):
             is_word_sel = bool(resolved and inside and resolved["kind"] == "words")
             sw_id = resolved["line"].words[resolved["a"]].id if is_word_sel else None
             ew_id = resolved["line"].words[resolved["b"]].id if is_word_sel else None
-            scope_desc = "no trecho selecionado" if is_word_sel else f"nas {enabled_count} vozes da fala"
-            if next_mode == "ORIGINAL":
-                self.controller.announce(f"Restaurando takes originais sem alinhamento {scope_desc}...")
-            else:
-                self.controller.announce(f"Alinhando coro com {next_lbl} {scope_desc}...")
             self.controller.record_client_action(
                 "CHORUS_ALIGN_REQUEST",
                 f"Alinhar coro ({next_mode}) na fala {cur_line.id}",
@@ -1540,17 +1466,10 @@ class ScriptTimelinePanel(wx.Panel):
             )
             res = bm.align_line_chorus(
                 bm.LineChorusAlignRequest(
-                    line_id=cur_line.id,
-                    technique=next_mode,
-                    direction=step,
-                    start_word_id=sw_id,
-                    end_word_id=ew_id,
-                    auto_play=False,
-                    active_panel="SCRIPT",
+                    line_id=cur_line.id, technique=next_mode, direction=step,
+                    start_word_id=sw_id, end_word_id=ew_id, auto_play=False, active_panel="SCRIPT",
                 )
             )
-            if res.get("spoken"):
-                self.controller.announce(res["spoken"])
             if is_word_sel and self.selection and self.selection.get("kind") == "words":
                 _, updated_line = bm.state.audio_engine.find_line_by_id(self.controller.project, cur_line.id)
                 if updated_line and updated_line.words:
@@ -1561,16 +1480,12 @@ class ScriptTimelinePanel(wx.Panel):
                     )
                     self.controller.project.selection_end_ms = updated_line.words[b_idx].end_ms
             self._refresh_ui()
+            if res.get("spoken") or res.get("ok"):
+                self.controller.announce(res.get("spoken") or f"Alinhamento de coro atualizado: {next_lbl}.")
             return True
 
         # 32. Shift+F: Editar Nome do Personagem | F: Editar Texto e Tags da Fala
-        #     Ctrl+Alt+F: Focar Rack VST na Fala | Ctrl+F: Busca Unificada | F3/Shift+F3: Próxima/Anterior Ocorrência
-        if ch == "f" and ctrl and alt:
-            if is_repeat:
-                return True
-            self.focus_vst_for_line()
-            return True
-
+        #     Ctrl+F: Busca Unificada | F3/Shift+F3: Próxima/Anterior Ocorrência
         if ch == "f" and ctrl and not alt:
             if is_repeat:
                 return True
@@ -1602,8 +1517,28 @@ class ScriptTimelinePanel(wx.Panel):
             self.open_paste_script_dialog()
             return True
 
-        # 34. Ctrl+M / Ctrl+J: Unir Fala Atual com a Próxima ou Fundir Seleção
-        if ctrl and not alt and not shift and (key_code in (ord("M"), ord("J"), ord("m"), ord("j")) or ch in ("m", "j")):
+        if ch == "w" and not ctrl and not shift and not alt:
+            if is_repeat or not cur_line:
+                return True
+            self.open_automation_keyframe_dialog()
+            return True
+
+        if ch == "d" and not alt:
+            if is_repeat or not cur_line:
+                return True
+            if ctrl:
+                self._open_hygiene_dropdown()
+            else:
+                self.cycle_line_hygiene(direction=-1 if shift else 1)
+            return True
+
+        if ch == "m" and alt and not ctrl and not shift:
+            if not is_repeat:
+                self.open_publication_metadata_dialog()
+            return True
+
+        # 34. Ctrl+M: Unir Fala Atual com a Próxima ou Fundir Seleção
+        if ctrl and not alt and not shift and (key_code in (ord("M"), ord("m")) or ch == "m"):
             if is_repeat:
                 return True
             self.merge_current_or_selected_lines()
@@ -1810,7 +1745,6 @@ class ScriptTimelinePanel(wx.Panel):
                     {"line_id": line.id, "speakers": speakers, "force_new": force_new},
                 )
                 self.controller.enqueue_generation(jobs)
-                self.controller.announce(f"Enfileirada geração para todos os {len(speakers)} personagens da fala.")
                 return
 
             if segment:
@@ -1886,23 +1820,46 @@ class ScriptTimelinePanel(wx.Panel):
             elif cur_line:
                 next_announcement = f" {cur_line.speaker}: fala vazia (1 de 1)."
 
+        res = bm.api_delete_script_lines(
+            bm.ScriptDeleteLinesRequest(line_ids=target_ids, active_panel="SCRIPT")
+        )
+        if not res.get("ok", True):
+            self.controller.announce(res.get("spoken") or "Não foi possível apagar a(s) fala(s).")
+            return
         deleted_msg = (
             f"Fala de {cur_line.speaker if cur_line else 'Personagem'} apagada.{next_announcement}"
             if len(target_ids) == 1
             else f"{len(target_ids)} falas apagadas.{next_announcement}"
         )
-        self.controller.announce(deleted_msg)
-        self.controller.record_client_action(
-            "SCRIPT_LINES_DELETED",
-            deleted_msg,
-            {"deleted_line_ids": target_ids, "count": len(target_ids)},
-        )
         self.selection = None
+        self.controller.selected_line_ids = []
         self.pending_anchor = None
-        bm.api_delete_script_lines(
-            bm.ScriptDeleteLinesRequest(line_ids=target_ids, active_panel="SCRIPT")
-        )
         self.sync_from_project()
+        self.controller.record_client_action(
+            "SCRIPT_LINES_DELETED", deleted_msg, {"deleted_line_ids": target_ids, "count": len(target_ids)},
+        )
+        self.controller.announce(deleted_msg)
+
+    def announce_line_comment(self) -> None:
+        """Lê apenas o comentário do editor (//) da fala atual ou das falas selecionadas."""
+        cur_line = self.current_line
+        if not cur_line:
+            self.controller.announce("Nenhuma fala selecionada.")
+            return
+        resolved = self.resolve_selection(self.selection)
+        inside = self.is_inside_selection(self.current_global_idx, self.word_idx, resolved)
+        if resolved and inside and resolved.get("kind") == "lines":
+            items: List[str] = []
+            for f in self.flat_lines[resolved["ga"] : resolved["gb"] + 1]:
+                ln = f["line"]
+                cleaned = [n.strip() for n in (getattr(ln, "editor_notes", None) or []) if n and n.strip()]
+                if cleaned:
+                    items.append(f"{ln.speaker}: {'; '.join(cleaned)}")
+            spoken = f"Comentários na seleção: {'. '.join(items)}." if items else "Nenhum comentário nas falas selecionadas."
+        else:
+            spoken = format_line_comment_only_spoken(getattr(cur_line, "editor_notes", None))
+        self.controller.announce(spoken)
+        self.controller.record_client_action("LINE_COMMENT_READ", f"Leitura de comentário da fala {cur_line.id}", {"line_id": cur_line.id, "has_comment": bool(getattr(cur_line, "editor_notes", None))})
 
     def merge_current_or_selected_lines(self) -> None:
         """Une a fala atual com a próxima ou funde todas as falas selecionadas com ondulação temporal."""
@@ -1936,6 +1893,7 @@ class ScriptTimelinePanel(wx.Panel):
                 cur_line.text = f"{cur_line.text} {nxt.text}".strip()
                 self.controller.record_telemetry("SCRIPT_LINE_MERGE", f"Falas unidas na cena {cur_scene.id}")
         self.selection = None
+        self.controller.selected_line_ids = []
         self.pending_anchor = None
         self.sync_from_project()
 
@@ -1948,7 +1906,7 @@ class ScriptTimelinePanel(wx.Panel):
         if spoken:
             self.controller.announce(spoken)
 
-    def open_insert_lines_dialog(self, position: str = "after") -> None:
+    def open_insert_lines_dialog(self, position: str = "after", initial_text: Optional[str] = None) -> None:
         cur_line = self.current_line
         cur_scene = self.current_scene
         if not cur_line or not cur_scene:
@@ -2004,6 +1962,7 @@ class ScriptTimelinePanel(wx.Panel):
             position=position,
             origin_control=self.list_ctrl,
             on_done=_on_insert,
+            initial_text=initial_text,
         )
         dlg.ShowModal()
         dlg.Destroy()
@@ -2014,22 +1973,14 @@ class ScriptTimelinePanel(wx.Panel):
             return
 
         def _on_edit(new_text: str, synthesize_now: bool) -> None:
-            self.controller.announce(
-                f"Salvando texto ({len(new_text)} caracteres) e sintetizando voz na ElevenLabs..."
-                if synthesize_now
-                else f"Salvando novo texto da fala ({len(new_text)} caracteres)..."
-            )
             res = bm.update_script_line(
                 bm.LineTextUpdateRequest(
-                    line_id=cur_line.id,
-                    text=new_text,
-                    synthesize_now=synthesize_now,
-                    active_panel="SCRIPT",
+                    line_id=cur_line.id, text=new_text, synthesize_now=synthesize_now, active_panel="SCRIPT",
                 )
             )
+            self.sync_from_project()
             if res.get("spoken"):
                 self.controller.announce(res["spoken"])
-            self.sync_from_project()
 
         dlg = LineEditDialog(
             self,
@@ -2047,18 +1998,14 @@ class ScriptTimelinePanel(wx.Panel):
             return
 
         def _on_spk(new_speaker: str) -> None:
-            self.controller.announce(f"Alterando personagem para {new_speaker.upper()}...")
             res = bm.update_script_line(
                 bm.LineTextUpdateRequest(
-                    line_id=cur_line.id,
-                    speaker=new_speaker,
-                    synthesize_now=False,
-                    active_panel="SCRIPT",
+                    line_id=cur_line.id, speaker=new_speaker, synthesize_now=False, active_panel="SCRIPT",
                 )
             )
+            self.sync_from_project()
             if res.get("spoken"):
                 self.controller.announce(res["spoken"])
-            self.sync_from_project()
 
         dlg = SpeakerEditDialog(
             self,
@@ -2106,9 +2053,17 @@ class ScriptTimelinePanel(wx.Panel):
             origin_element_id="script-timeline-focus-zone",
             origin_control=self.list_ctrl,
         )
-        dlg.ShowModal()
+        rc = dlg.ShowModal()
+        open_vst_track_id = getattr(dlg, "open_vst_for_track_target_id", None)
         dlg.Destroy()
         self.sync_from_project()
+        if rc == wx.ID_OK and open_vst_track_id:
+            self._open_vst_target(
+                "TRACK",
+                open_vst_track_id,
+                "Rack VST focado na faixa de voz selecionada (cadeia vazia).",
+                select_painter=True,
+            )
 
     def open_voice_catalog_dialog(
         self,
@@ -2149,11 +2104,14 @@ class ScriptTimelinePanel(wx.Panel):
             if next_mode == "STUDIO_V3"
             else "Modo Rascunho Eleven v4 Turbo (0,5 crédito por caractere)"
         )
-        self.controller.announce(f"Motor ElevenLabs alterado para: {lbl}.")
-        bm.update_elevenlabs_config(
+        res = bm.update_elevenlabs_config(
             bm.ElevenLabsConfigRequest(quality_mode=next_mode, direction=direction, active_panel="SCRIPT")
         )
         self._refresh_ui()
+        if res.get("ok", True):
+            self.controller.announce(res.get("spoken") or f"Motor ElevenLabs alterado para: {lbl}.")
+        elif res.get("spoken"):
+            self.controller.announce(res["spoken"])
 
     def _open_quality_dropdown(self) -> None:
         cur = self.controller.project.settings.elevenlabs_quality_mode
@@ -2185,32 +2143,43 @@ class ScriptTimelinePanel(wx.Panel):
         if not cur_line:
             return
         presets = self.controller.spatial_presets or DEFAULT_SPATIAL_PRESETS
-        cur_idx = max(0, next((i for i, p in enumerate(presets) if p["id"] == cur_line.spatial_preset), 0))
+        stacked_list = extract_stacked_spatial_presets(cur_line.spatial_preset, getattr(cur_line, "fx_chain", None))
+        for trk in (getattr(cur_line, "voice_tracks", None) or []):
+            if getattr(trk, "enabled", True):
+                for tag in extract_stacked_spatial_presets(getattr(trk, "spatial_preset", None), getattr(trk, "fx_chain", None)):
+                    if tag != SpatialPreset.CENTER_CLOSE.value and tag not in stacked_list:
+                        stacked_list.append(tag)
+        if len(stacked_list) > 1 and SpatialPreset.CENTER_CLOSE.value in stacked_list:
+            stacked_list = [tag for tag in stacked_list if tag != SpatialPreset.CENTER_CLOSE.value]
+        stacked = set(stacked_list)
+        active_id = stacked_list[-1] if stacked_list else cur_line.spatial_preset
+        cur_idx = max(0, next((i for i, p in enumerate(presets) if p["id"] == active_id), 0))
         items = [
             CycleDropdownItem(
                 id=p["id"],
-                label=p["label"],
+                label=(f"{p['label']} [EMPILHADO]" if p["id"] in stacked and p["id"] != SpatialPreset.CENTER_CLOSE.value else p["label"]),
+                description=("Limpa todos os efeitos espaciais desta fala preservando compressor e EQ." if p["id"] == SpatialPreset.CENTER_CLOSE.value else "Adiciona/empilha este efeito espacial na cadeia VST da fala (use Centro para limpar)."),
                 is_current=(i == cur_idx),
             )
             for i, p in enumerate(presets)
-        ]
+        ] + [CycleDropdownItem(id="__OPEN_VST_RACK__", label="Abrir Pintura Acústica no Rack de Plugins VST (Tecla S / Alt+4)", description="Ajuste fino de telefone, oclusão, caverna, distância e movimento em conjunto.")]
 
         def _on_sel(it: CycleDropdownItem) -> None:
-            target_spk = (
-                getattr(cur_line, "last_generated_speaker", None)
-                or get_line_speakers(cur_line)[0]
-                or cur_line.speaker
+            if it.id == "__OPEN_VST_RACK__":
+                self.focus_vst_for_line(select_painter=True)
+                return
+            target_spk = getattr(cur_line, "last_generated_speaker", None) or get_line_speakers(cur_line)[0] or cur_line.speaker
+            should_clear = it.id == SpatialPreset.CENTER_CLOSE.value
+            res = bm.apply_spatial(
+                bm.SpatialUpdateRequest(line_id=cur_line.id, preset=SpatialPreset(it.id), speaker=target_spk, stack=(not should_clear), clear=should_clear)
             )
-            self.controller.announce(f"Pintura Acústica do personagem {target_spk}: {it.label}.")
-            bm.apply_spatial(
-                bm.SpatialUpdateRequest(line_id=cur_line.id, preset=SpatialPreset(it.id), speaker=target_spk)
-            )
+            self.controller.announce(res.get("spoken") or f"Pintura Acústica do personagem {target_spk}: {it.label}.")
             self._refresh_ui()
 
         dlg = CycleDropdownDialog(
             self,
             controller=self.controller,
-            title="Pintura Acústica e Espacialização da Fala",
+            title="Pintura Acústica Empilhável (Alt+S) — Selecione para Empilhar ou Abrir no Rack VST",
             items=items,
             initial_selected_idx=cur_idx,
             origin_element_id="script-timeline-focus-zone",
@@ -2317,21 +2286,25 @@ class ScriptTimelinePanel(wx.Panel):
             if 0 <= sel_idx < len(cur_events):
                 self._focus_scene_event(sel_idx)
 
-    def open_scene_manager_dialog(self) -> None:
+    def open_scene_manager_dialog(
+        self,
+        origin_control: Optional[wx.Window] = None,
+        origin_element_id: Optional[str] = None,
+    ) -> bool:
         cur_scene = self.current_scene
         cur_line = self.current_line
+        orig_ctrl = origin_control if origin_control is not None else self.list_ctrl
+        orig_elem = origin_element_id or "script-timeline-focus-zone"
         dlg = SceneManagerDialog(
-            self,
-            controller=self.controller,
-            current_scene_id=cur_scene.id if cur_scene else None,
-            current_line_id=cur_line.id if cur_line else None,
-            origin_element_id="script-timeline-focus-zone",
-            origin_control=self.list_ctrl,
+            self, controller=self.controller,
+            current_scene_id=cur_scene.id if cur_scene else None, current_line_id=cur_line.id if cur_line else None,
+            origin_element_id=orig_elem, origin_control=orig_ctrl,
         )
         rc = dlg.ShowModal()
         jumped_sc_id = getattr(dlg, "jumped_scene_id", None)
         dlg.Destroy()
-        if rc == wx.ID_OK and jumped_sc_id:
+        jumped = bool(rc == wx.ID_OK and jumped_sc_id)
+        if jumped:
             self.controller.project.selected_scene_id = jumped_sc_id
             all_scs = getattr(self, "all_scenes", None) or self.controller.get_all_scenes()
             sc_obj = next((s for s in all_scs if s.id == jumped_sc_id), None)
@@ -2344,8 +2317,12 @@ class ScriptTimelinePanel(wx.Panel):
                     first_ln.id,
                     sc_obj.id,
                 )
+            frame = self.GetTopLevelParent()
+            if self.controller.active_panel != "SCRIPT" and hasattr(frame, "switch_to_panel"):
+                frame.switch_to_panel("SCRIPT", announce=False)
         self.sync_from_project()
         self.controller._notify_state_change()
+        return jumped
 
     def _open_chorus_dropdown(self) -> None:
         cur_line = self.current_line
@@ -2390,52 +2367,8 @@ class ScriptTimelinePanel(wx.Panel):
         dlg.Destroy()
 
     def set_exit_anchor_point_at_cursor(self) -> None:
-        """Define ou alterna o ponto de saída (end anchor) no efeito de música/ambiência ativo no cursor (Alt+E)."""
-        cur_scene = self.current_scene
-        cur_line = self.current_line
-        cur_word = self.current_word
-        if not cur_scene:
-            return
-        events = getattr(cur_scene, "scene_events", []) or []
-        target_ev = None
-        for ev in reversed(events):
-            if getattr(ev, "layer", None) in (StemLayer.MUSIC, StemLayer.AMBIENCE):
-                target_ev = ev
-                break
-        if not target_ev and events:
-            target_ev = events[-1]
-
-        if not target_ev:
-            self.controller.announce("Nenhum evento de música ou ambiência ativo na cena atual para definir ponto de saída.")
-            return
-
-        target_word_id = cur_word.id if cur_word else (cur_line.words[0].id if cur_line and cur_line.words else None)
-        if not target_word_id and cur_line:
-            target_word_id = cur_line.id
-
-        if not target_word_id:
-            self.controller.announce("Posicione o cursor em uma palavra ou fala para definir o ponto de saída.")
-            return
-
-        clear = False
-        if getattr(target_ev, "end_anchor_word_id", None) == target_word_id:
-            clear = True
-
-        res = bm.update_anchored_sfx_event(
-            bm.SfxEventUpdateRequest(
-                event_id=target_ev.id,
-                end_anchor_word_id=None if clear else target_word_id,
-                clear_end_anchor=clear,
-                auto_preview=False,
-                active_panel="SCRIPT",
-            )
-        )
-        if clear:
-            self.controller.announce(f"Ponto de saída removido de {target_ev.name}. O áudio tocará até o final natural.")
-        else:
-            w_txt = f' na palavra "{cur_word.text}"' if cur_word else ""
-            self.controller.announce(f"Ponto de saída definido para {target_ev.name}{w_txt} com fade-out.")
-        self._refresh_ui()
+        """Define ou alterna o ponto de saída (Alt+E) com seletor automático se houver 2+ fundos."""
+        handle_alt_e_exit_point(self)
 
     def open_unified_search_dialog(self) -> None:
         """Abre a Busca Unificada no Roteiro (Ctrl+F)."""
@@ -2466,7 +2399,7 @@ class ScriptTimelinePanel(wx.Panel):
         dlg.ShowModal()
         dlg.Destroy()
 
-    def jump_to_search_result(self, match: Dict[str, Any]) -> None:
+    def jump_to_search_result(self, match: Dict[str, Any], announce: bool = True) -> None:
         """Move o cursor e foco para o resultado da busca."""
         g_idx = match.get("global_index")
         if g_idx is None or not (0 <= g_idx < len(self.flat_lines)):
@@ -2477,7 +2410,8 @@ class ScriptTimelinePanel(wx.Panel):
             w_idx = match.get("word_idx")
             if w_idx is not None and self.current_line and 0 <= w_idx < len(self.current_line.words):
                 self.move_to_word(w_idx)
-            self.announce_line_at(g_idx)
+            if announce:
+                self.announce_line_at(g_idx)
 
     def navigate_search_occurrences(self, direction: int = 1) -> None:
         """Navega para a próxima (F3) ou anterior (Shift+F3) ocorrência da busca recente."""
@@ -2487,7 +2421,7 @@ class ScriptTimelinePanel(wx.Panel):
         total = len(self.cached_search_matches)
         self.cached_search_idx = (self.cached_search_idx + direction + total) % total
         match = self.cached_search_matches[self.cached_search_idx]
-        self.jump_to_search_result(match)
+        self.jump_to_search_result(match, announce=False)
         preview = match.get("preview") or match.get("snippet") or match.get("matched_text") or match.get("text") or ""
         spk = match.get("speaker") or ""
         self.controller.announce(f"Ocorrência {self.cached_search_idx + 1} de {total}: {spk} — {preview}")
@@ -2578,33 +2512,123 @@ class ScriptTimelinePanel(wx.Panel):
                 self.move_to_word(best_w)
             self.announce_line_at(best_idx, prefix=f"Salto direto para {target_sec:g}s: ")
 
-    def focus_vst_for_character(self) -> None:
-        """Abre o Rack VST focado no processamento vocal do personagem da fala atual (Ctrl+Alt+V)."""
+    def _open_vst_target(self, target_type: str, target_id: str, empty_msg: str, select_painter: bool) -> None:
+        frame = self.GetTopLevelParent()
+        if not (hasattr(frame, "vst_panel") and hasattr(frame, "switch_to_panel")):
+            if select_painter:
+                self._open_spatial_dropdown()
+            return
+        from ui_wx.panels.vst_rack_targets import find_inherited_active_target
+        vst = frame.vst_panel
+        plugin_opt = ACOUSTIC_PAINTER_PLUGIN_ID if select_painter else None
+        vst.set_target(target_type, target_id, select_plugin_id=plugin_opt, announce=False)
+        frame.switch_to_panel("VST_RACK", announce=False)
+        vst.focus_main_control()
+        tgt, n_plug = vst.current_target, len(vst.current_chain)
+        if n_plug:
+            p_name = vst.current_plugin.name if vst.current_plugin else ""
+            self.controller.announce(f"Rack VST em {tgt.label}: {n_plug} plugins ativos ({p_name}). Delete remove.")
+            return
+        inh = find_inherited_active_target(vst.available_targets, tgt, self.controller, prefer_plugin_id=plugin_opt)
+        inh_msg = f" Camada superior ativa em {inh[1].label}: Delete remove dela." if inh else ""
+        self.controller.announce(f"{empty_msg}{inh_msg}")
+
+    def focus_vst_for_character(self, select_painter: bool = False) -> None:
+        """Abre o Rack VST focado no processamento vocal do personagem (Ctrl+Alt+V / Shift+S)."""
         cur_line = self.current_line
         if not cur_line or not cur_line.speaker:
             self.controller.announce("Nenhuma fala ou personagem ativo para focar o Rack VST.")
             return
-        frame = self.GetTopLevelParent()
-        if hasattr(frame, "vst_panel") and hasattr(frame, "switch_to_panel"):
-            frame.vst_panel.set_target("CHARACTER", cur_line.speaker)
-            frame.switch_to_panel("VST_RACK", announce=False)
-            frame.vst_panel.focus_main_control()
-            self.controller.announce(f"Rack VST focado no personagem {cur_line.speaker}.")
+        spk_short = format_speaker_group_short(cur_line)
+        self._open_vst_target("CHARACTER", cur_line.speaker, f"Rack VST em {spk_short} (cadeia vazia).", select_painter)
 
-    def focus_vst_for_line(self) -> None:
-        """Abre o Rack VST focado no processamento exclusivo da fala atual (Ctrl+Alt+F)."""
+    def trigger_contextual_space_playback(self, loop: bool = False, ctrl: bool = False) -> bool:
+        """Executa Play/Pause contextual: toca seleção ativa inteira quando o cursor está dentro dela."""
+        if self.controller.is_currently_playing():
+            self.controller.pause_playback()
+            return True
+        cur_line, cur_word, flat = self.current_line, self.current_word, self.flat_lines
+        resolved = self.resolve_selection(self.selection)
+        inside = self.is_inside_selection(self.current_global_idx, self.word_idx, resolved)
+        if ctrl:
+            if resolved and inside:
+                start_ms = resolved["line"].start_ms if (resolved.get("kind") == "words" and resolved.get("a") == 0) else int(resolved["start_ms"])
+            elif cur_line:
+                start_ms = cur_line.start_ms if (not cur_word or self.word_idx == 0) else cur_word.start_ms
+            else:
+                start_ms = self.controller.project.cursor_ms
+            self.controller.start_playback(cursor_ms=start_ms, mode="CONTINUOUS", line_id=cur_line.id if cur_line else None, word_id=cur_word.id if cur_word else None, loop=loop)
+            return True
+        if resolved and inside:
+            if resolved["kind"] == "words":
+                first_word = resolved["line"].words[resolved["a"]]
+                start_ms = resolved["line"].start_ms if resolved["a"] == 0 else resolved["start_ms"]
+                self.controller.record_client_action("SELECTION_PLAY", f'Reproduzindo seleção "{resolved["text"]}"{" em loop" if loop else ""}', {"start_ms": start_ms, "end_ms": resolved["end_ms"], "loop": loop})
+                self.controller.start_playback(cursor_ms=start_ms, duration_ms=max(50, resolved["end_ms"] - start_ms), mode="LINE_ONLY", line_id=resolved["line"].id, word_id=first_word.id if first_word else None, loop=loop)
+            else:
+                first_f = flat[resolved["ga"]]
+                self.controller.record_client_action("SELECTION_PLAY", f'Reproduzindo {resolved["gb"] - resolved["ga"] + 1} falas selecionadas{" em loop" if loop else ""}', {"start_ms": resolved["start_ms"], "end_ms": resolved["end_ms"], "loop": loop})
+                self.controller.start_playback(cursor_ms=resolved["start_ms"], duration_ms=max(50, resolved["end_ms"] - resolved["start_ms"]), mode="CONTINUOUS", line_id=first_f["line"].id, word_id=first_f["line"].words[0].id if first_f["line"].words else None, loop=loop)
+            return True
+        if cur_line:
+            start_ms = cur_line.start_ms if (not cur_word or self.word_idx == 0) else cur_word.start_ms
+            self.controller.start_playback(cursor_ms=start_ms, mode="LINE_ONLY", line_id=cur_line.id, word_id=cur_word.id if cur_word else None, loop=loop)
+        return True
+
+    def focus_vst_for_line(self, select_painter: bool = False) -> None:
+        """Abre o Rack VST focado na seleção ativa ou na fala atual (Ctrl+Alt+F / S)."""
         cur_line = self.current_line
         if not cur_line:
             self.controller.announce("Nenhuma fala ativa para focar o Rack VST.")
             return
-        frame = self.GetTopLevelParent()
-        if hasattr(frame, "vst_panel") and hasattr(frame, "switch_to_panel"):
-            frame.vst_panel.set_target("LINE", cur_line.id)
-            frame.switch_to_panel("VST_RACK", announce=False)
-            frame.vst_panel.focus_main_control()
-            self.controller.announce(f"Rack VST focado na fala {cur_line.speaker}: {cur_line.id}.")
+        sel_info = self._sync_controller_selection_context()
+        spk_short = format_speaker_group_short(cur_line)
+        if sel_info and sel_info.get("kind") == "lines" and int(sel_info.get("count", 0)) > 1:
+            empty_msg = f"Rack VST na seleção de {sel_info['count']} falas (cadeia vazia)."
+        elif sel_info and sel_info.get("kind") == "words":
+            empty_msg = f"Rack VST na seleção de {sel_info['word_count']} palavras de {spk_short} (cadeia vazia)."
+        else:
+            empty_msg = f"Rack VST na fala de {spk_short} (cadeia vazia)."
+        self._open_vst_target("LINE", cur_line.id, empty_msg, select_painter)
 
-    # ---------- Menu de Contexto Nativo do Windows (`AppsKey` / `Shift+F10`) ----------
+    def open_automation_keyframe_dialog(self) -> None:
+        from ui_wx.dialogs.automation_keyframe_dialog import AutomationKeyframeDialog
+        dlg = AutomationKeyframeDialog(self.GetTopLevelParent(), controller=self.controller, origin_element_id="script-timeline-focus-zone", origin_control=self.list_ctrl)
+        dlg.ShowModal()
+        dlg.Destroy()
+        self.sync_from_project()
+
+    def open_publication_metadata_dialog(self) -> None:
+        from ui_wx.dialogs.publication_metadata_dialog import PublicationMetadataDialog
+        dlg = PublicationMetadataDialog(self.GetTopLevelParent(), controller=self.controller, origin_element_id="script-timeline-focus-zone", origin_control=self.list_ctrl)
+        dlg.ShowModal()
+        dlg.Destroy()
+        self._refresh_ui()
+
+    def cycle_line_hygiene(self, direction: int = 1, explicit_mode: Optional[str] = None) -> None:
+        from backend.services.studio_pro_service import cycle_or_set_line_hygiene
+        cur_line = self.current_line
+        if not cur_line:
+            return
+        self.controller.state.push_undo("Ajustar higiene vocal")
+        res = cycle_or_set_line_hygiene(self.controller.project, self.controller.state.audio_engine, line_id=cur_line.id, mode=explicit_mode, direction=direction)
+        if res.get("ok"):
+            self.controller.state.auto_save()
+            self.controller.announce(res["spoken"])
+        self._refresh_ui()
+
+    def _open_hygiene_dropdown(self) -> None:
+        from backend.engine.dialogue_hygiene_policy import HYGIENE_MODES, normalize_hygiene_mode
+        cur_line = self.current_line
+        if not cur_line:
+            return
+        cur_mode = normalize_hygiene_mode(getattr(cur_line, "hygiene_mode", "INHERIT"))
+        init_idx = next((i for i, m in enumerate(HYGIENE_MODES) if m[0] == cur_mode), 0)
+        items = [CycleDropdownItem(id=m[0], label=m[1], description=m[3], is_current=(m[0] == cur_mode)) for m in HYGIENE_MODES]
+        dlg = CycleDropdownDialog(self, controller=self.controller, title="Higiene Acústica da Fala Atual (Ctrl+D)", items=items, initial_selected_idx=init_idx, origin_element_id="script-timeline-focus-zone", origin_control=self.list_ctrl, on_select=lambda it: self.cycle_line_hygiene(explicit_mode=it.id))
+        dlg.ShowModal()
+        dlg.Destroy()
+
     def _on_context_menu(self, _event: wx.ContextMenuEvent) -> None:
         cur_line = self.current_line
         cur_word = self.current_word
@@ -2625,34 +2649,27 @@ class ScriptTimelinePanel(wx.Panel):
         menu.AppendSeparator()
         m_catalog = menu.Append(wx.ID_ANY, "Abrir Catálogo de Vozes & Voice Design\tV")
         m_tracks = menu.Append(wx.ID_ANY, "Gerenciar Faixas de Voz e Takes da Fala\tShift+L")
-        m_spatial = menu.Append(wx.ID_ANY, "Escolher Pintura Acústica (Espacialização)\tAlt+S")
-        m_vst_spk = menu.Append(wx.ID_ANY, f"Abrir Rack VST para o Personagem {cur_line.speaker}\tCtrl+Alt+V")
-        m_vst_ln = menu.Append(wx.ID_ANY, "Abrir Rack VST para Esta Fala\tCtrl+Alt+F")
+        m_vst_ln = menu.Append(wx.ID_ANY, "Abrir Rack de Plugins VST desta Fala (inclui Pintura Acústica)\tS")
+        m_vst_spk = menu.Append(wx.ID_ANY, f"Abrir Rack de Plugins VST do Personagem {cur_line.speaker}\tShift+S")
         menu.AppendSeparator()
         m_sfx = menu.Append(wx.ID_ANY, f'Ancorar Efeito Sonoro na Palavra "{cur_word.text if cur_word else ""}"\tE')
-        m_sfx_nav = menu.Append(wx.ID_ANY, "Gerenciador de Efeitos Sonoros Ancorados na Cena...\tCtrl+Tab")
+        m_copy_sfx = menu.Append(wx.ID_ANY, "Copiar Efeito Ancorado na Palavra\tCtrl+C")
+        m_paste_sfx = menu.Append(wx.ID_ANY, "Colar Efeito / Áudio / Fala Aqui\tCtrl+V")
+        m_copy_txt = menu.Append(wx.ID_ANY, "Copiar Texto Limpo da Fala\tCtrl+Shift+C")
         m_exit_pt = menu.Append(wx.ID_ANY, "Definir Ponto de Saída de Música/Ambiência no Cursor\tAlt+E")
-        m_sfx_rem = menu.Append(
-            wx.ID_ANY,
-            f'Remover Efeito Sonoro Ancorado da Palavra "{cur_word.text if cur_word else ""}"\tShift+Delete',
-        )
+        m_sfx_rem = menu.Append(wx.ID_ANY, f'Remover Efeito Sonoro Ancorado da Palavra "{cur_word.text if cur_word else ""}"\tShift+Delete')
+        m_auto = menu.Append(wx.ID_ANY, "Automação Elástica Ancorada na Palavra...\tW")
+        m_hyg = menu.Append(wx.ID_ANY, "Higiene Vocal da Fala (Ciclar / Lista)...\tCtrl+D")
+        m_meta = menu.Append(wx.ID_ANY, "Ficha Técnica e Capítulos da Obra...\tAlt+M")
         m_scene_mgr = menu.Append(wx.ID_ANY, "Gerenciador Estrutural de Cenas (Criar, Dividir, Fundir)...\tAlt+C")
         menu.AppendSeparator()
         m_details = menu.Append(wx.ID_ANY, "Ouvir Detalhes Completos da Fala\tH")
+        m_comment = menu.Append(wx.ID_ANY, "Ouvir Apenas o Comentário da Fala\tShift+H")
         m_cut_w = menu.Append(wx.ID_ANY, "Cortar Palavra / Seleção com Ripple\tDelete")
         m_merge_ln = menu.Append(wx.ID_ANY, "Unir Fala Atual com a Próxima\tCtrl+M")
         m_del_ln = menu.Append(wx.ID_ANY, "Apagar Fala Inteira com Ripple\tCtrl+Backspace")
 
-        self.Bind(
-            wx.EVT_MENU,
-            lambda _e: self.controller.start_playback(
-                cursor_ms=cur_word.start_ms if cur_word else cur_line.start_ms,
-                mode="LINE_ONLY",
-                line_id=cur_line.id,
-                word_id=cur_word.id if cur_word else None,
-            ),
-            m_play,
-        )
+        self.Bind(wx.EVT_MENU, lambda _e: self.controller.start_playback(cursor_ms=cur_word.start_ms if cur_word else cur_line.start_ms, mode="LINE_ONLY", line_id=cur_line.id, word_id=cur_word.id if cur_word else None), m_play)
         self.Bind(wx.EVT_MENU, lambda _e: self.trigger_generation(force_new=False), m_gen)
         self.Bind(wx.EVT_MENU, lambda _e: self.trigger_generation(force_new=True), m_retake)
         self.Bind(wx.EVT_MENU, lambda _e: self.open_unified_search_dialog(), m_search)
@@ -2663,40 +2680,23 @@ class ScriptTimelinePanel(wx.Panel):
         self.Bind(wx.EVT_MENU, lambda _e: self.open_insert_lines_dialog("before"), m_ins_before)
         self.Bind(wx.EVT_MENU, lambda _e: self.open_voice_catalog_dialog("MY_VOICES"), m_catalog)
         self.Bind(wx.EVT_MENU, lambda _e: self.open_voice_tracks_dialog(), m_tracks)
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_spatial_dropdown(), m_spatial)
-        self.Bind(wx.EVT_MENU, lambda _e: self.focus_vst_for_character(), m_vst_spk)
-        self.Bind(wx.EVT_MENU, lambda _e: self.focus_vst_for_line(), m_vst_ln)
-        self.Bind(
-            wx.EVT_MENU,
-            lambda _e: self._open_markers_dropdown(),
-            m_sfx,
-        )
-        self.Bind(wx.EVT_MENU, lambda _e: self._open_markers_dropdown(), m_sfx_nav)
+        self.Bind(wx.EVT_MENU, lambda _e: self.focus_vst_for_line(select_painter=True), m_vst_ln)
+        self.Bind(wx.EVT_MENU, lambda _e: self.focus_vst_for_character(select_painter=True), m_vst_spk)
+        self.Bind(wx.EVT_MENU, lambda _e: self._open_markers_dropdown(), m_sfx)
+        self.Bind(wx.EVT_MENU, lambda _e: handle_script_copy_sfx(self), m_copy_sfx)
+        self.Bind(wx.EVT_MENU, lambda _e: handle_script_paste(self, open_dialog=False), m_paste_sfx)
+        self.Bind(wx.EVT_MENU, lambda _e: handle_script_copy_text(self), m_copy_txt)
         self.Bind(wx.EVT_MENU, lambda _e: self.set_exit_anchor_point_at_cursor(), m_exit_pt)
         self.Bind(wx.EVT_MENU, lambda _e: self.remove_anchored_sfx_at_cursor(), m_sfx_rem)
+        self.Bind(wx.EVT_MENU, lambda _e: self.open_automation_keyframe_dialog(), m_auto)
+        self.Bind(wx.EVT_MENU, lambda _e: self._open_hygiene_dropdown(), m_hyg)
+        self.Bind(wx.EVT_MENU, lambda _e: self.open_publication_metadata_dialog(), m_meta)
         self.Bind(wx.EVT_MENU, lambda _e: self.open_scene_manager_dialog(), m_scene_mgr)
-        self.Bind(
-            wx.EVT_MENU,
-            lambda _e: self.controller.announce(
-                self.line_details(cur_line, self.line_idx, len(self.current_scene.lines if self.current_scene else []), self.current_scene)
-            ),
-            m_details,
-        )
-        self.Bind(
-            wx.EVT_MENU,
-            lambda _e: self.handle_key_event(wx.WXK_DELETE),
-            m_cut_w,
-        )
-        self.Bind(
-            wx.EVT_MENU,
-            lambda _e: self.merge_current_or_selected_lines(),
-            m_merge_ln,
-        )
-        self.Bind(
-            wx.EVT_MENU,
-            lambda _e: self.delete_lines_with_ripple([cur_line.id]),
-            m_del_ln,
-        )
+        self.Bind(wx.EVT_MENU, lambda _e: self.controller.announce(self.line_details(cur_line, self.line_idx, len(self.current_scene.lines if self.current_scene else []), self.current_scene)), m_details)
+        self.Bind(wx.EVT_MENU, lambda _e: self.announce_line_comment(), m_comment)
+        self.Bind(wx.EVT_MENU, lambda _e: self.handle_key_event(wx.WXK_DELETE), m_cut_w)
+        self.Bind(wx.EVT_MENU, lambda _e: self.merge_current_or_selected_lines(), m_merge_ln)
+        self.Bind(wx.EVT_MENU, lambda _e: self.delete_lines_with_ripple([cur_line.id]), m_del_ln)
 
         self.PopupMenu(menu)
         menu.Destroy()

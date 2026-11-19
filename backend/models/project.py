@@ -8,6 +8,8 @@ import re
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, model_serializer, model_validator
 
+from backend.services.speaker_detection import split_speaker_names
+
 
 class StemLayer(str, Enum):
     VOICES = "VOICES"        # Camada 1: Vozes / Diálogo
@@ -86,6 +88,19 @@ class AcousticMarker(BaseModel):
     line_id: Optional[str] = None
 
 
+class AutomationKeyframe(BaseModel):
+    id: str
+    anchor_word_id: Optional[str] = None
+    anchor_line_id: Optional[str] = None
+    offset_ms: int = 0
+    ramp_ms: int = 1000
+    curve: str = "S_CURVE"
+    target_gain_db: Optional[float] = None
+    target_pan: Optional[float] = None
+    lowpass_hz: Optional[float] = None
+    highpass_hz: Optional[float] = None
+
+
 class AnchoredEvent(BaseModel):
     id: str
     name: str
@@ -99,16 +114,24 @@ class AnchoredEvent(BaseModel):
     sync_point_ms: int = 0
     duration_ms: int = 1500
     gain_db: float = 0.0
-    pan: float = 0.0  # -1.0 (Esquerda) a +1.0 (Direita)
-    pan_end: Optional[float] = None  # Se definido, interpola o pan de `pan` até `pan_end`
+    pan: float = 0.0
+    pan_end: Optional[float] = None
     spatial_preset: SpatialPreset = SpatialPreset.CENTER_CLOSE
     loop_scene: bool = False
     fade_in_ms: int = 20
     fade_out_ms: int = 80
     muted: bool = False
-    entry_mode: str = "RIPPLE"  # "RIPPLE" (abre espaço na timeline quando offset_ms < 0) ou "OVERLAP" (sobrepõe fala anterior)
-    pushed_ripple_ms: int = 0   # Quantidade de ms empurrada na fala ancorada e seguintes ao inserir este evento
+    entry_mode: str = "RIPPLE"
+    pushed_ripple_ms: int = 0
     fx_chain: List[PluginInstance] = Field(default_factory=list)
+    automation_keyframes: List[AutomationKeyframe] = Field(default_factory=list)
+    trim_start_ms: int = 0
+    trim_end_ms: int = 0
+    pitch_semitones: float = 0.0
+    speed_ratio: float = 1.0
+    reverse: bool = False
+    fade_curve: str = "S_CURVE"
+    sidechain_duck_db: float = 0.0
 
 
 class VoiceTrack(BaseModel):
@@ -138,44 +161,23 @@ class VoiceTrack(BaseModel):
     unaligned_duration_ms: int = 0
 
     @property
-    def audio_path(self) -> Optional[str]:
-        """Alias para interoperabilidade com código legado e frontend."""
-        return self.audio_file_path
-
+    def audio_path(self) -> Optional[str]: return self.audio_file_path
     @audio_path.setter
-    def audio_path(self, val: Optional[str]) -> None:
-        self.audio_file_path = val
-
+    def audio_path(self, val: Optional[str]) -> None: self.audio_file_path = val
     @property
-    def name(self) -> str:
-        """Alias para label."""
-        return self.label
-
+    def name(self) -> str: return self.label
     @name.setter
-    def name(self, val: str) -> None:
-        self.label = val
-
+    def name(self, val: str) -> None: self.label = val
     @property
-    def offset_ms(self) -> int:
-        """Alias para time_offset_ms."""
-        return self.time_offset_ms
-
+    def offset_ms(self) -> int: return self.time_offset_ms
     @offset_ms.setter
-    def offset_ms(self, val: int) -> None:
-        self.time_offset_ms = val
-
+    def offset_ms(self, val: int) -> None: self.time_offset_ms = val
     @property
-    def is_primary(self) -> bool:
-        return self.enabled
-
+    def is_primary(self) -> bool: return self.enabled
     @property
-    def gain_db(self) -> float:
-        """Converte volume linear em decibéis."""
-        return round(20.0 * math.log10(max(self.volume, 1e-4)), 4)
-
+    def gain_db(self) -> float: return round(20.0 * math.log10(max(self.volume, 1e-4)), 4)
     @gain_db.setter
-    def gain_db(self, db_val: float) -> None:
-        self.volume = max(0.0, 10.0 ** (float(db_val) / 20.0))
+    def gain_db(self, db_val: float) -> None: self.volume = max(0.0, 10.0 ** (float(db_val) / 20.0))
 
     @model_serializer(mode="wrap")
     def _serialize_with_gain_db(self, serializer: Any) -> Dict[str, Any]:
@@ -256,17 +258,13 @@ class DialogueLine(BaseModel):
     chorus_alignment_mode: Optional[str] = None
     custom_gap_ms: Optional[int] = None
     timing_explicitly_set: bool = False
-
-    # --- Comentários do Editor (`// ...`) — nunca falados, nunca enviados à ElevenLabs ---
+    hygiene_mode: str = "INHERIT"
+    speed_override: Optional[float] = None
     editor_notes: List[str] = Field(default_factory=list)
 
     @staticmethod
     def _extract_editor_comments(data: Any) -> Any:
-        """
-        Rede de segurança universal: se `text` chegar com `// comentário` (roteiro colado,
-        JSON legado, comandos naturais, scripts), o comentário é movido para `editor_notes`
-        e removido do texto falado e das palavras navegáveis.
-        """
+        """Move comentários `// ...` para `editor_notes` sem alterar texto falado."""
         if isinstance(data, dict) and isinstance(data.get("text"), str):
             from backend.services.editor_comments import has_editor_comment, split_editor_comment
 
@@ -331,8 +329,8 @@ class DialogueLine(BaseModel):
                     data["speaker"] = ", ".join(clean_speakers) if clean_speakers else "Locutor"
             else:
                 if raw_speaker and isinstance(raw_speaker, str):
-                    parsed = [s.strip() for s in re.split(r"[,+&]", raw_speaker) if s.strip()]
-                    data["speakers"] = parsed if parsed else [raw_speaker.strip()]
+                    parsed = split_speaker_names(raw_speaker)
+                    data["speakers"] = parsed if parsed else ([raw_speaker.strip()] if raw_speaker.strip() else ["Locutor"])
                 else:
                     data["speakers"] = ["Locutor"]
                     if not raw_speaker:
@@ -407,14 +405,13 @@ class DialogueLine(BaseModel):
         super().__setattr__(name, value)
         if name == "speaker":
             if isinstance(value, str):
-                parsed = [s.strip() for s in re.split(r"[,+&]", value) if s.strip()]
+                parsed = split_speaker_names(value)
                 super().__setattr__("speakers", parsed if parsed else ([value.strip()] if value.strip() else ["Locutor"]))
         elif name == "speakers":
             if isinstance(value, list) and value:
                 clean = [str(s).strip() for s in value if str(s).strip()]
-                super().__setattr__("speakers", clean)
-                current_speaker = getattr(self, "speaker", None)
-                if not current_speaker:
+                if clean:
+                    super().__setattr__("speakers", clean)
                     super().__setattr__("speaker", ", ".join(clean))
         if (
             hasattr(self, "voice_tracks")
@@ -469,11 +466,11 @@ class DialogueLine(BaseModel):
             elif self.cache_hash and len(self.voice_tracks) == 1:
                 active.cache_hash = self.cache_hash
 
-            # Sincronização bidirecional de words
+            # Sincronização segura de words: preserva timestamps próprios de faixas em coro ou gravadas
             if not self.words and active.words:
-                self.words = list(active.words)
-            elif self.words and (not active.words or len(self.words) != len(active.words)):
-                active.words = list(self.words)
+                super().__setattr__("words", [w.model_copy() for w in active.words])
+            elif self.words and not active.words:
+                active.words = [w.model_copy() for w in self.words]
 
             # Sincroniza is_recorded e take_id
             if active.source_type in ("mic", "MICROPHONE") or getattr(active, "is_recorded", False):
@@ -497,28 +494,19 @@ class DialogueLine(BaseModel):
     def add_voice_track(
         self, track: VoiceTrack, as_active: bool = True, as_layer: bool = False
     ) -> VoiceTrack:
-        """
-        Adiciona ou atualiza uma faixa de voz da fala respeitando o limite estrito de
-        1 VoiceTrack por personagem (len(voice_tracks) <= len(speakers)) para sínteses padrão,
-        ao mesmo tempo que suporta tomadas alternativas (takes) e camadas (layers/overdub).
-        """
-        # 1. Garante que self.speakers está inicializado
+        """Adiciona ou atualiza faixa respeitando 1 faixa por locutor ou camadas de coro/overdub."""
         if not hasattr(self, "speakers") or not self.speakers:
             if hasattr(self, "speaker") and self.speaker:
-                self.speakers = [s.strip() for s in re.split(r"[,+&]", self.speaker) if s.strip()]
+                parsed = split_speaker_names(self.speaker)
+                self.speakers = parsed if parsed else [self.speaker.strip()]
             else:
                 self.speakers = ["Locutor"]
-
         target_spk = track.speaker.strip() if track.speaker and track.speaker.strip() else None
-
-        # Identifica se é uma tomada/camada com rótulo próprio explícito
         clean_label = (track.label or "").strip()
         is_default_label = not clean_label or clean_label == "Voz Principal" or clean_label.startswith("Voz Principal (")
         has_custom_label = not is_default_label
         is_take_label = bool(clean_label and any(w in clean_label.lower() for w in ("take", "camada", "overdub", "harmonia", "coro", "tomada", "mic", "gravação", "gravacao")))
         is_distinct_take = is_take_label or (has_custom_label and not target_spk) or (track.source_type in ("mic", "file", "imported"))
-
-        # Se a track não tiver speaker definido:
         if not target_spk:
             if as_layer and len(self.voice_tracks) >= len(self.speakers):
                 target_spk = clean_label if has_custom_label else f"Voz {len(self.voice_tracks) + 1}"
@@ -526,8 +514,6 @@ class DialogueLine(BaseModel):
             else:
                 target_spk = self.speakers[0] if self.speakers else "Locutor"
                 track.speaker = target_spk
-
-        # 2. Procura faixa existente com o mesmo speaker (apenas se NÃO for tomada alternativa/distinta)
         existing_track = None
         if target_spk and not is_distinct_take:
             for t in self.voice_tracks:
@@ -536,9 +522,6 @@ class DialogueLine(BaseModel):
                     break
         elif any(t.id == track.id for t in self.voice_tracks):
             existing_track = next(t for t in self.voice_tracks if t.id == track.id)
-
-        # Se for nova camada explícita de microfone (overdub) ou importação de arquivo, diferencia o speaker
-        # para preservar o histórico da camada e respeitar len(voice_tracks) <= len(speakers)
         is_overdub_layer = "overdub" in (track.label or "").lower()
         if existing_track is not None and (as_layer or is_overdub_layer) and track.source_type in ("mic", "file", "imported"):
             layer_spk = track.label.strip() if track.label and track.label.strip() else f"{target_spk} (Overdub {len(self.voice_tracks) + 1})"
@@ -547,67 +530,40 @@ class DialogueLine(BaseModel):
             existing_track = None
             if is_overdub_layer:
                 as_layer = True
-
-        # 3. Se já existe faixa para este speaker/id, atualiza as propriedades em vez de duplicar
         if existing_track is not None:
-            if track.voice_id:
-                existing_track.voice_id = track.voice_id
-            if track.voice_name:
-                existing_track.voice_name = track.voice_name
-            if track.audio_file_path:
-                existing_track.audio_file_path = track.audio_file_path
-            if track.source_type in ("mic", "file", "imported"):
-                existing_track.cache_hash = None
-            else:
-                existing_track.cache_hash = track.cache_hash
-            if track.source_type:
-                existing_track.source_type = track.source_type
-            if track.label:
-                existing_track.label = track.label
-            if track.duration_ms:
-                existing_track.duration_ms = track.duration_ms
+            if track.voice_id: existing_track.voice_id = track.voice_id
+            if track.voice_name: existing_track.voice_name = track.voice_name
+            if track.audio_file_path: existing_track.audio_file_path = track.audio_file_path
+            existing_track.cache_hash = None if track.source_type in ("mic", "file", "imported") else track.cache_hash
+            if track.source_type: existing_track.source_type = track.source_type
+            if track.label: existing_track.label = track.label
+            if track.duration_ms: existing_track.duration_ms = track.duration_ms
             existing_track.time_offset_ms = track.time_offset_ms
             existing_track.volume = track.volume
             existing_track.pan = track.pan
             existing_track.spatial_preset = track.spatial_preset
-            if track.words:
-                existing_track.words = list(track.words)
-            if track.fx_chain:
-                existing_track.fx_chain = list(track.fx_chain)
-            if getattr(track, "spatial_explicitly_set", False):
-                existing_track.spatial_explicitly_set = True
-            if getattr(track, "fx_explicitly_set", False):
-                existing_track.fx_explicitly_set = True
-
+            if track.words: existing_track.words = list(track.words)
+            if track.fx_chain: existing_track.fx_chain = list(track.fx_chain)
+            if getattr(track, "spatial_explicitly_set", False): existing_track.spatial_explicitly_set = True
+            if getattr(track, "fx_explicitly_set", False): existing_track.fx_explicitly_set = True
             if as_layer:
                 existing_track.enabled = True
                 self.is_multi_track = len(self.get_enabled_tracks()) > 1
-                if as_active:
-                    self.active_track_id = existing_track.id
+                if as_active: self.active_track_id = existing_track.id
+            elif as_active:
+                self.active_track_id = existing_track.id
+                existing_track.enabled = True
+                for t in self.voice_tracks:
+                    if t.id != existing_track.id: t.enabled = False
+                self.is_multi_track = False
             else:
-                if as_active:
-                    self.active_track_id = existing_track.id
-                    existing_track.enabled = True
-                    for t in self.voice_tracks:
-                        if t.id != existing_track.id:
-                            t.enabled = False
-                    self.is_multi_track = False
-                else:
-                    existing_track.enabled = False
-
+                existing_track.enabled = False
             if as_active:
-                if existing_track.audio_file_path:
-                    self.audio_path = existing_track.audio_file_path
-                if existing_track.source_type in ("mic", "file", "imported"):
-                    self.cache_hash = None
-                else:
-                    self.cache_hash = existing_track.cache_hash
-                if existing_track.words:
-                    self.words = list(existing_track.words)
+                if existing_track.audio_file_path: self.audio_path = existing_track.audio_file_path
+                self.cache_hash = None if existing_track.source_type in ("mic", "file", "imported") else existing_track.cache_hash
+                if existing_track.words: self.words = list(existing_track.words)
                 if existing_track.source_type in ("mic", "MICROPHONE"):
-                    self.is_recorded = True
-                    self.take_id = existing_track.id
-
+                    self.is_recorded = True; self.take_id = existing_track.id
             return existing_track
 
         # 4. Faixa não existe para este speaker ou é uma tomada/camada distinta.
@@ -661,85 +617,54 @@ class DialogueLine(BaseModel):
         return track
 
     def remove_voice_track(self, track_id: str) -> bool:
-        """
-        Remove a faixa especificada.
-        Impede a remoção se for a única faixa existente.
-        """
-        if len(self.voice_tracks) <= 1:
-            return False
+        """Remove a faixa especificada se houver mais de uma."""
+        if len(self.voice_tracks) <= 1: return False
         idx = next((i for i, t in enumerate(self.voice_tracks) if t.id == track_id), -1)
-        if idx == -1:
-            return False
+        if idx == -1: return False
         self.voice_tracks.pop(idx)
-
         if self.active_track_id == track_id:
             enabled = self.get_enabled_tracks()
             self.active_track_id = enabled[0].id if enabled else self.voice_tracks[0].id
-
         self.is_multi_track = len(self.get_enabled_tracks()) > 1
         active = self.get_active_track()
         if active:
-            if active.audio_file_path:
-                self.audio_path = active.audio_file_path
+            if active.audio_file_path: self.audio_path = active.audio_file_path
             self.cache_hash = active.cache_hash
-            if active.words:
-                self.words = list(active.words)
+            if active.words: self.words = list(active.words)
         return True
 
     def set_active_track(self, track_id: str) -> bool:
-        """
-        Define a faixa ativa.
-        Se not is_multi_track, desabilita as demais e habilita apenas ela.
-        """
+        """Define a faixa ativa."""
         target = next((t for t in self.voice_tracks if t.id == track_id), None)
-        if target is None:
-            return False
+        if target is None: return False
         self.active_track_id = track_id
+        if target.speaker and target.speaker.strip(): self.last_generated_speaker = target.speaker.strip().upper()
         if not self.is_multi_track:
             target.enabled = True
             for t in self.voice_tracks:
-                if t.id != track_id:
-                    t.enabled = False
+                if t.id != track_id: t.enabled = False
         else:
             target.enabled = True
-        if target.audio_file_path:
-            self.audio_path = target.audio_file_path
-        if target.source_type in ("mic", "file", "imported"):
-            self.cache_hash = None
-        else:
-            self.cache_hash = target.cache_hash
-        if target.words:
-            self.words = list(target.words)
-        if target.source_type in ("mic", "MICROPHONE"):
-            self.is_recorded = True
-            self.take_id = target.id
+        if target.audio_file_path: self.audio_path = target.audio_file_path
+        self.cache_hash = None if target.source_type in ("mic", "file", "imported") else target.cache_hash
+        if target.words: self.words = list(target.words)
+        if target.source_type in ("mic", "MICROPHONE"): self.is_recorded = True; self.take_id = target.id
         return True
 
     def toggle_track_enabled(self, track_id: str, enabled: Optional[bool] = None) -> bool:
-        """
-        Alterna ou define o estado enabled de uma faixa.
-        Atualiza is_multi_track de acordo com a contagem de faixas ativas.
-        """
+        """Alterna ou define o estado enabled de uma faixa."""
         target = next((t for t in self.voice_tracks if t.id == track_id), None)
-        if target is None:
-            return False
+        if target is None: return False
         target.enabled = (not target.enabled) if enabled is None else bool(enabled)
         enabled_tracks = self.get_enabled_tracks()
         self.is_multi_track = len(enabled_tracks) > 1
-
-        if target.enabled and not self.active_track_id:
-            self.active_track_id = target.id
-        elif not target.enabled and self.active_track_id == track_id:
-            if enabled_tracks:
-                self.active_track_id = enabled_tracks[0].id
-
+        if target.enabled and not self.active_track_id: self.active_track_id = target.id
+        elif not target.enabled and self.active_track_id == track_id and enabled_tracks: self.active_track_id = enabled_tracks[0].id
         active = self.get_active_track()
         if active:
-            if active.audio_file_path:
-                self.audio_path = active.audio_file_path
+            if active.audio_file_path: self.audio_path = active.audio_file_path
             self.cache_hash = active.cache_hash
-            if active.words:
-                self.words = list(active.words)
+            if active.words: self.words = list(active.words)
         return True
 
 
@@ -764,8 +689,46 @@ class Scene(BaseModel):
     description: str = ""
     environment_preset: str = "Quarto Neutro"
     crossfade_ms: int = 1200
+    reverb_wet_pct: float = 18.0
+    custom_ir_path: Optional[str] = None
+    intro_preroll_ms: int = 0
+    outro_postroll_ms: int = 0
+    spillover_tail_ms: int = 800
+    music_bridge: bool = False
     lines: List[DialogueLine] = Field(default_factory=list)
     scene_events: List[AnchoredEvent] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _strip_bracket_tag_tokens_from_words(self) -> "Scene":
+        reassigned: Dict[str, Optional[str]] = {}
+        for ln in self.lines:
+            clean_w = [w for w in ln.words if not (w.text.strip().startswith("[") and w.text.strip().endswith("]"))]
+            if len(clean_w) != len(ln.words):
+                fallback_id = clean_w[0].id if clean_w else None
+                for w in ln.words:
+                    if w.text.strip().startswith("[") and w.text.strip().endswith("]"):
+                        reassigned[w.id] = fallback_id
+                ln.words = clean_w
+            for trk in ln.voice_tracks:
+                trk_clean = [w for w in trk.words if not (w.text.strip().startswith("[") and w.text.strip().endswith("]"))]
+                if len(trk_clean) != len(trk.words):
+                    trk_fallback = trk_clean[0].id if trk_clean else (clean_w[0].id if clean_w else None)
+                    for tw in trk.words:
+                        if tw.text.strip().startswith("[") and tw.text.strip().endswith("]") and tw.id not in reassigned:
+                            reassigned[tw.id] = trk_fallback
+                    trk.words = trk_clean
+        if reassigned:
+            for ev in self.scene_events:
+                if ev.anchor_word_id in reassigned:
+                    ev.anchor_word_id = reassigned[ev.anchor_word_id]
+                if ev.end_anchor_word_id in reassigned:
+                    ev.end_anchor_word_id = reassigned[ev.end_anchor_word_id]
+                    if not ev.end_anchor_word_id:
+                        ev.end_line_id = None
+                for kf in getattr(ev, "automation_keyframes", []) or []:
+                    if kf.anchor_word_id in reassigned:
+                        kf.anchor_word_id = reassigned[kf.anchor_word_id]
+        return self
 
 
 class Act(BaseModel):
@@ -803,14 +766,29 @@ class AccessibilitySettings(BaseModel):
     split_monitoring_enabled: bool = False
     main_output_device: str = "Padrão do Sistema"
     monitor_output_device: str = "Padrão do Sistema (Binaural Offset)"
-    elevenlabs_quality_mode: str = "DRAFT_FLASH"  # DRAFT_FLASH (0.5x crédito) ou STUDIO_V3 (1x crédito)
+    elevenlabs_quality_mode: str = "DRAFT_FLASH"
     elevenlabs_api_key_configured: bool = False
     auto_save_enabled: bool = True
-    auto_save_interval_sec: int = 0  # 0 = contínuo a cada alteração; 15, 30, 60, 120 = intervalo em segundos
-    auto_save_max_backups: int = 10  # pontos de restauração rotativos mantidos por projeto
+    auto_save_interval_sec: int = 0
+    auto_save_max_backups: int = 10
     auto_room_tone_enabled: bool = True
+    default_hygiene_mode: str = "SMOOTH"
+    embed_chapters_on_export: bool = True
+    publication_author: str = ""
+    publication_director: str = ""
+    publication_series: str = ""
+    publication_episode: int = 1
+    publication_year: int = 2026
+    publication_copyright: str = ""
+    publication_synopsis: str = ""
     sfx_library_folders: List[str] = Field(default_factory=list)
     vst3_folders: List[str] = Field(default_factory=lambda: [r"C:\Program Files\Common Files\VST3"])
+    master_gain_db: float = 0.0
+    master_ceiling_dbtp: float = -1.0
+    master_mono_check: bool = False
+    continuous_preroll_ms: int = 0
+    pronunciation_lexicon: Dict[str, str] = Field(default_factory=dict)
+    ab_slots: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ProjectModel(BaseModel):

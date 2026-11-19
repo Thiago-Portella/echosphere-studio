@@ -77,34 +77,24 @@ CREATE TABLE IF NOT EXISTS dialogue_lines (
     muted INTEGER NOT NULL DEFAULT 0,
     chorus_alignment_mode TEXT,
     custom_gap_ms INTEGER,
-    timing_explicitly_set INTEGER NOT NULL DEFAULT 0,
-    editor_notes_json TEXT NOT NULL DEFAULT '[]',
-    words_json TEXT NOT NULL DEFAULT '[]',
+    timing_explicitly_set INTEGER NOT NULL DEFAULT 0, hygiene_mode TEXT NOT NULL DEFAULT 'INHERIT',
+    editor_notes_json TEXT NOT NULL DEFAULT '[]', words_json TEXT NOT NULL DEFAULT '[]',
     acoustic_markers_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (project_id, id),
-    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    PRIMARY KEY (project_id, id), FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
-
 CREATE INDEX IF NOT EXISTS idx_lines_project_scene ON dialogue_lines(project_id, scene_id, position);
-
 CREATE TABLE IF NOT EXISTS scene_events (
-    id TEXT NOT NULL,
-    project_id TEXT NOT NULL,
-    scene_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    layer TEXT NOT NULL DEFAULT 'SFX',
-    asset_path TEXT NOT NULL,
-    anchor_word_id TEXT,
-    end_anchor_word_id TEXT, end_line_id TEXT, offset_ms INTEGER NOT NULL DEFAULT 0,
-    sync_point_ms INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 1500,
-    gain_db REAL NOT NULL DEFAULT 0.0, pan REAL NOT NULL DEFAULT 0.0, pan_end REAL,
-    spatial_preset TEXT NOT NULL DEFAULT 'CENTER_CLOSE', loop_scene INTEGER NOT NULL DEFAULT 0,
-    fade_in_ms INTEGER NOT NULL DEFAULT 20, fade_out_ms INTEGER NOT NULL DEFAULT 80,
-    muted INTEGER NOT NULL DEFAULT 0, entry_mode TEXT NOT NULL DEFAULT 'RIPPLE',
-    pushed_ripple_ms INTEGER NOT NULL DEFAULT 0, fx_chain_json TEXT NOT NULL DEFAULT '[]',
-    PRIMARY KEY (project_id, id),
-    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    id TEXT NOT NULL, project_id TEXT NOT NULL, scene_id TEXT NOT NULL, position INTEGER NOT NULL,
+    name TEXT NOT NULL, layer TEXT NOT NULL DEFAULT 'SFX', asset_path TEXT NOT NULL,
+    anchor_word_id TEXT, end_anchor_word_id TEXT, end_line_id TEXT,
+    offset_ms INTEGER NOT NULL DEFAULT 0, sync_point_ms INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 1500, gain_db REAL NOT NULL DEFAULT 0.0,
+    pan REAL NOT NULL DEFAULT 0.0, pan_end REAL, spatial_preset TEXT NOT NULL DEFAULT 'CENTER_CLOSE',
+    loop_scene INTEGER NOT NULL DEFAULT 0, fade_in_ms INTEGER NOT NULL DEFAULT 20,
+    fade_out_ms INTEGER NOT NULL DEFAULT 80, muted INTEGER NOT NULL DEFAULT 0,
+    entry_mode TEXT NOT NULL DEFAULT 'RIPPLE', pushed_ripple_ms INTEGER NOT NULL DEFAULT 0,
+    fx_chain_json TEXT NOT NULL DEFAULT '[]', automation_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (project_id, id), FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_project_scene ON scene_events(project_id, scene_id, position);
@@ -180,16 +170,23 @@ class SqliteConnectionManager:
             conn = self._open_raw_connection()
             try:
                 conn.executescript(SCHEMA_SQL)
-                for col_def in ("end_anchor_word_id TEXT", "end_line_id TEXT", "pan_end REAL"):
-                    try:
+                existing_ev = {str(r["name"]) for r in conn.execute("PRAGMA table_info(scene_events)").fetchall()}
+                for col_name, col_def in (
+                    ("end_anchor_word_id", "end_anchor_word_id TEXT"),
+                    ("end_line_id", "end_line_id TEXT"),
+                    ("pan_end", "pan_end REAL"),
+                    ("automation_json", "automation_json TEXT NOT NULL DEFAULT '[]'"),
+                ):
+                    if col_name not in existing_ev:
                         conn.execute(f"ALTER TABLE scene_events ADD COLUMN {col_def};")
-                    except sqlite3.OperationalError:
-                        pass
-                for col_def in ("take_mode_explicit TEXT", "muted INTEGER NOT NULL DEFAULT 0"):
-                    try:
+                existing_ln = {str(r["name"]) for r in conn.execute("PRAGMA table_info(dialogue_lines)").fetchall()}
+                for col_name, col_def in (
+                    ("take_mode_explicit", "take_mode_explicit TEXT"),
+                    ("muted", "muted INTEGER NOT NULL DEFAULT 0"),
+                    ("hygiene_mode", "hygiene_mode TEXT NOT NULL DEFAULT 'INHERIT'"),
+                ):
+                    if col_name not in existing_ln:
                         conn.execute(f"ALTER TABLE dialogue_lines ADD COLUMN {col_def};")
-                    except sqlite3.OperationalError:
-                        pass
                 self._migrate_nullable_selection_cols(conn)
                 conn.commit()
             finally:

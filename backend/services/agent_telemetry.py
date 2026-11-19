@@ -1,17 +1,28 @@
 # Role: service
 from __future__ import annotations
 
-import json
-import threading
-import time
-import uuid
+from contextlib import closing
 from datetime import datetime, timezone
+import inspect, json, logging, sqlite3, threading, time, uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from backend.services.telemetry_models import DiagnosticEvent, build_mcp_envelope, mask_api_key_str, sanitize_secrets_in_data
+from backend.services.telemetry_models import (
+    DiagnosticEvent, build_mcp_envelope, extract_event_spoken_text, mask_api_key_str, sanitize_secrets_in_data,
+)
 from backend.services.telemetry_sqlite_store import TelemetrySqliteStore, _is_test_env, resolve_telemetry_db_path
 from backend.services.telemetry_ipc_bridge import TelemetryIpcBridge
 from backend.services.telemetry_simulator import TelemetrySimulator
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _supports_snapshot_override(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+        return "snapshot_override" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError) as exc:
+        _LOGGER.debug("Assinatura de push_undo indisponível para inspeção: %s", exc)
+        return False
 
 
 class AgentTelemetryService:
@@ -33,12 +44,10 @@ class AgentTelemetryService:
         self._project_cb, self._audio_engine, self._command_parser, self._app_state = None, None, None, None
 
     @property
-    def session_log_path(self) -> Path:
-        return self.db_path
+    def session_log_path(self) -> Path: return self.db_path
 
     @property
-    def latest_log_path(self) -> Path:
-        return self.db_path
+    def latest_log_path(self) -> Path: return self.db_path
 
     def register_context(self, project_cb: Optional[Any] = None, audio_engine: Optional[Any] = None, command_parser: Optional[Any] = None, app_state: Optional[Any] = None) -> None:
         self._project_cb = project_cb or self._project_cb
@@ -52,64 +61,54 @@ class AgentTelemetryService:
         proj = self._project_cb() if self._project_cb else None
         if proj is None and self._app_state and hasattr(self._app_state, "project"):
             proj = self._app_state.project
-
         if action == "ping":
             return {"ok": True, "action": "ping", "pong": True, "session_id": self.session_id, "timestamp_ms": int(time.time() * 1000)}
-        if action == "http_summary":
-            return self.get_agent_summary()
+        if action == "http_summary": return self.get_agent_summary()
+        if action == "http_clear": return self.clear_logs()
         if action == "http_timeline":
             return {"enabled": self.enabled, "events": self.get_timeline(last_n=int(req.get("last_n", 100)), category=req.get("category"))}
         if action == "http_snapshot":
-            return {
-                "telemetry_enabled": self.enabled,
-                "project": proj.model_dump() if proj else {},
-                "recent_anomalies": [a.model_dump() for a in self.detected_anomalies[-10:]],
-                "user_bug_markers": [m.model_dump() for m in self.user_bug_markers],
-            }
+            return {"telemetry_enabled": self.enabled, "project": proj.model_dump() if proj else {}, "recent_anomalies": [a.model_dump() for a in self.detected_anomalies[-10:]], "user_bug_markers": [m.model_dump() for m in self.user_bug_markers]}
         if action == "http_simulate":
             return self.simulate_steps(proj, self._audio_engine, self._command_parser, req.get("steps", []), scenario_name=req.get("scenario_name", "Simulação de Diagnóstico"), app_state=self._app_state)
-        if action == "http_clear":
-            return self.clear_logs()
-
         if action == "get_state":
-            scenes_count, lines_count = 0, 0
-            if proj and hasattr(proj, "acts") and proj.acts:
-                for a in proj.acts:
-                    for sc in a.scenes:
-                        scenes_count += 1
-                        lines_count += len(sc.lines)
-            project_summary = {
-                "selected_scene_id": getattr(proj, "selected_scene_id", None) if proj else None,
-                "selected_line_id": getattr(proj, "selected_line_id", None) if proj else None,
-                "selected_word_id": getattr(proj, "selected_word_id", None) if proj else None,
-                "cursor_ms": getattr(proj, "cursor_ms", 0) if proj else 0,
-                "scenes_count": scenes_count,
-                "lines_count": lines_count,
-            }
-            return {"ok": True, "session_id": self.session_id, "telemetry_enabled": self.enabled, "events_count": len(self.events), "project_state": project_summary}
-
+            all_sc = [sc for a in getattr(proj, "acts", []) or [] for sc in a.scenes] if proj else []
+            summary = {"selected_scene_id": getattr(proj, "selected_scene_id", None) if proj else None, "selected_line_id": getattr(proj, "selected_line_id", None) if proj else None, "selected_word_id": getattr(proj, "selected_word_id", None) if proj else None, "cursor_ms": getattr(proj, "cursor_ms", 0) if proj else 0, "scenes_count": len(all_sc), "lines_count": sum(len(sc.lines) for sc in all_sc)}
+            return {"ok": True, "session_id": self.session_id, "telemetry_enabled": self.enabled, "events_count": len(self.events), "project_state": summary}
         if action in ("inject_input", "inject_key"):
             steps = req.get("steps") or [{"action": "KEY", "key": req.get("key"), "target_id": req.get("target_id"), "active_panel": req.get("active_panel", "SCRIPT")}]
             sim_res = self.simulate_steps(proj, self._audio_engine, self._command_parser, steps, scenario_name=req.get("scenario_name", "Injeção IPC"), app_state=self._app_state, trace_id=t_id)
             return {"ok": True, "trace_id": t_id, "session_id": self.session_id, "simulation": sim_res, "spoken": sim_res.get("spoken_transcript", [])}
-
         if action in ("execute_command", "execute_palette"):
             cmd_text = str(req.get("command_text") or req.get("text") or req.get("command") or "")
             if self._command_parser and proj:
-                before_snap = proj.model_dump() if self._app_state and hasattr(self._app_state, "push_undo") else None
-                cmd_res = self._command_parser.execute(cmd_text, proj)
-                if before_snap is not None and cmd_res.get("ok") and self._app_state:
-                    self._app_state.push_undo(f"Comando IPC: {cmd_text[:40]}", snapshot_override=before_snap)
-                    if hasattr(self._app_state, "auto_save"):
-                        self._app_state.auto_save()
-                spoken = cmd_res.get("spoken", "")
-                self.record_event({"category": "COMMAND_PALETTE", "source": "IPC", "trace_id": t_id, "active_panel": "COMMAND_PALETTE", "nvda_spoken_text": spoken, "summary": f"Comando IPC: {cmd_text} -> {spoken}", "details": cmd_res}, force=True)
+                spoken = self._run_ipc_parser_cmd(cmd_text, proj, t_id)
             else:
                 sim_res = self.simulate_steps(proj, self._audio_engine, self._command_parser, [{"action": "CMD", "command": cmd_text}], scenario_name="Comando IPC", app_state=self._app_state, trace_id=t_id)
                 spoken = sim_res.get("spoken_transcript", [""])[0] if sim_res.get("spoken_transcript") else ""
             return {"ok": True, "trace_id": t_id, "session_id": self.session_id, "command": cmd_text, "spoken": spoken}
-
         return {"ok": False, "error": f"Ação desconhecida: {action}"}
+
+    def _run_ipc_parser_cmd(self, cmd_text: str, proj: Any, trace_id: str) -> str:
+        has_undo = bool(self._app_state and hasattr(self._app_state, "push_undo"))
+        use_override = has_undo and _supports_snapshot_override(self._app_state.push_undo)
+        before_snap = proj.model_dump() if use_override else None
+        prev_len = len(getattr(self._app_state, "undo_stack", []) or [])
+        if has_undo and not use_override:
+            self._app_state.push_undo(f"Comando IPC: {cmd_text[:40]}")
+        cmd_res = self._command_parser.execute(cmd_text, proj)
+        if has_undo and cmd_res.get("ok"):
+            if use_override:
+                self._app_state.push_undo(f"Comando IPC: {cmd_text[:40]}", snapshot_override=before_snap)
+            if hasattr(self._app_state, "auto_save"):
+                self._app_state.auto_save()
+        elif has_undo and not use_override:
+            u_stack = getattr(self._app_state, "undo_stack", None)
+            if isinstance(u_stack, list) and len(u_stack) > prev_len:
+                u_stack.pop()
+        spoken = cmd_res.get("spoken", "")
+        self.record_event({"category": "COMMAND_PALETTE", "source": "IPC", "trace_id": trace_id, "active_panel": "COMMAND_PALETTE", "nvda_spoken_text": spoken, "summary": f"Comando IPC: {cmd_text} -> {spoken}", "details": cmd_res}, force=True)
+        return spoken
 
     def set_enabled(self, enabled: bool, reason: str = "Alterado nas configurações") -> Dict[str, Any]:
         from backend.version import APP_VERSION, get_runtime_mode, is_frozen_exe
@@ -127,6 +126,10 @@ class AgentTelemetryService:
         if not self.enabled and not force:
             return None
         evt = DiagnosticEvent(**event_data)
+        if not (evt.nvda_spoken_text or "").strip():
+            sp_val = extract_event_spoken_text(evt)
+            if sp_val:
+                evt.nvda_spoken_text = sp_val
         if evt.category == "SCREEN_READER_OUTPUT" and not evt.tts_seq_index:
             self._tts_counter += 1
             evt.tts_seq_index = self._tts_counter
@@ -149,21 +152,18 @@ class AgentTelemetryService:
             details={"user_note": note, "recent_events_tail": [e.model_dump() for e in self.events[-15:]], "project_snapshot": lite_snap},
         )
         self.user_bug_markers.append(evt)
-        last_tts_val = next((e.nvda_spoken_text for e in reversed(self.events) if e.nvda_spoken_text), "") or ""
+        last_tts_val = next((txt for txt in (extract_event_spoken_text(e) for e in reversed(self.events)) if txt), "")
         last_audio_val = next((e.summary for e in reversed(self.events) if "AUDIO" in e.category or "PLAY" in e.category or "SFX" in e.category), "") or ""
         p_pos = {"active_panel": active_panel, "cursor_ms": cursor_ms, "selected_line_id": project_snapshot.get("selected_line_id"), "selected_word_id": project_snapshot.get("selected_word_id")}
         seq_ref = self._append_event(evt)
         self.sqlite_store.insert_bug_snapshot(session_id=self.session_id, seq_ref=seq_ref, note=note, last_tts=last_tts_val, last_audio=last_audio_val, cartridge_state=project_snapshot, player_pos=p_pos)
         return evt
 
-    def close(self) -> None:
-        self.sqlite_store.close(self.session_id)
-
-    def update_snapshot(self, snapshot: Dict[str, Any]) -> None:
-        self._last_Snapshot = snapshot
+    def close(self) -> None: self.sqlite_store.close(self.session_id)
+    def update_snapshot(self, snapshot: Dict[str, Any]) -> None: self._last_Snapshot = snapshot
 
     def get_agent_summary(self) -> Dict[str, Any]:
-        spoken = [{"timestamp_ms": e.timestamp_ms, "key_before": e.key_combo, "nvda_text": e.nvda_spoken_text, "panel": e.active_panel} for e in self.events if e.category == "SCREEN_READER_OUTPUT" and e.nvda_spoken_text]
+        spoken = [{"timestamp_ms": e.timestamp_ms, "key_before": e.key_combo, "nvda_text": txt, "panel": e.active_panel} for e in self.events if e.category == "SCREEN_READER_OUTPUT" for txt in (extract_event_spoken_text(e),) if txt]
         eleven_evts = [e.model_dump() for e in self.events if e.category.startswith("ELEVENLABS_")]
         proj_evts = [e.model_dump() for e in self.events if e.category.startswith("PROJECT_")]
         return {
@@ -181,8 +181,7 @@ class AgentTelemetryService:
         s_id = session_id or self.session_id
         if not self.sqlite_store.db_path.exists():
             return ""
-        import sqlite3
-        with sqlite3.connect(str(self.sqlite_store.db_path), timeout=5.0) as conn:
+        with closing(sqlite3.connect(str(self.sqlite_store.db_path), timeout=5.0)) as conn:
             rows = conn.execute("SELECT payload FROM telemetry_events WHERE session_id = ? ORDER BY seq ASC", (s_id,)).fetchall()
         lines = [r[0] for r in rows if r and r[0]]
         return "\n".join(lines) + ("\n" if lines else "")
@@ -224,8 +223,8 @@ class AgentTelemetryService:
                     trace_id=evt.trace_id or evt.event_id, context=evt.active_panel,
                     tts_seq_index=evt.tts_seq_index, wall_clock_iso=evt.wall_clock_iso,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.warning("Falha ao gravar evento na Caixa-Preta SQLite: %s", exc)
         return seq_id
 
 
@@ -241,8 +240,6 @@ class DiagnosticInspectionDaemon:
         return self.bridge.start()
 
     @property
-    def server(self) -> Any:
-        return self.bridge._server_socket
+    def server(self) -> Any: return self.bridge._server_socket
 
-    def stop(self) -> None:
-        self.bridge.stop()
+    def stop(self) -> None: self.bridge.stop()

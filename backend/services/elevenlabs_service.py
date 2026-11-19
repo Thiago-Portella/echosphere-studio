@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -31,6 +32,23 @@ from backend.models.project import (
 )
 from backend.services.agent_telemetry import AgentTelemetryService
 from backend.services.editor_comments import has_editor_comment, split_editor_comment, strip_editor_comments
+from backend.services.elevenlabs_anchor_policy import (
+    apply_word_timings_preserving_anchors,
+    build_aligned_word_tokens,
+    collect_scene_anchored_word_ids,
+    relocate_lost_word_anchors,
+)
+from backend.services.elevenlabs_chorus_policy import (
+    choose_chorus_root_track,
+    resolve_effective_line_speakers,
+    select_chorus_track_for_speaker,
+    sync_voice_tracks_words_on_text_update,
+    update_tracks_on_speaker_change,
+)
+from backend.services.elevenlabs_segment_policy import (
+    heal_track_words_alignment,
+    reconstruct_spliced_segment_words,
+)
 from backend.services.elevenlabs_context_policy import (
     capitalize_first_spoken_letter,
     has_leading_audio_tag,
@@ -54,6 +72,9 @@ from backend.services.voice_catalog_policy import (
 )
 from backend.services import voice_favorites_service as vfav_svc
 from backend.storage import SqliteAppKvRepository, SqliteConnectionManager
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _strip_accents(text: str) -> str:
@@ -840,8 +861,8 @@ class ElevenLabsDialogueService:
                     )
                     legacy_path.unlink(missing_ok=True)
                     return raw
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha ao migrar metadados legados de cache %s: %s", legacy_path, exc)
         return self.kv_repo.get_elevenlabs_cache_meta(cache_key)
 
     def _save_cache_meta_by_key(self, cache_key: str, meta: Dict[str, Any]) -> None:
@@ -1149,8 +1170,8 @@ class ElevenLabsDialogueService:
                             )
                         if parsed:
                             self._live_voices_cache = parsed
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha ao buscar catalogo ao vivo de vozes: %s", exc)
 
         curated_by_id: Dict[str, Dict[str, Any]] = {
             item["voice_id"]: dict(item) for item in self.VOICE_CATALOG
@@ -2060,8 +2081,8 @@ class ElevenLabsDialogueService:
                     parts.append(f"clear and articulate diction ({c_val}% clarity)")
                 else:
                     parts.append(f"crisp, crystal-clear, and highly articulate diction ({c_val}% clarity)")
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Valor invalido de clareza no perfil vocal: %s", exc)
 
         if j_rhythm:
             rhythm_en = self._translate_profile_term(j_rhythm, self._PT_TO_EN_RHYTHM)
@@ -2087,8 +2108,8 @@ class ElevenLabsDialogueService:
                     parts.append(f"firm and authoritative vocal delivery ({a_val}% authority)")
                 else:
                     parts.append(f"commanding, deeply authoritative, and unwavering vocal presence ({a_val}% authority)")
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Valor invalido de autoridade no perfil vocal: %s", exc)
 
         if isinstance(j_emo, list) and j_emo:
             emo_list = [self._translate_profile_term(str(x), self._PT_TO_EN_EMOTION) for x in j_emo if str(x).strip()]
@@ -2265,7 +2286,8 @@ class ElevenLabsDialogueService:
                     if isinstance(candidate, dict):
                         parsed_json = candidate
                         break
-                except Exception:
+                except Exception as exc:
+                    _LOGGER.debug("Candidato JSON truncado ignorado: %s", exc)
                     continue
             # Fallback por regex caso o JSON esteja severamente truncado no meio de uma string/lista
             if parsed_json is None and has_json_markers:
@@ -2294,13 +2316,17 @@ class ElevenLabsDialogueService:
 
         if parsed_json is not None:
             was_sanitized = True
-            desc, _, _ = self.build_voice_profile_prompt(
+            desc, json_gender, json_age = self.build_voice_profile_prompt(
                 parsed_json,
                 fallback_gender=inferred_gender,
                 fallback_age=inferred_age,
                 include_negatives=False,
-                lang="pt",
+                lang="en",
             )
+            if not inferred_gender and json_gender:
+                inferred_gender = json_gender
+            if not inferred_age and json_age:
+                inferred_age = json_age
         else:
             desc = raw
 
@@ -2341,12 +2367,18 @@ class ElevenLabsDialogueService:
             desc = desc[:950].rsplit(" ", 1)[0] or desc[:950]
 
         # 3. Prepara prompt ultra-seguro de retry caso a primeira chamada receba 403/422
-        is_male = inferred_gender in ("male", "masculino") or "masculin" in desc.lower()
-        safe_gender_pt = "masculina" if is_male else "feminina"
+        if inferred_gender in ("male", "masculino"):
+            is_male = True
+        elif inferred_gender in ("female", "feminino"):
+            is_male = False
+        else:
+            male_probe = f"{desc.lower()} {raw.lower()}"
+            is_male = "masculin" in male_probe or bool(re.search(r"\b(male|man|boy)\b", male_probe))
+        safe_gender_en = "male" if is_male else "female"
         safe_retry_prompt = (
-            f"Voz {safe_gender_pt} adulta jovem brasileira, sotaque carioca suave, timbre agudo, claro, "
-            "cristalino e acolhedor, ritmo moderado, entonação afetiva e exclamativa, transmitindo "
-            "alegria, simpatia e entusiasmo para conversa casual e narrativa."
+            f"Young adult {safe_gender_en} Brazilian Portuguese voice with a gentle Rio de Janeiro accent, "
+            "bright, clear, crystalline and welcoming timbre, moderate pace, warm and expressive intonation, "
+            "conveying joy, friendliness and enthusiasm for casual conversation and storytelling."
         )
         return desc, safe_retry_prompt, was_sanitized
 
@@ -2628,8 +2660,8 @@ class ElevenLabsDialogueService:
         if src_preview.exists() and not dst_preview.exists():
             try:
                 shutil.copyfile(src_preview, dst_preview)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Falha ao copiar preview de voz desenhada: %s", exc)
 
         new_catalog_entry = {
             "voice_id": final_voice_id,
@@ -3249,18 +3281,21 @@ class ElevenLabsDialogueService:
 
         speaker_changed = False
         if parsed_speaker and parsed_speaker != line.speaker:
-            parsed_spks = [s.strip() for s in re.split(r"[,+&]", parsed_speaker) if s.strip()]
-            line.speakers = parsed_spks if parsed_spks else [parsed_speaker]
+            parsed_spks = [s.strip() for s in split_speaker_names(parsed_speaker) if s.strip()]
             line.speaker = parsed_speaker
-            for trk in line.voice_tracks:
-                if trk.is_primary or trk.id == line.active_track_id or len(line.voice_tracks) == 1:
-                    trk.speaker = line.speakers[0] if line.speakers else parsed_speaker
+            line.speakers = parsed_spks if parsed_spks else [parsed_speaker]
+            update_tracks_on_speaker_change(line, line.speakers)
             speaker_changed = True
 
         text_changed = False
         if cleaned_text and cleaned_text != line.text:
+            old_trk_words = {
+                trk.id: [w.model_copy(deep=True) for w in (trk.words or [])]
+                for trk in (line.voice_tracks or [])
+            }
             line.text = cleaned_text
             self._rebuild_words_preserving_anchors(scene, line, cleaned_text, line.start_ms, line.end_ms)
+            sync_voice_tracks_words_on_text_update(line, old_trk_words)
             text_changed = True
 
         self.audio_engine.invalidate_mix_cache()
@@ -3369,19 +3404,30 @@ class ElevenLabsDialogueService:
         scene_chars = sum(len(ln.text) for ln in scene.lines) if scene else 0
         scene_credits = round(scene_chars * mult, 1)
 
-        sub_info = {
-            "tier": "Modo Simulação Local (Sem Chave API)",
-            "character_count": int(self._session_credits_used),
-            "character_limit": 10000,
-            "remaining_credits": max(0, 10000 - int(self._session_credits_used)),
-            "live_from_api": False,
-        }
+        has_key = bool(self._api_key)
+        cached_sub = getattr(self, "_cached_subscription_info", None)
+        if has_key and isinstance(cached_sub, dict):
+            sub_info = dict(cached_sub)
+        elif has_key:
+            sub_info = {
+                "tier": "Chave Configurada (saldo online indisponível no momento)",
+                "character_count": int(self._session_credits_used),
+                "character_limit": 10000,
+                "remaining_credits": max(0, 10000 - int(self._session_credits_used)),
+                "live_from_api": False,
+            }
+        else:
+            sub_info = {
+                "tier": "Modo Simulação Local (Sem Chave API)",
+                "character_count": int(self._session_credits_used),
+                "character_limit": 10000,
+                "remaining_credits": max(0, 10000 - int(self._session_credits_used)),
+                "live_from_api": False,
+            }
 
-        if self._api_key and not fetch_live and isinstance(getattr(self, "_cached_subscription_info", None), dict):
-            sub_info = dict(self._cached_subscription_info)
-        elif self._api_key and fetch_live:
+        if has_key and fetch_live:
             try:
-                with httpx.Client(timeout=5.0) as client:
+                with httpx.Client(timeout=2.5) as client:
                     resp = client.get(
                         f"{self.ELEVENLABS_BASE_URL}/user/subscription",
                         headers={"xi-api-key": self._api_key},
@@ -3398,16 +3444,8 @@ class ElevenLabsDialogueService:
                             "live_from_api": True,
                         }
                         self._cached_subscription_info = dict(sub_info)
-            except Exception:
-                pass
-        elif self._api_key and not fetch_live:
-            sub_info = {
-                "tier": "Chave Configurada (Cache Local)",
-                "character_count": int(self._session_credits_used),
-                "character_limit": 10000,
-                "remaining_credits": max(0, 10000 - int(self._session_credits_used)),
-                "live_from_api": False,
-            }
+            except Exception as exc:
+                _LOGGER.debug("Falha ao consultar assinatura ElevenLabs ao vivo: %s", exc)
 
         spoken = (
             f"Saldo ElevenLabs ({sub_info['tier']}): {sub_info['remaining_credits']} de {sub_info['character_limit']} créditos disponíveis. "
@@ -3493,10 +3531,9 @@ class ElevenLabsDialogueService:
                 )
 
         target_spk = str(raw_target).strip().upper() if raw_target else "LOCUTOR"
-        if "," in target_spk or "+" in target_spk or "&" in target_spk:
-            parts = [s.strip().upper() for s in re.split(r"[,+&]", target_spk) if s.strip()]
-            if parts:
-                target_spk = parts[0]
+        parts = [p.upper() for p in split_speaker_names(target_spk)]
+        if parts:
+            target_spk = parts[0]
 
         norm_speaker = target_spk
 
@@ -3528,16 +3565,20 @@ class ElevenLabsDialogueService:
         style = line.style_override if line.style_override is not None else cast.style
         similarity = cast.similarity_boost
 
-        # 3. Extrai previous_text e next_text gratuitos da cena
+        # 3. Extrai previous_text e next_text gratuitos da cena e aplica dicionário fonético apenas na síntese
+        from backend.engine.dialogue_leveler_policy import apply_pronunciation_lexicon
+        lexicon = dict(getattr(project.settings, "pronunciation_lexicon", None) or {})
+        synth_text = apply_pronunciation_lexicon(line.text, lexicon)
         line_idx = next((i for i, ln in enumerate(scene.lines) if ln.id == line.id), 0)
-        previous_text = scene.lines[line_idx - 1].text if line_idx > 0 else None
-        next_text = scene.lines[line_idx + 1].text if line_idx < len(scene.lines) - 1 else None
+        previous_text = apply_pronunciation_lexicon(scene.lines[line_idx - 1].text, lexicon) if line_idx > 0 else None
+        next_text = apply_pronunciation_lexicon(scene.lines[line_idx + 1].text, lexicon) if line_idx < len(scene.lines) - 1 else None
 
         take_seed = int(time.time() * 1000) % 999999 if force_new_take else 0
+        spd_ov = getattr(line, "speed_override", None)
         cache_hash = self.compute_line_cache_hash(
             voice_id=cast.voice_id,
             model_id=model_id,
-            text=line.text,
+            text=f"{synth_text}|spd={spd_ov}" if spd_ov is not None else synth_text,
             emotion_cue=line.emotion_cue,
             stability=stability,
             similarity_boost=similarity,
@@ -3576,12 +3617,12 @@ class ElevenLabsDialogueService:
 
         if not cache_hit:
             # Precisa sintetizar (via API real se configurada, ou Simulação Acústica Expressiva local)
-            char_cost = len(line.text)
+            char_cost = len(synth_text)
             if self._api_key:
                 api_ok, audio_duration_ms, word_timings_rel_ms, api_err = self._call_elevenlabs_with_timestamps(
                     voice_id=cast.voice_id,
                     model_id=model_id,
-                    text=line.text,
+                    text=synth_text,
                     previous_text=previous_text,
                     next_text=next_text,
                     stability=stability,
@@ -3609,7 +3650,7 @@ class ElevenLabsDialogueService:
                         self._call_elevenlabs_with_timestamps(
                             voice_id=fallback_vid,
                             model_id=model_id,
-                            text=line.text,
+                            text=synth_text,
                             previous_text=previous_text,
                             next_text=next_text,
                             stability=stability,
@@ -3680,7 +3721,7 @@ class ElevenLabsDialogueService:
                 char_cost = 0
                 credits_charged = 0.0
                 audio_duration_ms, word_timings_rel_ms = self._synthesize_expressive_local_take(
-                    text=line.text,
+                    text=synth_text,
                     voice_id=cast.voice_id,
                     emotion_cue=line.emotion_cue,
                     take_seed=take_seed,
@@ -3688,6 +3729,14 @@ class ElevenLabsDialogueService:
                 )
 
             # Salva metadados de alinhamento na tabela SQLite elevenlabs_cache_meta
+            if spd_ov is not None and abs(float(spd_ov) - 1.0) > 0.02 and wav_cache_path.exists():
+                from backend.engine.sfx_surgical_dsp_policy import apply_surgical_sfx_transform
+                raw_sp, sp_sr = sf.read(str(wav_cache_path), dtype="float32", always_2d=True)
+                scaled_sp = apply_surgical_sfx_transform(raw_sp, sample_rate=int(sp_sr), speed_ratio=float(spd_ov), fade_in_ms=0, fade_out_ms=0)
+                sf.write(str(wav_cache_path), scaled_sp, int(sp_sr))
+                audio_duration_ms = max(200, int(round((scaled_sp.shape[0] / float(sp_sr)) * 1000.0)))
+                ratio_sp = float(scaled_sp.shape[0]) / float(max(1, raw_sp.shape[0]))
+                word_timings_rel_ms = [(wt, int(round(s * ratio_sp)), int(round(e * ratio_sp))) for wt, s, e in word_timings_rel_ms]
             self._save_cache_meta_by_key(
                 cache_key,
                 {
@@ -3715,8 +3764,30 @@ class ElevenLabsDialogueService:
             else ("ELEVENLABS_SIM_OFFLINE" if used_offline_fallback else "ELEVENLABS_API")
         )
 
-        # Atualiza WordTokens preservando IDs de palavras que têm efeitos sonoros ancorados!
-        self._apply_word_timings_preserving_anchors(scene, line, word_timings_rel_ms)
+        effective_speakers = resolve_effective_line_speakers(line)
+        ready_track_ids = {
+            t.id
+            for t in (line.voice_tracks or [])
+            if t.audio_file_path and Path(t.audio_file_path).exists() and not str(t.audio_file_path).endswith("demo_synth.wav")
+        }
+        prev_active_track_id = line.active_track_id
+        target_track = select_chorus_track_for_speaker(line, target_spk, effective_speakers, ready_track_ids)
+        should_promote_root, keep_root_track = choose_chorus_root_track(
+            line,
+            target_track.id if target_track is not None else None,
+            audio_duration_ms,
+            prev_active_track_id,
+            effective_speakers,
+            ready_track_ids,
+        )
+
+        # Atualiza line.words apenas quando esta faixa pode ser raiz/primária (preserva coro existente)
+        if should_promote_root:
+            self._apply_word_timings_preserving_anchors(scene, line, word_timings_rel_ms)
+            track_words = [w.model_copy(deep=True) for w in line.words]
+        else:
+            anchored_ids = collect_scene_anchored_word_ids(scene)
+            track_words = build_aligned_word_tokens(line.id, line.start_ms, line.words, word_timings_rel_ms, anchored_ids)
 
         if line.spatial_explicitly_set:
             preset_val = line.spatial_preset.value if hasattr(line.spatial_preset, "value") else str(line.spatial_preset)
@@ -3732,39 +3803,17 @@ class ElevenLabsDialogueService:
         else:
             fx_copy = [PluginInstance.model_validate(p.model_dump()) for p in cast.fx_chain] if hasattr(cast, "fx_chain") and cast.fx_chain else []
 
-        # Localiza faixa existente para target_spk (case-insensitive)
-        target_track = None
-        for trk in line.voice_tracks:
-            trk_spk = trk.speaker.strip().upper() if trk.speaker else ""
-            if trk_spk == target_spk:
-                target_track = trk
-                break
-
-        # Fallback para fala de 1 único personagem com 1 única faixa
-        if target_track is None and len(line.voice_tracks) == 1 and len(line.speakers) == 1:
-            target_track = line.voice_tracks[0]
-
         if target_track is not None:
-            # Herança acústica se não houver override explícito
             if not target_track.spatial_explicitly_set:
                 target_track.spatial_preset = preset_val
                 target_track.pan = pan_val
                 target_track.gain_db = gain_db_val
                 if line.spatial_explicitly_set:
                     target_track.spatial_explicitly_set = True
-                else:
-                    line.spatial_preset = getattr(cast, "spatial_preset", line.spatial_preset)
-                    line.pan = pan_val
-                    line.gain_db = gain_db_val
-
             if not target_track.fx_explicitly_set:
                 target_track.fx_chain = [PluginInstance.model_validate(p.model_dump()) for p in fx_copy]
                 if line.fx_explicitly_set:
                     target_track.fx_explicitly_set = True
-                else:
-                    line.fx_chain = [PluginInstance.model_validate(p.model_dump()) for p in cast.fx_chain] if hasattr(cast, "fx_chain") and cast.fx_chain else []
-
-            # Atualiza in-place sem criar faixas duplicadas!
             target_track.audio_file_path = str(wav_cache_path)
             target_track.audio_path = str(wav_cache_path)
             target_track.cache_hash = cache_hash
@@ -3772,22 +3821,14 @@ class ElevenLabsDialogueService:
             target_track.voice_name = cast.voice_name
             target_track.speaker = target_spk
             target_track.duration_ms = audio_duration_ms
-            target_track.words = [w.model_copy(deep=True) for w in line.words]
+            target_track.words = track_words
             target_track.unaligned_audio_path = None
             target_track.unaligned_words = []
             target_track.unaligned_duration_ms = 0
             target_track.label = f"Take ({cast.voice_name})" if force_new_take else f"Voz ({cast.voice_name})"
             target_track.enabled = True
-            line.active_track_id = target_track.id
-            line.chorus_alignment_mode = None
-        elif len(line.voice_tracks) < len(line.speakers):
-            # Cria a VoiceTrack para target_spk respeitando len(voice_tracks) <= len(speakers)
-            track_preset = preset_val if not line.spatial_explicitly_set else (line.spatial_preset.value if hasattr(line.spatial_preset, "value") else str(line.spatial_preset))
-            track_pan = pan_val if not line.spatial_explicitly_set else line.pan
-            track_gain = gain_db_val if not line.spatial_explicitly_set else line.gain_db
-            track_fx = fx_copy if not line.fx_explicitly_set else [PluginInstance.model_validate(p.model_dump()) for p in line.fx_chain]
-
-            new_track = VoiceTrack(
+        else:
+            target_track = VoiceTrack(
                 id=f"track-{uuid.uuid4().hex[:6]}",
                 voice_id=cast.voice_id,
                 voice_name=cast.voice_name,
@@ -3796,61 +3837,26 @@ class ElevenLabsDialogueService:
                 audio_path=str(wav_cache_path),
                 cache_hash=cache_hash,
                 source_type="elevenlabs",
-                label=f"Voz ({cast.voice_name})",
+                label=f"Take ({cast.voice_name})" if force_new_take else f"Voz ({cast.voice_name})",
                 enabled=True,
-                volume=max(0.0, 10.0 ** (track_gain / 20.0)),
-                pan=track_pan,
-                spatial_preset=track_preset,
+                volume=max(0.0, 10.0 ** (gain_db_val / 20.0)),
+                pan=pan_val,
+                spatial_preset=preset_val,
                 time_offset_ms=0,
                 duration_ms=audio_duration_ms,
-                words=list(line.words),
-                fx_chain=track_fx,
+                words=track_words,
+                fx_chain=[PluginInstance.model_validate(p.model_dump()) for p in fx_copy],
                 spatial_explicitly_set=line.spatial_explicitly_set,
                 fx_explicitly_set=line.fx_explicitly_set,
             )
-            line.add_voice_track(new_track, as_active=True, as_layer=(len(line.speakers) > 1))
-            target_track = new_track
-        else:
-            # Mantém estritamente len(voice_tracks) <= len(speakers)
-            target_track = line.get_active_track() or line.voice_tracks[0]
-            if not target_track.spatial_explicitly_set:
-                target_track.spatial_preset = preset_val
-                target_track.pan = pan_val
-                target_track.gain_db = gain_db_val
-                if line.spatial_explicitly_set:
-                    target_track.spatial_explicitly_set = True
-                else:
-                    line.spatial_preset = getattr(cast, "spatial_preset", line.spatial_preset)
-                    line.pan = pan_val
-                    line.gain_db = gain_db_val
+            line.voice_tracks.append(target_track)
 
-            if not target_track.fx_explicitly_set:
-                target_track.fx_chain = [PluginInstance.model_validate(p.model_dump()) for p in fx_copy]
-                if line.fx_explicitly_set:
-                    target_track.fx_explicitly_set = True
-                else:
-                    line.fx_chain = [PluginInstance.model_validate(p.model_dump()) for p in cast.fx_chain] if hasattr(cast, "fx_chain") and cast.fx_chain else []
-
-            target_track.audio_file_path = str(wav_cache_path)
-            target_track.audio_path = str(wav_cache_path)
-            target_track.cache_hash = cache_hash
-            target_track.voice_id = cast.voice_id
-            target_track.voice_name = cast.voice_name
-            target_track.speaker = target_spk
-            target_track.duration_ms = audio_duration_ms
-            target_track.words = [w.model_copy(deep=True) for w in line.words]
-            target_track.unaligned_audio_path = None
-            target_track.unaligned_words = []
-            target_track.unaligned_duration_ms = 0
-            target_track.label = f"Take ({cast.voice_name})" if force_new_take else f"Voz ({cast.voice_name})"
-            target_track.enabled = True
-            line.active_track_id = target_track.id
-            line.chorus_alignment_mode = None
+        line.chorus_alignment_mode = None
 
         # Em falas multi-personagem, preserva como ativas (enabled=True) todas as faixas que já possuem áudio gerado
-        if len(line.speakers) > 1:
+        if len(effective_speakers) > 1:
             for trk in line.voice_tracks:
-                if trk.audio_file_path and Path(trk.audio_file_path).exists() and not str(trk.audio_file_path).endswith("demo_synth.wav"):
+                if trk.id == target_track.id or trk.id in ready_track_ids:
                     trk.enabled = True
             line.is_multi_track = len(line.get_enabled_tracks()) > 1
 
@@ -3861,18 +3867,29 @@ class ElevenLabsDialogueService:
         delta_ms = effective_duration_ms - old_duration_ms
         line.end_ms = line.start_ms + effective_duration_ms
 
-        # Sincroniza estado raiz da fala APÓS definir active_track_id para jamais sobrescrever outra faixa
-        line.audio_path = str(wav_cache_path)
-        line.cache_hash = cache_hash
-        line.words = list(line.words)
+        # Sincroniza estado raiz da fala sem sobrescrever faixa primária ou mais longa em coro
+        if should_promote_root:
+            line.active_track_id = target_track.id
+            line.audio_path = str(wav_cache_path)
+            line.cache_hash = cache_hash
+            line.words = list(line.words)
+            if not line.spatial_explicitly_set:
+                line.spatial_preset = getattr(cast, "spatial_preset", line.spatial_preset)
+                line.pan = pan_val
+                line.gain_db = gain_db_val
+            if not line.fx_explicitly_set:
+                line.fx_chain = [PluginInstance.model_validate(p.model_dump()) for p in cast.fx_chain] if hasattr(cast, "fx_chain") and cast.fx_chain else []
+        elif keep_root_track is not None:
+            line.active_track_id = keep_root_track.id
+            if keep_root_track.id != prev_active_track_id:
+                if keep_root_track.audio_file_path:
+                    line.audio_path = keep_root_track.audio_file_path
+                line.cache_hash = keep_root_track.cache_hash
+                if keep_root_track.words:
+                    line.words = [w.model_copy(deep=True) for w in keep_root_track.words]
+
         line.last_generated_speaker = target_spk
         project.last_generated_speaker = target_spk
-        if not line.spatial_explicitly_set:
-            line.spatial_preset = getattr(cast, "spatial_preset", line.spatial_preset)
-            line.pan = pan_val
-            line.gain_db = gain_db_val
-        if not line.fx_explicitly_set:
-            line.fx_chain = [PluginInstance.model_validate(p.model_dump()) for p in cast.fx_chain] if hasattr(cast, "fx_chain") and cast.fx_chain else []
 
         # Desloca falas posteriores (Ripple) para manter o espaçamento natural da conversa
         if abs(delta_ms) > 10:
@@ -4302,11 +4319,12 @@ class ElevenLabsDialogueService:
         if parts:
             target_spk = parts[0].upper()
 
-        # 2. Localiza a faixa do personagem alvo (ou faixa ativa caso não haja múltiplas faixas por personagem)
+        # 2. Localiza a faixa do personagem alvo (por speaker normalizado, sem clobber)
         track: Optional[VoiceTrack] = None
         if line.voice_tracks:
+            target_key = normalize_speaker_key(target_spk)
             track = next(
-                (t for t in line.voice_tracks if (t.speaker or "").strip().upper() == target_spk),
+                (t for t in line.voice_tracks if normalize_speaker_key(t.speaker or "") == target_key),
                 None,
             )
             if track is None and not (speaker and str(speaker).strip()):
@@ -4365,28 +4383,34 @@ class ElevenLabsDialogueService:
         style = line.style_override if line.style_override is not None else cast.style
         similarity = cast.similarity_boost
 
-        # 3. Texto do trecho (+ tags iniciais da fala) e contexto gratuito
+        # 3. Texto do trecho (+ tags iniciais da fala), léxico fonético, velocidade e contexto gratuito
+        from backend.engine.dialogue_leveler_policy import apply_pronunciation_lexicon
+        lexicon = dict(getattr(project.settings, "pronunciation_lexicon", None) or {})
         sel_words = words[i : j + 1]
         seg_plain = " ".join(w.text for w in sel_words).strip()
         tag_match = self._LEADING_TAGS_RE.match(line.text or "")
         tags_prefix = " ".join(tag_match.group(1).split()) if tag_match else ""
-        if tags_prefix and not seg_plain.startswith("["):
-            segment_text = f"{tags_prefix} {seg_plain}".strip()
-        else:
-            segment_text = seg_plain
+        segment_text = f"{tags_prefix} {seg_plain}".strip() if (tags_prefix and not seg_plain.startswith("[")) else seg_plain
+        synth_segment_text = apply_pronunciation_lexicon(segment_text, lexicon)
         line_idx = next((k for k, ln in enumerate(scene.lines) if ln.id == line.id), 0)
         prev_line_text = scene.lines[line_idx - 1].text if line_idx > 0 else ""
         next_line_text = scene.lines[line_idx + 1].text if line_idx < len(scene.lines) - 1 else ""
         before_txt = " ".join(w.text for w in words[:i])
         after_txt = " ".join(w.text for w in words[j + 1 :])
-        previous_text = " ".join(p for p in (prev_line_text, before_txt) if p).strip() or None
-        next_text = " ".join(p for p in (after_txt, next_line_text) if p).strip() or None
+        raw_prev = " ".join(p for p in (prev_line_text, before_txt) if p).strip()
+        raw_next = " ".join(p for p in (after_txt, next_line_text) if p).strip()
+        previous_text = apply_pronunciation_lexicon(raw_prev, lexicon) if raw_prev else None
+        next_text = apply_pronunciation_lexicon(raw_next, lexicon) if raw_next else None
 
         take_seed = int(time.time() * 1000) % 999999 if force_new_take else 0
+        spd_ov = getattr(line, "speed_override", None)
+        seg_hash_text = f"SEGMENT|{synth_segment_text}|{previous_text}|{next_text}"
+        if spd_ov is not None:
+            seg_hash_text = f"{seg_hash_text}|spd={spd_ov}"
         cache_hash = self.compute_line_cache_hash(
             voice_id=cast.voice_id,
             model_id=model_id,
-            text=f"SEGMENT|{segment_text}|{previous_text}|{next_text}",
+            text=seg_hash_text,
             stability=stability,
             similarity_boost=similarity,
             style=style,
@@ -4420,12 +4444,12 @@ class ElevenLabsDialogueService:
                     seg_duration_ms = int(meta.get("duration_ms", 0))
 
         if not cache_hit:
-            char_cost = len(segment_text)
+            char_cost = len(synth_segment_text)
             if self._api_key:
                 api_ok, seg_duration_ms, seg_timings, api_err = self._call_elevenlabs_with_timestamps(
                     voice_id=cast.voice_id,
                     model_id=model_id,
-                    text=segment_text,
+                    text=synth_segment_text,
                     previous_text=previous_text,
                     next_text=next_text,
                     stability=stability,
@@ -4465,12 +4489,22 @@ class ElevenLabsDialogueService:
                 char_cost = 0
                 credits_charged = 0.0
                 seg_duration_ms, seg_timings = self._synthesize_expressive_local_take(
-                    text=segment_text,
+                    text=synth_segment_text,
                     voice_id=cast.voice_id,
                     emotion_cue="NEUTRO",
                     take_seed=take_seed,
                     out_wav_path=wav_cache_path,
                 )
+            if spd_ov is not None and abs(float(spd_ov) - 1.0) > 0.02 and wav_cache_path.exists():
+                from backend.engine.sfx_surgical_dsp_policy import apply_surgical_sfx_transform
+                raw_sp, sp_sr = sf.read(str(wav_cache_path), dtype="float32", always_2d=True)
+                scaled_sp = apply_surgical_sfx_transform(
+                    raw_sp, sample_rate=int(sp_sr), speed_ratio=float(spd_ov), fade_in_ms=0, fade_out_ms=0
+                )
+                sf.write(str(wav_cache_path), scaled_sp, int(sp_sr))
+                seg_duration_ms = max(200, int(round((scaled_sp.shape[0] / float(sp_sr)) * 1000.0)))
+                ratio_sp = scaled_sp.shape[0] / float(max(1, raw_sp.shape[0]))
+                seg_timings = [(wt, int(round(s * ratio_sp)), int(round(e * ratio_sp))) for wt, s, e in seg_timings]
             self._save_cache_meta_by_key(
                 cache_key,
                 {
@@ -4480,7 +4514,7 @@ class ElevenLabsDialogueService:
                     "voice_id": cast.voice_id,
                     "voice_name": cast.voice_name,
                     "model_id": model_id,
-                    "segment_text": segment_text,
+                    "segment_text": synth_segment_text,
                     "used_offline_fallback": used_offline_fallback,
                     "duration_ms": seg_duration_ms,
                     "words": [
@@ -4499,7 +4533,7 @@ class ElevenLabsDialogueService:
         seg_sig = np.nan_to_num(np.asarray(seg_sig, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         seg_total_ms = int(seg_sig.shape[0] * 1000.0 / self.sr)
         if not seg_timings:
-            seg_timings = self._estimate_word_timings_proportional(segment_text, max(200, seg_total_ms))
+            seg_timings = self._estimate_word_timings_proportional(synth_segment_text, max(200, seg_total_ms))
         trim_s_ms = max(0, int(seg_timings[0][1]) - 30)
         trim_e_ms = min(seg_total_ms, int(seg_timings[-1][2]) + 80)
         if trim_e_ms <= trim_s_ms:
@@ -4519,14 +4553,8 @@ class ElevenLabsDialogueService:
         src_dur_ms = int(round(src_len * 1000.0 / self.sr))
         base_abs_ms = line.start_ms + t_offset_ms
 
-        # Auto-cura de alinhamento: se trk_words ficou defasado de line.start_ms por um ripple anterior, realinha
-        if trk_words:
-            first_rel_ref = max(0, min(500, (words[0].start_ms - line.start_ms) if words else 80))
-            if trk_words[0].start_ms < base_abs_ms or (trk_words[0].start_ms - base_abs_ms) > 1200:
-                shift_fix = (base_abs_ms + first_rel_ref) - trk_words[0].start_ms
-                for w in trk_words:
-                    w.start_ms = max(base_abs_ms, w.start_ms + shift_fix)
-                    w.end_ms = max(w.start_ms + 40, w.end_ms + shift_fix)
+        # Auto-cura de alinhamento apenas se trk_words extrapolar [base_abs_ms, base_abs_ms + src_dur_ms]
+        heal_track_words_alignment(trk_words, words, line.start_ms, base_abs_ms, src_dur_ms)
 
         reg_s_ms = max(0, trk_words[i].start_ms - base_abs_ms)
         reg_e_ms = max(reg_s_ms + 40, trk_words[j].end_ms - base_abs_ms)
@@ -4587,68 +4615,46 @@ class ElevenLabsDialogueService:
         self.audio_engine._wav_ram_cache[str(dest_path)] = out
         new_dur_ms = int(out.shape[0] * 1000.0 / self.sr)
 
-        # 7. Reconstrói as palavras: antes (iguais), trecho (novas), depois (deslocadas por delta)
-        def _norm(txt: str) -> str:
-            return re.sub(r"[^\w]", "", (txt or "").lower())
-
+        # 7. Reconstrói palavras sem misturar IDs de line.words com track.words + realocação proporcional
+        is_primary_track = (
+            (track is None)
+            or (len(line.voice_tracks) <= 1)
+            or (track.id == line.active_track_id)
+            or not line.audio_path
+        )
         base_abs_ms = line.start_ms + t_offset_ms
         mid_start_ms = mid_start_samp * 1000.0 / self.sr
-        new_mid_tokens: List[WordToken] = []
-        used_old: set[int] = set()
-        old_sel = list(sel_words)
-        for k, (w_txt, rel_s, rel_e) in enumerate(seg_timings, start=1):
-            abs_s = int(round(base_abs_ms + mid_start_ms + (rel_s - trim_s_ms)))
-            abs_e = int(round(base_abs_ms + mid_start_ms + (rel_e - trim_s_ms)))
-            matched_id: Optional[str] = None
-            for oi, ow in enumerate(old_sel):
-                if oi in used_old:
-                    continue
-                if _norm(ow.text) and _norm(ow.text) == _norm(w_txt):
-                    matched_id = ow.id
-                    used_old.add(oi)
-                    break
-            if not matched_id and len(seg_timings) == len(old_sel) and (k - 1) not in used_old:
-                matched_id = old_sel[k - 1].id
-                used_old.add(k - 1)
-            if not matched_id:
-                matched_id = f"{line.id}-w-seg-{ts_ms % 100000}-{k}"
-            new_mid_tokens.append(
-                WordToken(id=matched_id, text=w_txt, start_ms=abs_s, end_ms=max(abs_s + 40, abs_e), confidence=0.99)
-            )
+        anchored_ids = collect_scene_anchored_word_ids(scene) if is_primary_track else set()
+        seg_id_prefix = f"{line.id}-w-seg-{ts_ms % 100000}-"
 
-        before_words = trk_words[:i]
-        after_words = trk_words[j + 1 :]
-        for w in after_words:
-            w.start_ms = w.start_ms + delta_ms
-            w.end_ms = max(w.start_ms + 40, w.end_ms + delta_ms)
-        # Monotonicidade nas junções
-        prev_end = before_words[-1].end_ms if before_words else base_abs_ms
-        for tok in new_mid_tokens:
-            if tok.start_ms < prev_end:
-                tok.start_ms = prev_end
-            if tok.end_ms <= tok.start_ms:
-                tok.end_ms = tok.start_ms + 40
-            prev_end = tok.end_ms
-        if after_words and new_mid_tokens and new_mid_tokens[-1].end_ms > after_words[0].start_ms:
-            if after_words[0].start_ms >= new_mid_tokens[-1].start_ms + 40:
-                new_mid_tokens[-1].end_ms = after_words[0].start_ms
+        if is_primary_track:
+            if len(trk_words) == len(words):
+                line_base_words = [
+                    WordToken(
+                        id=lw.id,
+                        text=lw.text,
+                        start_ms=tw.start_ms,
+                        end_ms=tw.end_ms,
+                        confidence=tw.confidence,
+                        deleted=lw.deleted,
+                    )
+                    for lw, tw in zip(words, trk_words)
+                ]
             else:
-                push_ms = new_mid_tokens[-1].end_ms - after_words[0].start_ms
-                for w in after_words:
-                    w.start_ms += push_ms
-                    w.end_ms = max(w.start_ms + 40, w.end_ms + push_ms)
-
-        old_sel_ids = {w.id for w in old_sel}
-        new_ids = {t.id for t in new_mid_tokens}
-        new_track_words = before_words + new_mid_tokens + after_words
-
-        # Âncoras de SFX cujas palavras sumiram são realocadas para a palavra nova mais próxima
-        lost_ids = old_sel_ids - new_ids
-        if lost_ids and new_mid_tokens:
-            all_events = list(getattr(scene, "scene_events", []) or [])
-            for ev in all_events:
-                if ev.anchor_word_id in lost_ids:
-                    ev.anchor_word_id = new_mid_tokens[0].id
+                line_base_words = [w.model_copy(deep=True) for w in words]
+            new_line_words, old_sel_line, new_mid_tokens = reconstruct_spliced_segment_words(
+                line_base_words, i, j, seg_timings, base_abs_ms, mid_start_ms, trim_s_ms, delta_ms, anchored_ids, seg_id_prefix
+            )
+            new_track_words = [w.model_copy(deep=True) for w in new_line_words]
+            before_l, after_l = new_line_words[:i], new_line_words[i + len(new_mid_tokens) :]
+            fb_start = after_l[0].id if after_l else (before_l[-1].id if before_l else None)
+            fb_end = before_l[-1].id if before_l else (after_l[0].id if after_l else None)
+            relocate_lost_word_anchors(scene, old_sel_line, new_mid_tokens, fallback_start=fb_start, fallback_end=fb_end)
+        else:
+            new_track_words, _, new_mid_tokens = reconstruct_spliced_segment_words(
+                trk_words, i, j, seg_timings, base_abs_ms, mid_start_ms, trim_s_ms, delta_ms, set(), seg_id_prefix
+            )
+            new_line_words = []
 
         # 8. Atualiza faixa do personagem alvo e/ou fala principal (novo arquivo, hash limpo)
         line.last_generated_speaker = target_spk
@@ -4664,17 +4670,11 @@ class ElevenLabsDialogueService:
             track.unaligned_duration_ms = 0
         line.chorus_alignment_mode = None
 
-        is_primary_track = (
-            (track is None)
-            or (len(line.voice_tracks) <= 1)
-            or (track.id == line.active_track_id)
-            or not line.audio_path
-        )
         old_end_ms = line.end_ms
         if is_primary_track:
             line.audio_path = str(dest_path)
             line.cache_hash = None
-            line.words = [w.model_copy(deep=True) for w in new_track_words]
+            line.words = [w.model_copy(deep=True) for w in new_line_words]
             if len(line.voice_tracks) > 1:
                 max_trk_end = max(
                     [new_dur_ms]
@@ -4762,25 +4762,47 @@ class ElevenLabsDialogueService:
         cached_entries.sort(key=lambda item: item[0], reverse=True)
         hydrated_count = 0
 
+        def _is_protected(raw_p: Optional[str], gen_src: str) -> bool:
+            raw_s = str(raw_p or "").strip()
+            if not raw_s:
+                return False
+            norm_s = raw_s.replace("\\", "/").lower()
+            if "/assets/audio/" in norm_s or norm_s.startswith("assets/audio/"):
+                return True
+            if gen_src == "DEMO_SYNTH" and ("/assets/demo_story/" in norm_s or norm_s.startswith("assets/demo_story/")):
+                return False
+            p = Path(raw_s)
+            resolved = p if p.is_absolute() else (self.base_dir / p)
+            if resolved.name.startswith("offline_") and resolved.resolve().parent == self.cache_dir.resolve():
+                return False
+            return resolved.exists()
+
         for act in project.acts:
             for scene in act.scenes:
                 for line in scene.lines:
-                    norm_line_text = " ".join(line.text.split()).strip().lower()
+                    old_gen_src = str(getattr(line, "generation_source", "") or "").upper()
+                    tracks = getattr(line, "voice_tracks", None) or []
+                    has_trk_audio = len(tracks) > 1 or any(str(getattr(t, "source_type", "") or "").lower() in ("mic", "file", "imported") or _is_protected(getattr(t, "audio_file_path", None), old_gen_src) for t in tracks)
+                    if getattr(line, "is_recorded", False) or old_gen_src in ("SEGMENT_SPLICE", "MIC_RECORDING", "AUDIO_IMPORT") or _is_protected(line.audio_path, old_gen_src) or has_trk_audio:
+                        continue
+                    from backend.services.editor_comments import strip_editor_comments
+
+                    clean_spoken = strip_editor_comments(line.text or "")
+                    norm_line_text = " ".join(re.sub(r"\[[^\]]*\]", " ", clean_spoken).split()).strip().lower()
+                    if not norm_line_text:
+                        continue
                     spk = line.speaker.strip().upper()
                     cast_member = project.voice_cast.get(spk)
                     expected_voice_id = str(cast_member.voice_id).strip() if cast_member and cast_member.voice_id else ""
                     matched: Optional[Tuple[Path, Dict[str, Any]]] = None
                     for _, wav_path, meta in cached_entries:
-                        cached_text = " ".join(
-                            str(w.get("text", "")) for w in meta.get("words", [])
-                        ).strip().lower()
+                        cached_spoken = strip_editor_comments(" ".join(str(w.get("text", "")) for w in meta.get("words", [])))
+                        cached_text = " ".join(re.sub(r"\[[^\]]*\]", " ", cached_spoken).split()).strip().lower()
                         if cached_text != norm_line_text:
                             continue
                         meta_voice_id = str(meta.get("voice_id") or "").strip()
                         meta_spk = str(meta.get("speaker") or "").strip().upper()
-                        if expected_voice_id and meta_voice_id and meta_voice_id != expected_voice_id:
-                            continue
-                        if not expected_voice_id and meta_spk and meta_spk != spk:
+                        if (expected_voice_id and meta_voice_id and meta_voice_id != expected_voice_id) or (not expected_voice_id and meta_spk and meta_spk != spk):
                             continue
                         matched = (wav_path, meta)
                         break
@@ -4792,15 +4814,17 @@ class ElevenLabsDialogueService:
                     audio_duration_ms = max(200, int(meta.get("duration_ms", 3000)))
                     old_duration_ms = max(200, line.end_ms - line.start_ms)
                     delta_ms = audio_duration_ms - old_duration_ms
+                    trk0_p = str(tracks[0].audio_file_path or "").replace("\\", "/").lower() if tracks else ""
+                    is_placeholder_trk = bool(tracks and (Path(tracks[0].audio_file_path or "").name.startswith("offline_") or (old_gen_src == "DEMO_SYNTH" and ("/assets/demo_story/" in trk0_p or trk0_p.startswith("assets/demo_story/")))))
 
                     line.end_ms = line.start_ms + audio_duration_ms
                     line.audio_path = str(wav_path)
                     line.cache_hash = str(meta.get("cache_hash", wav_path.stem))
                     line.generation_source = "ELEVENLABS_CACHE"
-                    if line.voice_tracks and not line.voice_tracks[0].audio_file_path:
-                        line.voice_tracks[0].audio_file_path = str(wav_path)
-                        line.voice_tracks[0].duration_ms = audio_duration_ms
-                        line.voice_tracks[0].cache_hash = line.cache_hash
+                    if tracks and (not tracks[0].audio_file_path or is_placeholder_trk):
+                        tracks[0].audio_file_path = str(wav_path)
+                        tracks[0].duration_ms = audio_duration_ms
+                        tracks[0].cache_hash = line.cache_hash
 
                     word_timings_rel_ms = [
                         (str(w["text"]), int(w["rel_start_ms"]), int(w["rel_end_ms"]))
@@ -5103,53 +5127,7 @@ class ElevenLabsDialogueService:
         line: DialogueLine,
         word_timings_rel_ms: List[Tuple[str, int, int]],
     ) -> None:
-        old_words = list(line.words)
-        anchored_ids = {
-            ev.anchor_word_id
-            for ev in scene.scene_events
-            if ev.anchor_word_id
-        }
-
-        def _norm(txt: str) -> str:
-            return re.sub(r"[^\w]", "", txt.lower())
-
-        used_old_indices: set[int] = set()
-        new_tokens: List[WordToken] = []
-
-        for idx, (w_txt, rel_s, rel_e) in enumerate(word_timings_rel_ms, start=1):
-            abs_s = line.start_ms + rel_s
-            abs_e = line.start_ms + rel_e
-            norm_new = _norm(w_txt)
-
-            # Tenta preservar o ID de uma palavra anterior com o mesmo texto (priorizando as que têm SFX ancorado)
-            matched_id: Optional[str] = None
-            for old_i, old_w in enumerate(old_words):
-                if old_i in used_old_indices:
-                    continue
-                if _norm(old_w.text) == norm_new and norm_new:
-                    matched_id = old_w.id
-                    used_old_indices.add(old_i)
-                    break
-
-            if not matched_id and idx - 1 < len(old_words) and (idx - 1) not in used_old_indices:
-                candidate_old = old_words[idx - 1]
-                if candidate_old.id in anchored_ids or len(word_timings_rel_ms) == len(old_words):
-                    matched_id = candidate_old.id
-                    used_old_indices.add(idx - 1)
-
-            token_id = matched_id or f"{line.id}-w-{idx}"
-            new_tokens.append(
-                WordToken(
-                    id=token_id,
-                    text=w_txt,
-                    start_ms=abs_s,
-                    end_ms=abs_e,
-                    confidence=0.99,
-                    deleted=False,
-                )
-            )
-
-        line.words = new_tokens
+        apply_word_timings_preserving_anchors(scene, line, word_timings_rel_ms)
 
     def _rebuild_words_preserving_anchors(
         self,

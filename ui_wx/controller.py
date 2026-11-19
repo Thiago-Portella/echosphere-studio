@@ -12,6 +12,7 @@ eliminando o tráfego HTTP local entre tecla, fala do NVDA e áudio, além de ge
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from ui_wx.focus_guard import wx_keycode_to_name
 from ui_wx.nvda_speaker import NvdaSpeaker
 from ui_wx.script_text import extract_audio_tags, format_seconds, get_line_speakers, strip_audio_tags
 
+_LOGGER = logging.getLogger(__name__)
+
 PANEL_ORDER: List[str] = ["SCRIPT", "MIXER", "VST_RACK", "SETTINGS"]
 
 PANEL_LABELS: Dict[str, str] = {
@@ -35,49 +38,45 @@ PANEL_LABELS: Dict[str, str] = {
 
 PANEL_HELP: Dict[str, str] = {
     "SCRIPT": (
-        "Ajuda do Roteiro Vivo: Setas Cima e Baixo navegam entre Falas, atravessando as cenas. "
-        "Setas Esquerda e Direita navegam Palavra por Palavra. Home e End vão ao início e fim da fala. "
-        "Ctrl+Home e Ctrl+End vão ao início e fim da cena. Ctrl+Cima/Baixo salta entre Cenas. "
-        "Alt+Cima e Alt+Baixo ajustam o volume em 1 dB (com Shift em 3 dB): sem seleção ajusta todas as falas do personagem atual; "
-        "com seleção ativa ajusta apenas as falas ou palavras selecionadas. "
-        "Alt+Esquerda e Alt+Direita ajustam a pausa dramática ou sobreposição antes da fala em 100ms (com Shift em 500ms) com prévia da transição. "
-        "Alt+C abre o Gerenciador Estrutural de Cenas (Criar, Dividir cena na fala atual, Fundir, Renomear e Reordenar). "
-        "Shift com Setas Esquerda, Direita, Home ou End seleciona palavras; Shift com Setas Cima, Baixo ou Ctrl+Home/End seleciona falas inteiras; "
-        "colchetes também marcam início e fim. Escape remove a seleção; as setas sem Shift mantêm a seleção guardada. "
-        "Espaço reproduz a fala atual a partir da palavra, ou só a seleção quando o cursor está dentro dela; Shift+Espaço toca a seleção em loop; "
-        "Espaço de novo pausa no ponto exato. Ctrl+Espaço reproduz da palavra em diante. "
-        "Tecla G gera a voz da fala; dentro de uma seleção de palavras regenera só o trecho e emenda no áudio; "
-        "dentro de uma seleção de falas gera todas em lote, em segundo plano, com um bipe ao terminar cada uma. Shift+G grava um Novo Take. "
-        "Tecla U informa a fila de geração. Insert insere falas depois da fala atual e Shift+Insert antes. "
-        "Ctrl+Backspace apaga a fala atual ou as falas selecionadas com Ripple. "
-        "Tecla F edita o texto e as tags de instrução entre colchetes, como sad ou whispers. Shift+F edita o nome do personagem. "
-        "Tecla H lê os detalhes da fala: voz, volume, tags, tempo e fonte. "
-        "Tecla V abre o Catálogo de Vozes a custo zero. Tecla Q alterna Rascunho e Estúdio. Tecla C consulta créditos. "
-        "Tecla E, Shift+E, Ctrl+Tab ou Alt+2 abre o Gerenciador Unificado de Efeitos Sonoros da Cena (adicionar arquivo, gerar SFX IA, plugins VST do efeito, volume, pan, pre-roll, ripple/sobrepor e mute); "
-        "Tab e Shift+Tab navegam pelos efeitos ancorados na cena e Shift+Delete remove o efeito ancorado da palavra atual. "
-        "Tecla P ouve o Micro-Loop de Fronteira. Delete corta a palavra ou o trecho selecionado com Ripple. "
-        "Tecla S muda a Pintura Acústica. Tecla Aplicações ou Shift+F10 abre o Menu de Contexto Nativo."
+        "Ajuda do Roteiro Vivo: Setas Cima e Baixo navegam entre Falas, atravessando cenas. "
+        "Esquerda e Direita navegam Palavra por Palavra; J volta 2 palavras e L avança 2 palavras (ou faz Comping sobre palavras selecionadas com 2+ takes). "
+        "Home/End vão ao início/fim da fala; Ctrl+Home/End e Ctrl+Cima/Baixo navegam pela cena e entre cenas; Ctrl+G faz Salto Direto; Ctrl+F e F3/Shift+F3 buscam no roteiro. "
+        "Alt+Cima/Baixo ajustam volume em 1 dB (Shift: 3 dB) por escopo; Alt+Esquerda/Direita ajustam pausa/sobreposição ou micro-pausa interna em 100ms (Shift: 500ms). "
+        "Alt+L aplica Auto-Level dramático; Alt+V edita Expressão e Léxico Fonético; W abre Automação Elástica; D/Shift+D/Ctrl+D controlam Higiene Vocal. "
+        "Shift+Esq/Dir/Home/End selecionam palavras; Shift+Cima/Baixo e Ctrl+Shift+Home/End selecionam falas; Escape limpa a seleção. "
+        "Espaço toca/pausa a fala ou seleção; Shift+Espaço toca em loop; Ctrl+Espaço reproduz contínuo (com Pre-Roll). "
+        "G gera voz em 2º plano (ou trecho/lote); Shift+G força Novo Take; U consulta a fila; Q/Shift+Q/Ctrl+Q alterna Qualidade; C consulta créditos. "
+        "R grava no microfone e Shift+R grava Overdub; I importa WAV/MP3; N cola roteiro bruto; Insert/Shift+Insert insere falas depois/antes; "
+        "F edita texto/tags; Shift+F edita personagem; H lê detalhes e Shift+H lê apenas o comentário; Ctrl+M une falas. "
+        "V abre Minhas Vozes, B abre Comunidade, Shift+V alterna voz no elenco, Ctrl+P abre Perfil Vocal, Shift+L abre Faixas/Coro e A/Shift+A/Ctrl+A alinha o coro. "
+        "Ctrl+C/Ctrl+Shift+C copiam efeito/texto; Ctrl+V/Ctrl+Shift+V colam efeito, áudio ou falas. "
+        "E ou Alt+2 abre Efeitos da Cena; Tab/Shift+Tab navegam efeitos na cena; Alt+E marca ponto de saída; Shift+Delete remove efeito da palavra. "
+        "P ouve Micro-Loop; Delete corta palavra/trecho; Ctrl+Backspace apaga fala(s); Alt+C abre Cenas; Alt+M abre Ficha Técnica; S/Shift+S abrem Rack VST da fala/personagem. "
+        "Globais: / Paleta, Ctrl+Z/Y Desfazer/Refazer, Ctrl+Shift+Z Histórico, F9 Pré-Voo, F12 Caixa-Preta, Ctrl+Shift+D Debug, Shift+F10/Apps Menu."
     ),
     "MIXER": (
-        "Ajuda do Mixer de 4 Camadas: Setas Cima e Baixo escolhem entre Vozes, SFX, Ambiência e Música. "
-        "Setas Esquerda e Direita ajustam o volume em dB. Tecla M alterna Mute e Tecla S alterna Solo da camada. "
-        "Tecla D ativa ou desativa o Auto-Ducking Espectral e Shift+D abre a configuração fina de Ducking (atenuação, limiar, ataque e release). "
-        "Tecla I alterna o Modo de Inspeção Vertical (Cima/Baixo = Volume, Esquerda/Direita = Pan). "
-        "Tecla H lê o Resumo de Saúde da Mixagem (LUFS, Pico e Mascaramento Vocal)."
+        "Ajuda do Mixer de 4 Camadas e Master Bus: Setas Cima e Baixo (ou L/Shift+L/Ctrl+L) escolhem entre Vozes, SFX, Ambiência, Música e Canal 5 Master Bus (5 ou End vão direto ao Master). "
+        "Setas Esquerda e Direita ajustam o ganho em 1.5 dB (Shift: 0.5 dB). "
+        "Nos stems: M alterna Mute, S alterna Solo, D ativa/desativa Auto-Ducking Espectral e Shift+D configura parâmetros de Ducking. "
+        "No Canal 5 Master Bus: M alterna Checagem Mono, Shift+D/D ciclam teto dBTP e Enter/Ctrl+D escolhem alvo LUFS/dBTP. "
+        "Tecla B alterna comparação A/B instantânea; I alterna Inspeção Vertical (Cima/Baixo=Volume, Esq/Dir=Pan). "
+        "Tecla H (ou Menu Ajuda H) lê o Resumo de Saúde da Mixagem; Shift+H abre o Inspetor de Anomalias. "
+        "Tab/Shift+Tab navegam controles; Espaço/Ctrl+Espaço reproduzem áudio; Escape volta ao Roteiro Vivo."
     ),
     "VST_RACK": (
-        "Ajuda do Host de Plugins VST3: Tecla L alterna entre as Camadas (Vozes, SFX, Ambiência, Música). "
-        "Tab alterna entre os plugins da cadeia. Alt+Cima e Alt+Baixo (ou colchetes) reordenam o plugin na cadeia e Delete remove o plugin. "
-        "Tecla R restaura o parâmetro ao padrão de fábrica (Shift+R restaura todos do plugin). Tecla P abre os Presets de Cadeia de Plugins. "
-        "Teclas 1 a 5 filtram os parâmetros por categoria semântica (0 para Todas, C para ciclar). "
-        "Setas Cima e Baixo escolhem o parâmetro. Setas Esquerda e Direita alteram o valor com Auto-Gain Match automático. "
-        "Tecla B alterna o Bypass do plugin. Tecla G dispara a Sonda de Compressão. Tecla S faz Solo da Banda de EQ para varredura de ressonâncias. "
-        "Tecla A adiciona um novo plugin (Ctrl+A abre o catálogo pesquisável de 60 plugins)."
+        "Ajuda do Host de Plugins VST3: L/Shift+L/Ctrl+L alternam Camadas e Alvos (Bus, Master, Personagem, Fala, Faixa, Efeito). "
+        "A, Ctrl+A ou Insert abrem o catálogo pesquisável para inserir plugin (incluindo Pintor Acústico & Movimento 3D). "
+        "Tab/Shift+Tab navegam controles internos (incluindo seletor de Plugin na Cadeia); Ctrl+Tab abre lista pesquisável de plugins na cadeia. "
+        "Alt+Cima/Baixo reordenam o plugin; Delete remove o plugin (Ctrl+Delete limpa a cadeia). "
+        "R restaura o parâmetro ao padrão (Shift+R restaura todos); P/Shift+P abrem Presets de Cadeia e Pintura Acústica. "
+        "0 a 5 e C/Shift+C/Ctrl+C filtram parâmetros por categoria; Cima/Baixo/Home/End escolhem parâmetro; Esq/Dir e PgUp/PgDn ajustam valor. "
+        "Enter ou H lê detalhes; B alterna Bypass com Auto-Gain Match; Shift+B alterna comparação A/B; G sonda GR; S sola banda de EQ. "
+        "Espaço/Ctrl+Espaço reproduzem áudio; Escape volta ao Roteiro Vivo."
     ),
     "SETTINGS": (
-        "Ajuda das Configurações, ElevenLabs e Modo Debug: Setas Cima e Baixo escolhem a opção e Enter ou Espaço alterna "
-        "(Shift+Enter retrocede, Ctrl+Enter abre lista pesquisável). "
-        "Você pode ligar o Modo Debug a qualquer momento com Ctrl+Shift+D, iniciar com a flag --debug ou marcar um bug instantâneo com F12."
+        "Ajuda das Configurações, ElevenLabs e Modo Debug: Setas Cima/Baixo/Home/End/PgUp/PgDn navegam pelas 15 opções e Tab/Shift+Tab percorrem controles. "
+        "Enter, Espaço ou Setas Esq/Dir alternam a opção (Shift+Enter retrocede, Ctrl+Enter abre lista pesquisável), H lê o item e Escape volta ao Roteiro Vivo. "
+        "Globais: F9 Pré-Voo, Ctrl+Shift+Z Histórico de Desfazer, Ctrl+Shift+D Modo Debug e F12 marca bug na Caixa-Preta."
     ),
 }
 
@@ -110,6 +109,10 @@ class StudioController:
         self.ui_dispatch = ui_dispatch
         self.active_panel: str = "SCRIPT"
         self.active_element_id: str = "script-timeline-focus-zone"
+        self._last_recorded_focus: Tuple[str, str] = ("", "")
+        self._last_recorded_key: Tuple[str, float] = ("", 0.0)
+        self.selected_line_ids: List[str] = []
+        self.active_selection_info: Optional[Dict[str, Any]] = None
 
         self.speaker = NvdaSpeaker(
             base_dir=self.state.base_dir,
@@ -148,16 +151,16 @@ class StudioController:
             try:
                 self.ui_dispatch(fn)
                 return
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Fallback de ui_dispatch: %s", exc)
         try:
             import wx
 
             if wx.GetApp() is not None:
                 wx.CallAfter(fn)
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Fallback wx.CallAfter indisponível: %s", exc)
         fn()
 
     def _notify_state_change(self) -> None:
@@ -165,15 +168,15 @@ class StudioController:
         if self.on_state_change is not None:
             try:
                 self.on_state_change()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Erro ao notificar mudança de estado na UI: %s", exc)
 
     def _on_caption_change(self, _text: str) -> None:
         if self.on_state_change is not None:
             try:
                 self.on_state_change()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Erro ao atualizar legenda na UI: %s", exc)
 
     def _sync_speaker_context(self) -> None:
         proj = self.state.project
@@ -212,8 +215,8 @@ class StudioController:
                         if k and v is not None:
                             self.state.project_service.kv_repo.set_draft(str(k), str(v))
                 self._drafts_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Erro ao migrar rascunhos legados: %s", exc)
         return self.state.project_service.kv_repo.load_all_drafts()
 
     def _save_drafts_file(self) -> None:
@@ -240,33 +243,16 @@ class StudioController:
         self._save_drafts_file()
 
     # ---------- Fala e Silêncio Cirúrgico ----------
-    def announce(
-        self,
-        message: str,
-        priority: str = "assertive",
-        assertive: Optional[bool] = None,
-    ) -> str:
+    def announce(self, message: str, priority: str = "assertive", assertive: Optional[bool] = None) -> str:
         if assertive is not None:
             priority = "assertive" if assertive else "polite"
         self._sync_speaker_context()
-        return self.speaker.announce(
-            message,
-            priority=priority,
-            active_panel=self.active_panel,
-            cursor_ms=self.project.cursor_ms,
-        )
+        return self.speaker.announce(message, priority=priority, active_panel=self.active_panel, cursor_ms=self.project.cursor_ms)
 
     def silence_announcer(self) -> None:
         self.speaker.silence()
 
-    def record_telemetry(
-        self,
-        category: str,
-        summary: str,
-        active_element_id: Optional[str] = None,
-        details: Optional[Dict[str, Any]] = None,
-        panel: Optional[str] = None,
-    ) -> None:
+    def record_telemetry(self, category: str, summary: str, active_element_id: Optional[str] = None, details: Optional[Dict[str, Any]] = None, panel: Optional[str] = None) -> None:
         if category == "FOCUS_CHANGE" and active_element_id:
             self.record_focus_change(active_element_id, panel=panel)
             return
@@ -287,7 +273,11 @@ class StudioController:
             return
         resolved_name = wx_keycode_to_name(key_name) if isinstance(key_name, int) else str(key_name)
         resolved_code = wx_keycode_to_name(code) if isinstance(code, int) else (str(code) or resolved_name)
-        if resolved_name in ("Control", "Shift", "Alt", "Meta", "WXR_CONTROL", "WXR_SHIFT", "WXR_ALT"):
+        if (
+            not resolved_name
+            or resolved_name.startswith(("KeyCode_", "Key_"))
+            or resolved_name in ("Control", "Shift", "Alt", "Meta", "WXR_CONTROL", "WXR_SHIFT", "WXR_ALT")
+        ):
             return
         mods: List[str] = []
         if ctrl:
@@ -297,6 +287,10 @@ class StudioController:
         if shift:
             mods.append("Shift")
         combo = f"{'+'.join(mods)}+{resolved_name}" if mods else resolved_name
+        now_mono = time.monotonic()
+        if combo == self._last_recorded_key[0] and (now_mono - self._last_recorded_key[1]) < 0.015:
+            return
+        self._last_recorded_key = (combo, now_mono)
         self.state.telemetry.record_event(
             {
                 "category": "KEY_PRESS",
@@ -322,6 +316,10 @@ class StudioController:
             self.active_panel = panel
         self.active_element_id = element_id
         self._sync_speaker_context()
+        focus_pair = (self.active_panel, element_id)
+        if focus_pair == self._last_recorded_focus:
+            return
+        self._last_recorded_focus = focus_pair
         self.state.telemetry.record_event(
             {
                 "category": "FOCUS_CHANGE",
@@ -384,7 +382,8 @@ class StudioController:
         }
         self.record_focus_change(zone_map.get(panel_id, "script-timeline-focus-zone"), panel_id)
         if announce_switch:
-            self.announce(f"Painel alterado para: {PANEL_LABELS[panel_id]}.")
+            clean_label = PANEL_LABELS[panel_id].split(". ", 1)[-1].strip()
+            self.announce(f"{clean_label}.")
         self._notify_state_change()
 
     def cycle_panel(self, direction: int = 1) -> None:
@@ -486,6 +485,14 @@ class StudioController:
                 loop=loop,
             )
         )
+        if res.get("no_audio_generated") or not res.get("is_playing", True):
+            bm.transport_stop()
+            self._play_start_info = None
+            self.playhead_ms = None
+            self.project.is_playing = False
+            self.announce(res.get("unvoiced_spoken") or res.get("spoken") or "Fala ainda sem áudio gerado. Pressione G para sintetizar a voz.")
+            self._notify_state_change()
+            return res
         played_dur = int(res.get("played_duration_ms") or duration_ms or 3000)
         real_start = int(res.get("cursor_ms", start_ms))
         self._play_start_info = {
@@ -626,7 +633,8 @@ class StudioController:
                 ok = bool(res.get("ok"))
                 if not ok:
                     spoken = res.get("spoken") or f"Falha ao gerar {job.label}."
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning("Exceção na fila de geração (%s): %s", job.line_id, exc)
                 ok = False
                 spoken = f"Falha ao gerar {job.label}."
 
@@ -666,8 +674,8 @@ class StudioController:
                 if self.project.settings.earcons_enabled:
                     try:
                         bm.api_play_earcon(bm.EarconRequest(kind="marker" if ok_val else "clip"))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("Erro ao reproduzir earcon da fila: %s", exc)
                 self.announce(spoken_val, priority="polite")
                 self.record_client_action(
                     "GENERATION_QUEUE_ITEM_DONE" if ok_val else "GENERATION_QUEUE_ITEM_FAILED",
@@ -734,14 +742,13 @@ class StudioController:
 
     # ---------- Operações de Projeto, Undo/Redo e Paleta ----------
     def create_new_project(self, title: str) -> Dict[str, Any]:
-        self.announce(f"Criando novo projeto '{title}'...")
         res = bm.api_create_new_project(bm.ProjectCreateRequest(title=title))
-        if res.get("spoken"):
-            self.announce(res["spoken"])
+        spoken = res.get("spoken") or (f"Novo projeto '{title}' criado." if res.get("ok") else f"Falha ao criar projeto '{title}'.")
+        self.announce(spoken)
         if res.get("ok"):
             self.record_client_action(
                 "PROJECT_CREATED",
-                res.get("spoken") or f"Novo projeto '{title}' criado.",
+                spoken,
                 {"title": title, "filename": res.get("filename"), "project_id": self.project.id},
             )
         self._notify_state_change()
@@ -749,7 +756,6 @@ class StudioController:
 
     def save_project(self, title: Optional[str] = None) -> Dict[str, Any]:
         current_title = title or self.project.title
-        self.announce(f"Projeto '{current_title}' salvo.")
         res = bm.api_save_project(
             bm.ProjectSaveRequest(
                 title=title,
@@ -759,27 +765,22 @@ class StudioController:
                 cursor_ms=self.project.cursor_ms,
             )
         )
-        if res.get("ok"):
-            self.record_client_action(
-                "PROJECT_SAVED",
-                res.get("spoken") or f"Projeto '{current_title}' salvo.",
-                {"title": current_title, "filename": res.get("filename")},
-            )
+        spoken = res.get("spoken") or (f"Projeto '{current_title}' salvo." if res.get("ok", True) else f"Falha ao salvar '{current_title}'.")
+        self.announce(spoken)
         self._notify_state_change()
         return res
 
     def open_project(self, filename: Optional[str] = None, project_id: Optional[str] = None, title: Optional[str] = None) -> Dict[str, Any]:
         label = title or filename or project_id or "projeto"
-        self.announce(f"Abrindo projeto '{label}'...")
         res = bm.api_open_project(
             bm.ProjectOpenRequest(filename=filename, project_id=project_id, title=title)
         )
-        if res.get("spoken"):
-            self.announce(res["spoken"])
+        spoken = res.get("spoken") or (f"Projeto '{label}' aberto com sucesso." if res.get("ok") else f"Falha ao abrir '{label}'.")
+        self.announce(spoken)
         if res.get("ok"):
             self.record_client_action(
                 "PROJECT_OPENED",
-                res.get("spoken") or f"Projeto '{label}' aberto com sucesso.",
+                spoken,
                 {"project_id": project_id, "title": title, "filename": filename},
             )
         self._notify_state_change()
@@ -820,7 +821,6 @@ class StudioController:
         return res
 
     def execute_natural_command(self, cmd: str) -> Dict[str, Any]:
-        self.announce(f"Executando: {cmd}...")
         self.record_client_action(
             "COMMAND_PALETTE_EXECUTED",
             f"Comando executado da paleta: {cmd}",
@@ -900,6 +900,7 @@ class StudioController:
             subtitles_srt=bool(options.get("subtitles_srt", True)),
             subtitles_vtt=bool(options.get("subtitles_vtt", False)),
             subtitles_txt=bool(options.get("subtitles_txt", True)),
+            embed_chapters=options.get("embed_chapters"),
             output_dir=options.get("output_dir"),
             scene_id=options.get("scene_id") or self.project.selected_scene_id,
             active_panel=str(options.get("active_panel") or self.active_panel),

@@ -82,3 +82,40 @@ def get_line_speakers(line: Any) -> List[str]:
         return ["NARRADOR"]
     parts = [s.strip() for s in re.split(pattern, str(raw_spk)) if s.strip()]
     return parts if parts else [str(raw_spk).strip()]
+
+
+def clean_spoken_parameter_name(raw_name: str) -> str:
+    """Remove dicas explicativas entre parênteses do nome do parâmetro para leitura enxuta."""
+    cleaned = re.sub(r"\s*\([^)]*\)", "", raw_name or "").strip()
+    return MULTI_SPACE_RE.sub(" ", cleaned) or (raw_name or "").strip()
+
+
+def format_speaker_group_short(speaker_or_line: Any) -> str:
+    """Abrevia grupos de coro com 3 ou mais personagens para 'Coro (Primeiro e mais N)'."""
+    if isinstance(speaker_or_line, str):
+        spks = [s.strip() for s in re.split(r"[,+&]|\s+[eE]\s+", speaker_or_line) if s.strip()]
+        raw = speaker_or_line.strip()
+    else:
+        spks = get_line_speakers(speaker_or_line)
+        raw = str(getattr(speaker_or_line, "speaker", "") or "").strip()
+    if len(spks) >= 3:
+        return f"Coro ({spks[0]} e mais {len(spks) - 1})"
+    return raw or (spks[0] if spks else "NARRADOR")
+
+
+def clean_voice_track_label(raw_label: str) -> str:
+    """Remove sufixos descritivos longos dentro de 'Voz (Nome - Descrição)' mantendo o nome principal."""
+    txt = (raw_label or "").strip()
+    if not txt:
+        return "Faixa de Voz"
+    return re.sub(r"\(([^()]+?)\s+-\s+[^()]+\)", r"(\1)", txt).strip()
+
+
+def clean_spoken_voice_name(raw_name: str) -> str:
+    """Remove sufixos descritivos após ' - ' e tags entre parênteses/colchetes do nome da voz."""
+    base = (raw_name or "").split("(")[0].split("[")[0].strip()
+    if " - " in base:
+        base = base.split(" - ", 1)[0].strip()
+    return base or "Voz Padrão"
+
+
