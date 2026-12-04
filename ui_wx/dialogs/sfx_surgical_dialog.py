@@ -130,6 +130,8 @@ class SfxSurgicalEditorDialog(wx.Dialog):
             self.ctrl.announce("Arquivo de áudio do efeito indisponível para prévia.", assertive=True)
             return
         vals = self._parse_values()
+        raw_fi = getattr(self.event, "fade_in_ms", None)
+        raw_fo = getattr(self.event, "fade_out_ms", None)
         buf = apply_surgical_sfx_transform(
             raw,
             sample_rate=int(eng.sr),
@@ -138,8 +140,8 @@ class SfxSurgicalEditorDialog(wx.Dialog):
             reverse=vals["reverse"],
             speed_ratio=vals["speed_ratio"],
             pitch_semitones=vals["pitch_semitones"],
-            fade_in_ms=int(getattr(self.event, "fade_in_ms", 20) or 20),
-            fade_out_ms=int(getattr(self.event, "fade_out_ms", 80) or 80),
+            fade_in_ms=20 if raw_fi is None else int(raw_fi),
+            fade_out_ms=80 if raw_fo is None else int(raw_fo),
             fade_curve=vals["fade_curve"],
         )
         if buf.shape[0] > 0:

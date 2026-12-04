@@ -6,7 +6,9 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
+import numpy as np
 import pytest
+import soundfile as sf
 from fastapi.testclient import TestClient
 import httpx
 
@@ -133,7 +135,17 @@ class TestChallengerM3EmpiricalVoiceHub:
             )
             assert res["ok"] is True
             assert len(res["previews"]) == 3
-            assert "floresta antiga" in res["text"] or len(res["text"]) > 10
+            assert len(res["text"].strip()) >= 20
+            valid_previews = 0
+            for p in res["previews"]:
+                wav_path = state.elevenlabs.preview_cache_dir / f"design_{p['generated_voice_id']}.wav"
+                if wav_path.exists():
+                    audio, _sr = sf.read(str(wav_path), dtype="float32")
+                    assert audio.size > 0
+                    assert np.isfinite(audio).all()
+                    assert float(np.max(np.abs(audio))) > 0.0
+                    valid_previews += 1
+            assert valid_previews >= 1
         finally:
             state.project.selected_line_id = orig_sel
 
@@ -404,7 +416,9 @@ class TestChallengerM3EmpiricalVoiceHub:
         """Todas as variações de prefixo de chaves (sk-, sk_, xi-, xi_) e casings devem ser mascaradas."""
         raw_text = f"Erro na requisição com authorization bearer {secret_key} ao conectar."
         masked = mask_api_key_str(raw_text)
+        secret_core = "9876543210" if "9876543210" in secret_key else "1234567890"
         assert secret_key not in masked, f"Vazamento da chave secreta {secret_key} no texto!"
+        assert secret_core not in masked, f"Vazamento do miolo secreto {secret_core} no texto!"
         assert "..." in masked or "[MASKED" in masked
 
         raw_dict = {
@@ -415,6 +429,7 @@ class TestChallengerM3EmpiricalVoiceHub:
         sanitized = sanitize_secrets_in_data(raw_dict)
         sanitized_str = json.dumps(sanitized)
         assert secret_key not in sanitized_str, f"Vazamento da chave {secret_key} na estrutura de dados!"
+        assert secret_core not in sanitized_str, f"Vazamento do miolo secreto {secret_core} na estrutura sanitizada!"
 
     # =========================================================================
     # 6. Integridade de Undo/Redo Multi-Nível
@@ -422,6 +437,9 @@ class TestChallengerM3EmpiricalVoiceHub:
 
     def test_undo_redo_on_voice_design_save_and_community_add(self) -> None:
         """Operações de salvar voz desenhada e adicionar voz da comunidade suportam Ctrl+Z."""
+        prev_corvo = state.project.voice_cast.get("CORVO")
+        prev_corvo_vid = prev_corvo.voice_id if prev_corvo is not None else None
+
         # 1. Salvar voz desenhada via API com Undo
         r1 = client.post("/api/elevenlabs/voice-design/save", json={
             "generated_voice_id": "des_adv_undo_1",
@@ -431,13 +449,24 @@ class TestChallengerM3EmpiricalVoiceHub:
         assert r1.status_code == 200
         assert state.project.voice_cast.get("CORVO") is not None
         saved_vid = state.project.voice_cast["CORVO"].voice_id
+        assert saved_vid != prev_corvo_vid
 
         # Desfazer (Undo)
         r_undo = client.post("/api/project/undo")
         assert r_undo.status_code == 200
-        # O elenco de CORVO deve ter sido revertido
         corvo_cast = state.project.voice_cast.get("CORVO")
-        assert corvo_cast is None or corvo_cast.voice_id != saved_vid
+        if prev_corvo_vid is None:
+            assert corvo_cast is None
+        else:
+            assert corvo_cast is not None
+            assert corvo_cast.voice_id == prev_corvo_vid
+
+        # Refazer (Redo)
+        r_redo = client.post("/api/project/redo")
+        assert r_redo.status_code == 200
+        corvo_after_redo = state.project.voice_cast.get("CORVO")
+        assert corvo_after_redo is not None
+        assert corvo_after_redo.voice_id == saved_vid
 
     # =========================================================================
     # 7. Higiene de Disco Estrita

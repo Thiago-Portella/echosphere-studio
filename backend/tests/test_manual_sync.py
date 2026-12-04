@@ -37,6 +37,9 @@ def test_the_checks_are_those_the_agents_manual_requires() -> None:
 
     for step in (
         "check_roles",
+        "check_role_purity",
+        "check_test_hygiene",
+        "check_build_staleness",
         "check_line_limits",
         "check_forbidden_filenames",
         "check_comment_hygiene",

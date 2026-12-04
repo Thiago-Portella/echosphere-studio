@@ -6,7 +6,14 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from backend.models.project import DialogueLine, Scene, WordToken
+from backend.models.project import DialogueLine, ProjectModel, Scene, WordToken
+
+
+def _iter_target_scenes(scene: Scene, project: Optional[ProjectModel]) -> List[Scene]:
+    if project is None:
+        return [scene]
+    scenes = [sc for act in (getattr(project, "acts", None) or []) for sc in (getattr(act, "scenes", None) or [])]
+    return scenes or [scene]
 
 
 def _norm_word(txt: str) -> str:
@@ -17,17 +24,18 @@ def _rel_pos(idx: int, total: int) -> float:
     return float(idx) / float(total - 1) if total > 1 else 0.0
 
 
-def collect_scene_anchored_word_ids(scene: Scene) -> Set[str]:
-    """Coleta todos os IDs de palavras ancoradas em eventos e keyframes de automação da cena."""
+def collect_scene_anchored_word_ids(scene: Scene, project: Optional[ProjectModel] = None) -> Set[str]:
+    """Coleta todos os IDs de palavras ancoradas em eventos e keyframes de automação."""
     anchored_ids: Set[str] = set()
-    for ev in getattr(scene, "scene_events", None) or []:
-        if ev.anchor_word_id:
-            anchored_ids.add(ev.anchor_word_id)
-        if getattr(ev, "end_anchor_word_id", None):
-            anchored_ids.add(ev.end_anchor_word_id)
-        for kf in getattr(ev, "automation_keyframes", None) or []:
-            if getattr(kf, "anchor_word_id", None):
-                anchored_ids.add(kf.anchor_word_id)
+    for sc in _iter_target_scenes(scene, project):
+        for ev in getattr(sc, "scene_events", None) or []:
+            if ev.anchor_word_id:
+                anchored_ids.add(ev.anchor_word_id)
+            if getattr(ev, "end_anchor_word_id", None):
+                anchored_ids.add(ev.end_anchor_word_id)
+            for kf in getattr(ev, "automation_keyframes", None) or []:
+                if getattr(kf, "anchor_word_id", None):
+                    anchored_ids.add(kf.anchor_word_id)
     return anchored_ids
 
 
@@ -140,6 +148,7 @@ def relocate_lost_word_anchors(
     anchored_ids: Optional[Set[str]] = None,
     fallback_start: Optional[str] = None,
     fallback_end: Optional[str] = None,
+    project: Optional[ProjectModel] = None,
 ) -> None:
     """Realoca proporcionalmente âncoras e keyframes cujos WordToken IDs deixaram de existir."""
     new_ids = {tok.id for tok in new_tokens}
@@ -164,27 +173,28 @@ def relocate_lost_word_anchors(
             return new_tokens[new_idx].id
         return fallback
 
-    for ev in getattr(scene, "scene_events", None) or []:
-        if ev.anchor_word_id in lost_map:
-            mapped = _map_id(ev.anchor_word_id, fallback_start)
-            if mapped:
-                ev.anchor_word_id = mapped
-        if getattr(ev, "end_anchor_word_id", None) in lost_map:
-            mapped_end = _map_id(str(ev.end_anchor_word_id), fallback_end)
-            ev.end_anchor_word_id = mapped_end
-            if not mapped_end:
-                ev.end_line_id = None
-        kfs = list(getattr(ev, "automation_keyframes", None) or [])
-        if kfs:
-            updated_kfs = []
-            for kf in kfs:
-                if kf.anchor_word_id in lost_map:
-                    mapped_kf = _map_id(kf.anchor_word_id, fallback_start)
-                    if mapped_kf:
-                        updated_kfs.append(kf.model_copy(update={"anchor_word_id": mapped_kf}))
-                else:
-                    updated_kfs.append(kf)
-            ev.automation_keyframes = updated_kfs
+    for sc in _iter_target_scenes(scene, project):
+        for ev in getattr(sc, "scene_events", None) or []:
+            if ev.anchor_word_id in lost_map:
+                mapped = _map_id(ev.anchor_word_id, fallback_start)
+                if mapped:
+                    ev.anchor_word_id = mapped
+            if getattr(ev, "end_anchor_word_id", None) in lost_map:
+                mapped_end = _map_id(str(ev.end_anchor_word_id), fallback_end)
+                ev.end_anchor_word_id = mapped_end
+                if not mapped_end:
+                    ev.end_line_id = None
+            kfs = list(getattr(ev, "automation_keyframes", None) or [])
+            if kfs:
+                updated_kfs = []
+                for kf in kfs:
+                    if kf.anchor_word_id in lost_map:
+                        mapped_kf = _map_id(kf.anchor_word_id, fallback_start)
+                        if mapped_kf:
+                            updated_kfs.append(kf.model_copy(update={"anchor_word_id": mapped_kf}))
+                    else:
+                        updated_kfs.append(kf)
+                ev.automation_keyframes = updated_kfs
 
 
 def build_aligned_word_tokens(
@@ -214,11 +224,12 @@ def apply_word_timings_preserving_anchors(
     scene: Scene,
     line: DialogueLine,
     word_timings_rel_ms: Sequence[Tuple[str, int, int]],
+    project: Optional[ProjectModel] = None,
 ) -> List[WordToken]:
     """Atualiza `line.words` priorizando IDs ancorados e realoca proporcionalmente âncoras perdidas."""
     old_words = list(line.words)
-    anchored_ids = collect_scene_anchored_word_ids(scene)
+    anchored_ids = collect_scene_anchored_word_ids(scene, project=project)
     new_tokens = build_aligned_word_tokens(line.id, line.start_ms, old_words, word_timings_rel_ms, anchored_ids)
-    relocate_lost_word_anchors(scene, old_words, new_tokens, anchored_ids=anchored_ids)
+    relocate_lost_word_anchors(scene, old_words, new_tokens, anchored_ids=anchored_ids, project=project)
     line.words = new_tokens
     return new_tokens

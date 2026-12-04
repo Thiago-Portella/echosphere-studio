@@ -46,7 +46,10 @@ def is_window_alive(win: Optional[wx.Window]) -> bool:
     if win is None:
         return False
     try:
-        return bool(win) and not win.IsBeingDeleted()
+        if not bool(win):
+            return False
+        is_del = getattr(win, "IsBeingDeleted", None)
+        return not is_del() if callable(is_del) else True
     except RuntimeError as exc:
         _LOGGER.debug("Janela destruída consultada: %s", exc)
         return False

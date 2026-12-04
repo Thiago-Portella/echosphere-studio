@@ -167,7 +167,10 @@ class AcousticForcedAligner:
         n_islands = len(islands)
 
         # Aloca quantas palavras pertencem a cada ilha vocal proporcionalmente à duração da ilha e pesos
-        if n_islands == 1 or n_words == 1:
+        if not islands:
+            step_ms = 120
+            spans = [(idx * step_ms, (idx + 1) * step_ms) for idx in range(n_words)]
+        elif n_islands == 1 or n_words == 1:
             spans = self._split_island_by_valleys(mono, sr, islands[0][0], islands[-1][1], raw_words)
         elif n_islands >= n_words:
             # Mais ilhas que palavras: agrupa as maiores ilhas em ordem

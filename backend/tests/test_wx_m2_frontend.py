@@ -231,8 +231,27 @@ def test_unified_search_dialog_filtering_and_callbacks(studio_env) -> None:
 
     # 6. Filtro por Categoria (TAGS, PERSONAGEM, etc.)
     dlg.choice_filter.SetSelection(2)  # Personagem
+    dlg.txt_query.SetValue(first_spk)
     dlg._perform_search()
     wx.YieldIfNeeded()
+    assert len(dlg.filtered_matches) >= 1
+    assert all(m["speaker"] == first_spk for m in dlg.filtered_matches)
+
+    all_speakers_lower = {r["speaker"].lower() for r in dlg.all_records}
+    text_only_term = next(
+        (
+            token.strip(".,!?;:\"'()[]")
+            for r in dlg.all_records
+            for token in r["text"].split()
+            if len(token.strip(".,!?;:\"'()[]")) >= 5
+            and all(token.strip(".,!?;:\"'()[]").lower() not in spk for spk in all_speakers_lower)
+        ),
+        "chuva",
+    )
+    dlg.txt_query.SetValue(text_only_term)
+    dlg._perform_search()
+    wx.YieldIfNeeded()
+    assert len(dlg.filtered_matches) == 0
 
     dlg.Destroy()
 

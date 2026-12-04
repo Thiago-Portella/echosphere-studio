@@ -207,6 +207,9 @@ class TestChallenger2Milestone3Adversarial:
             )
             assert res["ok"] is True
             mixed = captured_mix[0]
+            assert mixed.ndim == 2 and mixed.shape[1] == 2
+            assert int(sr * 1.5) <= mixed.shape[0] <= int(sr * 3.5)
+            assert np.isfinite(mixed).all()
 
             # In late word, dialogue was sliced from word_sample_in_line - anchor_sample to 0
             # Peak must still align at anchor_sample
@@ -214,6 +217,13 @@ class TestChallenger2Milestone3Adversarial:
             peak_idx = np.argmax(np.abs(search_window[:, 0]))
             actual_sample = (anchor_sample - 50) + peak_idx
             assert abs(actual_sample - anchor_sample) <= 1
+            assert float(np.max(np.abs(search_window[:, 0]))) > 0.5
+            far_before = mixed[: max(0, anchor_sample - 500), :]
+            far_after = mixed[anchor_sample + 500 :, :]
+            if far_before.size > 0:
+                assert float(np.max(np.abs(far_before))) < 0.1
+            if far_after.size > 0:
+                assert float(np.max(np.abs(far_after))) < 0.1
         finally:
             state.audio_engine._play_buffer_nonblocking = original_play
 
@@ -274,12 +284,22 @@ class TestChallenger2Milestone3Adversarial:
             res = state.audio_engine.render_audition_in_place(test_proj, candidate_sfx, word_id=test_word.id)
             assert res["ok"] is True
             mixed = captured_mix[0]
+            assert mixed.ndim == 2 and mixed.shape[1] == 2
+            assert int(sr * 1.5) <= mixed.shape[0] <= int(sr * 3.5)
+            assert np.isfinite(mixed).all()
 
             # In current implementation: insert_start = max(0, anchor_sample - sync_sample) = 0
             # S_audio is copied from sample 0, so the peak lands at sfx_sync_sample (1200ms) rather than 700ms.
             sfx_peak_idx = np.argmax(np.abs(mixed[:, 0]))
             # Documents the current behavior: when sync_point_ms > 700ms, peak lands at sfx_sync_sample
             assert abs(sfx_peak_idx - sfx_sync_sample) <= 1
+            assert float(np.max(np.abs(mixed[:, 0]))) > 0.5
+            far_before = mixed[: max(0, sfx_sync_sample - 500), :]
+            far_after = mixed[sfx_sync_sample + 500 :, :]
+            if far_before.size > 0:
+                assert float(np.max(np.abs(far_before))) < 0.1
+            if far_after.size > 0:
+                assert float(np.max(np.abs(far_after))) < 0.1
         finally:
             state.audio_engine._play_buffer_nonblocking = original_play
 

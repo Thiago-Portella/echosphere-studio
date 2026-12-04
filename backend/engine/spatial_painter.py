@@ -35,7 +35,14 @@ class SpatialPainter:
     }
 
     def __init__(self, sample_rate: int = 44100) -> None:
-        self.sr = sample_rate
+        raw_sr = float(sample_rate) if sample_rate is not None else 44100.0
+        self.sr = max(100, int(round(raw_sr))) if math.isfinite(raw_sr) and raw_sr > 0 else 44100
+
+    def _safe_bandpass(self, low_hz: float, high_hz: float) -> list[float]:
+        nyq_lim = max(20.0, float(self.sr) * 0.48)
+        hi = max(15.0, min(nyq_lim, float(high_hz)))
+        lo = max(10.0, min(hi * 0.85, float(low_hz)))
+        return [lo, hi]
 
     def apply_spatial_preset(
         self,
@@ -46,6 +53,7 @@ class SpatialPainter:
         pan: Optional[float] = None,
         gain_db: Optional[float] = None,
         pan_end: Optional[float] = None,
+        skip_pan: bool = False,
     ) -> np.ndarray:
         if audio is None or np.asarray(audio).size == 0:
             return audio
@@ -64,6 +72,8 @@ class SpatialPainter:
         stereo *= gain_lin
 
         def _finish_pan(sig: np.ndarray, default_pan: float) -> np.ndarray:
+            if skip_pan:
+                return sig
             if pan_end is not None and abs(float(pan_end) - default_pan) > 1e-4:
                 return apply_dynamic_pan_trajectory(sig, pan_start=default_pan, pan_end=pan_end, gain_db=0.0)
             return self._apply_constant_pan(sig, default_pan)
@@ -93,12 +103,14 @@ class SpatialPainter:
             return _finish_pan(echo2, eff_pan)
 
         if preset == SpatialPreset.PHONE_RADIO:
-            sos = signal.butter(2, [400.0, 3200.0], btype="bandpass", fs=self.sr, output="sos")
+            sos = signal.butter(2, self._safe_bandpass(400.0, 3200.0), btype="bandpass", fs=self.sr, output="sos")
             band = np.column_stack([signal.sosfilt(sos, stereo[:, 0]), signal.sosfilt(sos, stereo[:, 1])])
             saturated = np.tanh(band * 1.8) * 0.7
             return _finish_pan(saturated.astype(np.float32), eff_pan)
 
         if preset in (SpatialPreset.MOVE_LEFT_TO_RIGHT, SpatialPreset.MOVE_RIGHT_TO_LEFT):
+            if skip_pan:
+                return stereo
             pan_curve = np.linspace(-0.85, 0.85, n, dtype=np.float32)
             if preset == SpatialPreset.MOVE_RIGHT_TO_LEFT:
                 pan_curve = pan_curve[::-1]
@@ -189,7 +201,7 @@ class SpatialPainter:
             out[:n_eff] = (bg_slice * gain_envelope).astype(np.float32)
             return out
 
-        sos_mid = signal.butter(2, [300.0, 3500.0], btype="bandpass", fs=self.sr, output="sos")
+        sos_mid = signal.butter(2, self._safe_bandpass(300.0, 3500.0), btype="bandpass", fs=self.sr, output="sos")
         mid_band = np.column_stack([
             signal.sosfilt(sos_mid, bg_slice[:, 0]),
             signal.sosfilt(sos_mid, bg_slice[:, 1]),
@@ -208,28 +220,21 @@ class SpatialPainter:
         return stereo
 
     def _apply_constant_pan(self, stereo: np.ndarray, pan: float) -> np.ndarray:
-        pan = max(-1.0, min(1.0, pan))
-        angle = (pan + 1.0) * (math.pi / 4.0)
-        left_gain = math.cos(angle)
-        right_gain = math.sin(angle)
+        angle = (max(-1.0, min(1.0, pan)) + 1.0) * (math.pi / 4.0)
         out = stereo.copy()
-        out[:, 0] *= left_gain
-        out[:, 1] *= right_gain
+        out[:, 0] *= math.cos(angle); out[:, 1] *= math.sin(angle)
         return out.astype(np.float32)
 
     def _apply_dynamic_pan(self, stereo: np.ndarray, pan_curve: np.ndarray) -> np.ndarray:
         angles = (np.clip(pan_curve, -1.0, 1.0) + 1.0) * (np.pi / 4.0)
         out = stereo.copy()
-        out[:, 0] *= np.cos(angles)
-        out[:, 1] *= np.sin(angles)
+        out[:, 0] *= np.cos(angles); out[:, 1] *= np.sin(angles)
         return out.astype(np.float32)
 
     def _lowpass(self, stereo: np.ndarray, cutoff_hz: float) -> np.ndarray:
-        sos = signal.butter(2, cutoff_hz, btype="lowpass", fs=self.sr, output="sos")
-        return np.column_stack([
-            signal.sosfilt(sos, stereo[:, 0]),
-            signal.sosfilt(sos, stereo[:, 1]),
-        ]).astype(np.float32)
+        safe_cut = max(10.0, min(float(self.sr) * 0.48, float(cutoff_hz)))
+        sos = signal.butter(2, safe_cut, btype="lowpass", fs=self.sr, output="sos")
+        return np.column_stack([signal.sosfilt(sos, stereo[:, 0]), signal.sosfilt(sos, stereo[:, 1])]).astype(np.float32)
 
     def _simple_room_reflection(self, stereo: np.ndarray, delay_ms: int, decay: float) -> np.ndarray:
         delay_samples = max(1, int(self.sr * (delay_ms / 1000.0)))

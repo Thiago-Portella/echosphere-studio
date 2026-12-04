@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import socket
-import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from backend.services.telemetry_models import sanitize_secrets_in_data
 from backend.services.agent_telemetry import AgentTelemetryService
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class StudioEngineBridge:
@@ -45,8 +47,8 @@ class StudioEngineBridge:
                 self._offline_engine = AudioEngine(self.base_dir)
                 sfx = SfxLibrarianService(base_dir=self.base_dir)
                 self._offline_parser = NaturalCommandParser(self._offline_engine, sfx, svc)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.warning("Falha ao inicializar componentes offline da ponte MCP: %s", exc)
         return self._offline_engine, self._offline_parser
 
     def _load_offline_project(self) -> Optional[Any]:
@@ -62,21 +64,23 @@ class StudioEngineBridge:
 
                 last_cfg = kv_repo.get_config("last_project")
                 if isinstance(last_cfg, dict):
-                    pid = last_cfg.get("id") or last_cfg.get("project_id")
-                    if pid:
-                        loaded = proj_repo.load_project(str(pid))
-                        if loaded:
-                            return loaded[0]
+                    for key_name in ("project_slug", "project_id", "id"):
+                        cand = str(last_cfg.get(key_name) or "").strip()
+                        if cand and cand != "proj-echosphere-demo":
+                            loaded = proj_repo.load_project_exact(cand)
+                            if loaded:
+                                return loaded[0]
 
                 recent = proj_repo.get_most_recent_project()
                 if recent:
                     return recent[0]
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.warning("Falha ao carregar projeto offline via SQLite: %s", exc)
             try:
                 from backend.models.project import ProjectModel
                 return ProjectModel(id="offline-default", title="Projeto Offline")
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning("Falha ao instanciar ProjectModel offline padrão: %s", exc)
                 return None
 
         last_p = self.base_dir / "data" / "last_project.json"
@@ -84,11 +88,11 @@ class StudioEngineBridge:
         if last_p.exists():
             try:
                 data = json.loads(last_p.read_text(encoding="utf-8"))
-                p_str = data.get("path") or data.get("last_open_project")
+                p_str = data.get("project_file") or data.get("path") or data.get("last_open_project")
                 if p_str and Path(p_str).exists():
                     proj_path = Path(p_str)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.warning("Falha ao ler last_project.json legado: %s", exc)
         if not proj_path:
             p_dir = self.base_dir / "projects"
             if p_dir.exists():
@@ -100,12 +104,13 @@ class StudioEngineBridge:
                 from backend.models.project import ProjectModel
                 raw = json.loads(proj_path.read_text(encoding="utf-8"))
                 return ProjectModel.model_validate(raw)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.warning("Falha ao carregar projeto legado %s: %s", proj_path, exc)
         try:
             from backend.models.project import ProjectModel
             return ProjectModel(id="offline-default", title="Projeto Offline")
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning("Falha ao criar fallback offline de ProjectModel: %s", exc)
             return None
 
     def _send_ipc_request(self, payload: Dict[str, Any], timeout: float = 1.0) -> Optional[Dict[str, Any]]:
@@ -123,7 +128,8 @@ class StudioEngineBridge:
                     buf += chunk.decode("utf-8", errors="replace")
                 if buf:
                     return json.loads(buf.strip())
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("IPC ao vivo indisponível em %s:%s (%s)", self.host, self.ipc_port, exc)
             return None
         return None
 
@@ -152,6 +158,38 @@ class StudioEngineBridge:
             return sanitize_secrets_in_data({"live": False, "state": state, "offline_loaded": True})
         return {"live": False, "state": {}, "error": "Nenhum projeto encontrado offline"}
 
+    def _close_offline_engine(self) -> None:
+        if self._offline_engine is not None:
+            try:
+                self._offline_engine.close()
+            except Exception as exc:
+                _LOGGER.warning("Falha ao fechar AudioEngine offline: %s", exc)
+            self._offline_engine = None
+            self._offline_parser = None
+
+    def close(self) -> None:
+        """Encerra recursos offline e o fallback de telemetria liberando conexões SQLite."""
+        self._close_offline_engine()
+        svc = self._fallback_service
+        self._fallback_service = None
+        if svc is not None:
+            try:
+                svc.close()
+            except Exception as exc:
+                _LOGGER.warning("Falha ao fechar AgentTelemetryService fallback da ponte MCP: %s", exc)
+
+    def __enter__(self) -> "StudioEngineBridge":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception as exc:
+            _LOGGER.debug("Erro ao encerrar StudioEngineBridge no coletor: %s", exc)
+
     def inject_input_and_await_trace(self, key: str, panel: str = "SCRIPT", trace_id: Optional[str] = None) -> Dict[str, Any]:
         t_id = trace_id or str(uuid.uuid4())[:8]
         req = {"action": "inject_input", "key": key, "active_panel": panel, "trace_id": t_id}
@@ -161,17 +199,14 @@ class StudioEngineBridge:
         service = self._get_fallback_service()
         proj = self._load_offline_project()
         eng, parser = self._get_offline_components()
+        if proj is None or eng is None or parser is None:
+            self._close_offline_engine()
+            return {"ok": False, "trace_id": t_id, "error": "Componentes offline indisponíveis para injeção."}
         try:
             steps = [{"action": "KEY", "key": key, "active_panel": panel, "trace_id": t_id}]
             sim = service.simulate_steps(proj, eng, parser, steps, scenario_name=f"Injeção Offline {t_id}", trace_id=t_id)
         finally:
-            if self._offline_engine is not None:
-                try:
-                    self._offline_engine.close()
-                except Exception:
-                    pass
-                self._offline_engine = None
-                self._offline_parser = None
+            self._close_offline_engine()
         return sanitize_secrets_in_data({
             "ok": True, "trace_id": t_id, "session_id": service.session_id,
             "offline_fallback": True, "simulation": sim, "spoken": sim.get("spoken_transcript", []),
@@ -186,17 +221,14 @@ class StudioEngineBridge:
         service = self._get_fallback_service()
         proj = self._load_offline_project()
         eng, parser = self._get_offline_components()
+        if proj is None or eng is None or parser is None:
+            self._close_offline_engine()
+            return {"ok": False, "trace_id": t_id, "error": "Componentes offline indisponíveis para comando OLC."}
         try:
             steps = [{"action": "CMD", "command": command_text, "trace_id": t_id}]
             sim = service.simulate_steps(proj, eng, parser, steps, scenario_name=f"Comando Offline {t_id}", trace_id=t_id)
         finally:
-            if self._offline_engine is not None:
-                try:
-                    self._offline_engine.close()
-                except Exception:
-                    pass
-                self._offline_engine = None
-                self._offline_parser = None
+            self._close_offline_engine()
         spk = sim.get("spoken_transcript", [""])[0] if sim.get("spoken_transcript") else f"Comando '{command_text}' simulado."
         return sanitize_secrets_in_data({
             "ok": True, "trace_id": t_id, "session_id": service.session_id,

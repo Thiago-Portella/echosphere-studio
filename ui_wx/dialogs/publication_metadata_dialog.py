@@ -155,6 +155,7 @@ class PublicationMetadataDialog(wx.Dialog):
                 "embed_chapters": self.chk_embed.GetValue(),
                 "default_hygiene_mode": _DEFAULT_HYGIENE_OPTIONS[h_idx][0],
             },
+            audio_engine=self.controller.audio_engine,
         )
         self.controller.state.auto_save()
         self.controller._notify_state_change()

@@ -414,30 +414,46 @@ def test_export_engine_scopes_deliveries_formats_and_subtitles(tmp_path):
 
 def test_export_endpoint_and_telemetry(client):
     """Valida o endpoint POST /api/export e o evento de telemetria EXPORT_PROJECT."""
-    resp = client.post(
-        "/api/export",
-        json={
-            "scope": "CURRENT_SCENE",
-            "delivery": "MASTER_STEREO",
-            "format": "WAV_FLOAT",
-            "lufs_preset": "BYPASS",
-            "export_subtitles": True,
-        },
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["ok"] is True
-    assert "files" in data
-    assert "spoken" in data
+    exp_dir: Path | None = None
+    try:
+        resp = client.post(
+            "/api/export",
+            json={
+                "scope": "CURRENT_SCENE",
+                "delivery": "MASTER_STEREO",
+                "format": "WAV_FLOAT",
+                "lufs_preset": "BYPASS",
+                "export_subtitles": True,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        if "export_dir" in data:
+            exp_dir = Path(data["export_dir"])
+        assert data["ok"] is True
+        assert "files" in data
+        assert len(data["files"]) >= 1
+        assert "spoken" in data
 
-    # Limpar a pasta de export criada pelo teste para manter higiene de disco
-    if "export_dir" in data:
-        exp_dir = Path(data["export_dir"])
-        if exp_dir.exists() and ("test" in str(exp_dir).lower() or "demo" in str(exp_dir).lower() or "historia" in str(exp_dir).lower() or "projeto" in str(exp_dir).lower()):
-            try:
-                shutil.rmtree(exp_dir, ignore_errors=True)
-            except Exception:
-                pass
+        wav_files = [
+            Path(f["path"] if isinstance(f, dict) else f)
+            for f in data["files"]
+            if str(f["path"] if isinstance(f, dict) else f).lower().endswith(".wav")
+        ]
+        assert len(wav_files) >= 1
+        for wav_path in wav_files:
+            assert wav_path.exists()
+            info = sf.info(str(wav_path))
+            assert info.frames > 0
+            assert info.channels == 2
+    finally:
+        if exp_dir is not None and exp_dir.exists() and (
+            "test" in str(exp_dir).lower()
+            or "demo" in str(exp_dir).lower()
+            or "historia" in str(exp_dir).lower()
+            or "projeto" in str(exp_dir).lower()
+        ):
+            shutil.rmtree(exp_dir, ignore_errors=True)
 
 
 def test_elevenlabs_sfx_translation_and_procedural_fallback(client, tmp_path):
@@ -459,49 +475,48 @@ def test_elevenlabs_sfx_translation_and_procedural_fallback(client, tmp_path):
     assert np.isfinite(rain_audio).all()
     assert not np.all(rain_audio == 0)
 
-    # Testar endpoint POST /api/sfx/generate com fallback procedural
-    resp = client.post(
-        "/api/sfx/generate",
-        json={
-            "prompt": "vento uivando na floresta",
-            "duration_seconds": 2.0,
-        },
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["ok"] is True
-    assert data.get("file_path") is not None
-    assert "cache_hash" in data
-    assert data.get("asset_meta") is not None, "SFX gerado via API deve retornar asset_meta indexado!"
-    file_path = Path(data["file_path"])
-    assert file_path.exists()
-
-    # Valida que o asset foi auto-indexado no SQLite FTS e é retornado por search()
-    search_hits = state.sfx_librarian.search("vento uivando")
-    assert len(search_hits) >= 1, "SFX gerado não foi encontrado pelo search() no SQLite FTS"
-
-    # Valida chamada direta a generate_sound_effect com sfx_librarian
-    res_direct = state.elevenlabs.generate_sound_effect(
-        prompt="trovao estrondoso",
-        duration_seconds=1.5,
-        sfx_librarian=state.sfx_librarian,
-    )
-    assert res_direct["ok"] is True
-    assert res_direct.get("asset_meta") is not None, "asset_meta não deve ser None após a geração"
-    direct_path = Path(res_direct["file_path"])
-    assert direct_path.exists()
-
-    direct_hits = state.sfx_librarian.search("trovao")
-    assert any(Path(h["file_path"]).resolve() == direct_path.resolve() for h in direct_hits)
-
-    # Limpar arquivos gerados para higiene
+    file_path: Path | None = None
+    direct_path: Path | None = None
     try:
-        if file_path.exists():
-            file_path.unlink()
-        if direct_path.exists():
-            direct_path.unlink()
-    except Exception:
-        pass
+        # Testar endpoint POST /api/sfx/generate com fallback procedural
+        resp = client.post(
+            "/api/sfx/generate",
+            json={
+                "prompt": "vento uivando na floresta",
+                "duration_seconds": 2.0,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data.get("file_path") is not None
+        assert "cache_hash" in data
+        assert data.get("asset_meta") is not None, "SFX gerado via API deve retornar asset_meta indexado!"
+        file_path = Path(data["file_path"])
+        assert file_path.exists()
+
+        # Valida que o asset foi auto-indexado no SQLite FTS e é retornado por search()
+        search_hits = state.sfx_librarian.search("vento uivando")
+        assert len(search_hits) >= 1, "SFX gerado não foi encontrado pelo search() no SQLite FTS"
+
+        # Valida chamada direta a generate_sound_effect com sfx_librarian
+        res_direct = state.elevenlabs.generate_sound_effect(
+            prompt="trovao estrondoso",
+            duration_seconds=1.5,
+            sfx_librarian=state.sfx_librarian,
+        )
+        assert res_direct["ok"] is True
+        assert res_direct.get("asset_meta") is not None, "asset_meta não deve ser None após a geração"
+        direct_path = Path(res_direct["file_path"])
+        assert direct_path.exists()
+
+        direct_hits = state.sfx_librarian.search("trovao")
+        assert any(Path(h["file_path"]).resolve() == direct_path.resolve() for h in direct_hits)
+    finally:
+        if file_path is not None:
+            file_path.unlink(missing_ok=True)
+        if direct_path is not None:
+            direct_path.unlink(missing_ok=True)
 
 
 def test_disk_hygiene_and_sfx_config_retention():

@@ -108,8 +108,7 @@ def test_version_files_synchronization():
 def test_pyinstaller_package_toc_and_excludes():
     """Audita o manifesto do pacote PyInstaller (PKG-00.toc e PYZ-00.toc) no diretório de build."""
     pkg_toc_path = PROJECT_ROOT / "build" / "EchosphereStudio" / "PKG-00.toc"
-    if not pkg_toc_path.exists():
-        pytest.skip("PKG-00.toc não existe no diretório de build")
+    assert pkg_toc_path.exists(), f"PKG-00.toc não encontrado no diretório de build: {pkg_toc_path}"
 
     pkg_content = pkg_toc_path.read_text(encoding="utf-8", errors="ignore")
 

@@ -18,20 +18,21 @@ import numpy as np
 from backend.models.project import ProjectModel, Scene
 
 
-DEFAULT_MAX_SCENE_CACHE_BYTES: int = 256 * 1024 * 1024  # 256 MB
+DEFAULT_MAX_SCENE_CACHE_BYTES: int = 512 * 1024 * 1024  # 512 MB
 
 
 @dataclass
 class CachedSceneMix:
     signature: str
-    voice_bus: np.ndarray
-    sfx_bus: np.ndarray
-    amb_bus: np.ndarray
-    music_bus: np.ndarray
+    voice_bus: Optional[np.ndarray]
+    sfx_bus: Optional[np.ndarray]
+    amb_bus: Optional[np.ndarray]
+    music_bus: Optional[np.ndarray]
     start_sample: int = 0
     sfx_sidechain_bus: Optional[np.ndarray] = None
     max_sidechain_duck_db: float = 0.0
     nbytes: int = 0
+    frame_count: int = 0
 
 
 class SceneMixCache:
@@ -83,7 +84,8 @@ class SceneMixCache:
                 "audio": ln.audio_path,
                 "active_trk": getattr(ln, "active_track_id", None),
                 "multi_trk": bool(getattr(ln, "is_multi_track", False)),
-                "take_mode": getattr(ln, "take_mode_explicit", None),
+                "take_mode": getattr(ln, "take_mode", None),
+                "take_mode_exp": getattr(ln, "take_mode_explicit", None),
                 "chorus": getattr(ln, "chorus_alignment_mode", None),
                 "sp_exp": bool(getattr(ln, "spatial_explicitly_set", False)),
                 "fx_exp": bool(getattr(ln, "fx_explicitly_set", False)),
@@ -93,13 +95,16 @@ class SceneMixCache:
                 "hygiene": getattr(ln, "hygiene_mode", "INHERIT"),
                 "speed": getattr(ln, "speed_override", None),
                 "spatial": str(ln.spatial_preset),
+                "words": [(w.id, w.start_ms, w.end_ms) for w in (ln.words or [])],
                 "fx": [p.model_dump() for p in getattr(ln, "fx_chain", [])],
                 "tracks": [
                     {
                         "id": t.id,
                         "en": t.enabled,
+                        "spk": getattr(t, "speaker", None),
                         "src_type": getattr(t, "source_type", None),
                         "path": t.audio_file_path,
+                        "unaligned": getattr(t, "unaligned_audio_path", None),
                         "vol": t.volume,
                         "gain": t.gain_db,
                         "pan": t.pan,
@@ -141,16 +146,24 @@ class SceneMixCache:
             if entry is None or entry.signature != expected_signature:
                 return None
             self._entries.move_to_end(scene_id)
+            n_frames = int(entry.frame_count)
+
+            def _restore(arr: Optional[np.ndarray]) -> np.ndarray:
+                if arr is not None:
+                    return arr.copy()
+                return np.zeros((n_frames, 2), dtype=np.float32)
+
             return CachedSceneMix(
                 signature=entry.signature,
                 start_sample=int(entry.start_sample),
-                voice_bus=entry.voice_bus.copy(),
-                sfx_bus=entry.sfx_bus.copy(),
-                amb_bus=entry.amb_bus.copy(),
-                music_bus=entry.music_bus.copy(),
-                sfx_sidechain_bus=entry.sfx_sidechain_bus.copy() if entry.sfx_sidechain_bus is not None else None,
+                voice_bus=_restore(entry.voice_bus),
+                sfx_bus=_restore(entry.sfx_bus),
+                amb_bus=_restore(entry.amb_bus),
+                music_bus=_restore(entry.music_bus),
+                sfx_sidechain_bus=entry.sfx_sidechain_bus.copy() if entry.sfx_sidechain_bus is not None else (np.zeros((n_frames, 2), dtype=np.float32) if n_frames > 0 else None),
                 max_sidechain_duck_db=float(entry.max_sidechain_duck_db),
                 nbytes=int(entry.nbytes),
+                frame_count=n_frames,
             )
 
     def get(
@@ -173,12 +186,24 @@ class SceneMixCache:
         sfx_sidechain_bus: Optional[np.ndarray] = None,
         max_sidechain_duck_db: float = 0.0,
     ) -> None:
-        v_cp = np.ascontiguousarray(voice_bus, dtype=np.float32)
-        s_cp = np.ascontiguousarray(sfx_bus, dtype=np.float32)
-        a_cp = np.ascontiguousarray(amb_bus, dtype=np.float32)
-        m_cp = np.ascontiguousarray(music_bus, dtype=np.float32)
-        sc_cp = np.ascontiguousarray(sfx_sidechain_bus, dtype=np.float32) if sfx_sidechain_bus is not None else None
-        entry_bytes = int(v_cp.nbytes + s_cp.nbytes + a_cp.nbytes + m_cp.nbytes + (sc_cp.nbytes if sc_cp is not None else 0))
+        n_frames = max(
+            int(voice_bus.shape[0]),
+            int(sfx_bus.shape[0]),
+            int(amb_bus.shape[0]),
+            int(music_bus.shape[0]),
+        )
+
+        def _compact(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+            if arr is None or arr.size == 0 or not np.any(arr):
+                return None
+            return np.ascontiguousarray(arr, dtype=np.float32)
+
+        v_cp = _compact(voice_bus)
+        s_cp = _compact(sfx_bus)
+        a_cp = _compact(amb_bus)
+        m_cp = _compact(music_bus)
+        sc_cp = _compact(sfx_sidechain_bus)
+        entry_bytes = sum(int(x.nbytes) for x in (v_cp, s_cp, a_cp, m_cp, sc_cp) if x is not None)
 
         with self._lock:
             old = self._entries.pop(scene_id, None)
@@ -201,5 +226,6 @@ class SceneMixCache:
                 sfx_sidechain_bus=sc_cp,
                 max_sidechain_duck_db=float(max_sidechain_duck_db),
                 nbytes=entry_bytes,
+                frame_count=n_frames,
             )
             self._current_bytes += entry_bytes

@@ -182,7 +182,8 @@ def deserialize_project_from_rows(
             "timing_explicitly_set": bool(r["timing_explicitly_set"]),
             "hygiene_mode": r.get("hygiene_mode") or "INHERIT",
             "editor_notes": json.loads(r["editor_notes_json"] or "[]"),
-            "words": json.loads(r["words_json"] or "[]"), "acoustic_markers": [],
+            "words": json.loads(r["words_json"] or "[]"),
+            "acoustic_markers": json.loads(r.get("acoustic_markers_json") or "[]"),
         }, line_ext, r["id"], _LINE_EXT_KEYS, ("speed_override",))
         lines_by_scene.setdefault(r["scene_id"], []).append(DialogueLine.model_validate(line_payload))
 

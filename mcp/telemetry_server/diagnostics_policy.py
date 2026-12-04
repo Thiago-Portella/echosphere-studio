@@ -4,6 +4,9 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 _TTS_CORRELATION_WINDOW_MS = 500
+_LATENCY_SPIKE_THRESHOLD_MS = 100.0
+_DEAD_KEY_NEXT_MS = 250.0
+_CORRELATION_RESPONSE_CATS = frozenset({"SCREEN_READER_OUTPUT", "AUDIO_PLAYBACK", "AUDIO_STOP", "STATE_CHANGE", "UI_FOCUS", "COMMAND_PALETTE", "ERROR"})
 _VOLUME_SILENCE_KEYS = frozenset({
     "alt+arrowup", "alt+up", "alt+arrowdown", "alt+down",
     "alt+shift+arrowup", "alt+shift+up", "alt+shift+arrowdown", "alt+shift+down",
@@ -69,8 +72,36 @@ def _check_tts_trample(key: str, panel: str, el: str, spoken: str, event_id: str
     return None
 
 
+def _correlate_keypress_latencies(ordered: List[Dict[str, Any]], threshold_ms: float = _LATENCY_SPIKE_THRESHOLD_MS) -> List[Dict[str, Any]]:
+    """Correlaciona cada KEY_PRESS com timestamp válido até sua próxima resposta ou próxima tecla."""
+    findings: List[Dict[str, Any]] = []
+    n = len(ordered)
+    for i, kp in enumerate(ordered):
+        if kp["cat"] != "KEY_PRESS" or kp["ts_ms"] <= 0:
+            continue
+        k_lower = kp["key"].lower().strip()
+        for j in range(i + 1, n):
+            nxt = ordered[j]
+            if nxt["ts_ms"] <= 0:
+                continue
+            dt = nxt["ts_ms"] - kp["ts_ms"]
+            if dt <= 0:
+                continue
+            if dt > 60000:
+                break
+            if nxt["cat"] == "KEY_PRESS":
+                if dt >= _DEAD_KEY_NEXT_MS and k_lower not in ("ctrl", "control", "shift", "alt", "meta", "escape"):
+                    findings.append({"rule": "DEAD_KEY", "severity": "MEDIUM", "event_id": kp["event_id"], "latency_ms": dt, "summary": f"Tecla '{kp['key']}' sem resposta registrada antes da próxima tecla ({dt}ms)"})
+                break
+            if nxt["cat"] in _CORRELATION_RESPONSE_CATS:
+                if dt > threshold_ms:
+                    findings.append({"rule": "UI_LATENCY_SPIKE", "severity": "HIGH", "event_id": kp["event_id"], "latency_ms": dt, "summary": f"Pico de latência real pós-tecla '{kp['key']}': {dt}ms até {nxt['cat']} (limite {threshold_ms:.0f}ms)"})
+                break
+    return findings
+
+
 def evaluate_accessibility_tts(events: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Avalia regras de teclas mortas e fala indevida do leitor de tela (correlacionando janela curta)."""
+    """Avalia regras de teclas mortas, picos de latência reais e fala indevida do leitor de tela."""
     anomalies: List[Dict[str, Any]] = []
     ordered = _normalize_events_chronological(events)
     pending_key: Optional[Dict[str, Any]] = None
@@ -102,6 +133,10 @@ def evaluate_accessibility_tts(events: List[Dict[str, Any]]) -> Dict[str, Any]:
             viol = _check_tts_trample(key, it["panel"], el, spoken, e_id)
             if viol:
                 anomalies.append(viol)
+
+    for corr in _correlate_keypress_latencies(ordered):
+        if corr["rule"] == "UI_LATENCY_SPIKE":
+            anomalies.append(corr)
 
     return {"status": "ANOMALY_DETECTED" if anomalies else "CLEAN", "clean": len(anomalies) == 0, "total_violations": len(anomalies), "violations": anomalies}
 
@@ -199,6 +234,8 @@ def evaluate_perf_profile(
                 "event_id": e_id,
                 "summary": f"Latência de sincronização de projeto elevada: {details.get('sync_latency_ms')}ms",
             })
+
+    anomalies.extend(_correlate_keypress_latencies(_normalize_events_chronological(events)))
 
     return {
         "status": "ANOMALY_DETECTED" if anomalies else "CLEAN",

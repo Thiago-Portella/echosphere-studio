@@ -2,12 +2,15 @@
 """Serviço dedicado de favoritos locais, adição e remoção de vozes da conta ElevenLabs."""
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Dict
 import httpx
 
 from backend.models.project import ProjectModel
 from backend.services.voice_catalog_policy import can_delete_voice_from_account
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def load_voice_favorites_state(svc: Any) -> None:
@@ -40,8 +43,8 @@ def save_voice_favorites_state(svc: Any) -> None:
                 "added_entries": svc._local_added_voices,
             },
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.warning("Falha ao persistir favoritos de vozes: %s", exc)
 
 
 def clear_local_voice_favorites_for_test(svc: Any) -> None:
@@ -71,16 +74,24 @@ def delete_voice_from_account(
     can_delete = can_delete_voice_from_account(found) if found else True
 
     api_deleted = False
-    if can_delete and svc._api_key and not svc._api_key.startswith("mock_"):
+    if can_delete and svc._api_key and not str(svc._api_key).startswith("mock_"):
         try:
             url = f"{svc.ELEVENLABS_BASE_URL}/voices/{vid}"
-            headers = {"xi-api-key": svc._api_key}
             with httpx.Client(timeout=12.0) as client:
-                resp = client.delete(url, headers=headers)
-                if resp.status_code in (200, 204):
-                    api_deleted = True
-        except Exception:
-            api_deleted = False
+                resp = client.delete(url, headers={"xi-api-key": svc._api_key})
+                if resp.status_code in (200, 204, 404):
+                    api_deleted = resp.status_code in (200, 204)
+                else:
+                    return {
+                        "ok": False, "removed_from_account": False, "api_deleted": False,
+                        "spoken": f"Falha ao remover a voz '{clean_name}' da ElevenLabs (HTTP {resp.status_code}).",
+                    }
+        except Exception as exc:
+            _LOGGER.debug("Falha ao remover voz '%s' da API: %s", vid, exc)
+            return {
+                "ok": False, "removed_from_account": False, "api_deleted": False,
+                "spoken": f"Erro de conexão ao remover a voz '{clean_name}' da ElevenLabs.",
+            }
 
     svc._local_voice_favorites.pop(vid, None)
     svc._local_voice_unfavorited.add(vid)
@@ -214,33 +225,19 @@ def toggle_voice_favorite(
         }
 
     del_res = delete_voice_from_account(
-        svc,
-        project=project,
-        voice_id=vid,
-        voice_name=clean_name,
-        active_panel=active_panel,
+        svc, project=project, voice_id=vid, voice_name=clean_name, active_panel=active_panel
     )
+    if not del_res.get("ok"):
+        return {**del_res, "is_favorited": True, "action": "ERROR"}
     action_code = "REMOVED_FROM_ACCOUNT" if del_res.get("removed_from_account") else "UNFAVORITED"
     svc.telemetry.record_event({
-        "category": "ELEVENLABS_VOICE_FAVORITE_TOGGLED",
-        "source": "BACKEND",
-        "active_panel": active_panel,
-        "cursor_ms": project.cursor_ms if project else 0,
+        "category": "ELEVENLABS_VOICE_FAVORITE_TOGGLED", "source": "BACKEND",
+        "active_panel": active_panel, "cursor_ms": project.cursor_ms if project else 0,
         "summary": del_res.get("spoken", ""),
-        "details": {
-            "voice_id": vid,
-            "voice_name": clean_name,
-            "is_favorited": False,
-            "action": action_code,
-            "tab": tab,
-        },
+        "details": {"voice_id": vid, "voice_name": clean_name, "is_favorited": False, "action": action_code, "tab": tab},
     })
     return {
-        "ok": True,
-        "voice_id": vid,
-        "voice_name": clean_name,
-        "is_favorited": False,
-        "action": action_code,
-        "removed_from_account": bool(del_res.get("removed_from_account")),
+        "ok": True, "voice_id": vid, "voice_name": clean_name, "is_favorited": False,
+        "action": action_code, "removed_from_account": bool(del_res.get("removed_from_account")),
         "spoken": del_res.get("spoken", ""),
     }

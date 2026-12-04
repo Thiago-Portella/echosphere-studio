@@ -32,7 +32,7 @@ def update_master_bus_config(
     ceiling_dbtp: Optional[float] = None, target_lufs: Optional[float] = None, mono_check: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Atualiza ganho, teto True-Peak, alvo LUFS e verificação Mono do canal Master."""
-    record_pro_mutation(project, "Alteração Master Bus", "MASTER_BUS_UPDATE_START", "Preparando Master Bus")
+    record_pro_mutation(project, "Alteração Master Bus", "MASTER_BUS_UPDATE_START", "Preparando Master Bus", save=False)
     st = project.settings
     if gain_db is not None: st.master_gain_db = round(max(-24.0, min(12.0, float(gain_db))), 1)
     if ceiling_dbtp is not None: st.master_ceiling_dbtp = round(max(-6.0, min(-0.1, float(ceiling_dbtp))), 1)
@@ -103,7 +103,7 @@ def auto_level_project_dialogues(
             pending_updates.append((ln, new_gain))
     adjusted = len(pending_updates)
     if adjusted:
-        record_pro_mutation(project, "Auto-Level Dramático", "AUTO_LEVEL_START", f"Nivelando {adjusted} falas")
+        record_pro_mutation(project, "Auto-Level Dramático", "AUTO_LEVEL_START", f"Nivelando {adjusted} falas", save=False)
         for ln, new_gain in pending_updates:
             ln.gain_db = new_gain
             for trk in ln.voice_tracks:
@@ -175,7 +175,7 @@ def adjust_contextual_word_or_line_timing(
     if applied_ms == 0:
         limit_msg = "Limite mínimo de pausa entre palavras atingido."
         return {"ok": True, "applied_ms": 0, "hit_limit": True, "limit_spoken": limit_msg, "spoken": limit_msg}
-    record_pro_mutation(project, "Micro-pausa entre palavras", "INTRA_WORD_PAUSE_START", f"Fala {ln.id}")
+    record_pro_mutation(project, "Micro-pausa entre palavras", "INTRA_WORD_PAUSE_START", f"Fala {ln.id}", save=False)
     dest = Path(audio_engine.base_dir) / "assets" / "audio" / f"take_{ln.id}_wpause_{int(time.time() * 1000)}.wav"
     dest.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(dest), merged, int(audio_engine.sr))
@@ -213,7 +213,7 @@ def comp_selected_words_from_take(
     if p_audio is None or d_audio is None:
         return {"ok": False, "spoken": "Falha ao carregar takes do disco."}
 
-    record_pro_mutation(project, "Comping de trecho", "WORD_COMPING_START", f"Fala {ln.id}")
+    record_pro_mutation(project, "Comping de trecho", "WORD_COMPING_START", f"Fala {ln.id}", save=False)
     a = next((i for i, w in enumerate(ln.words) if w.id == start_word_id), 0)
     b = next((i for i, w in enumerate(ln.words) if w.id == end_word_id), a)
     merged, new_words = comp_word_range_between_takes(p_audio, ln.words, d_audio, donor.words or ln.words, ln.start_ms, min(a, b), max(a, b), int(audio_engine.sr))
@@ -225,6 +225,7 @@ def comp_selected_words_from_take(
     ln.audio_path, ln.cache_hash, ln.words = str(dest), None, new_words
     ln.end_ms = ln.start_ms + int(round((merged.shape[0] / float(audio_engine.sr)) * 1000.0))
     primary.audio_file_path, primary.cache_hash, primary.words = str(dest), None, [w.model_copy() for w in new_words]
+    primary.duration_ms = max(50, ln.end_ms - ln.start_ms)
     _shift_subsequent_lines(project, ln.id, ln.end_ms - old_end)
     audio_engine.invalidate_mix_cache()
     spoken = f"Comping aplicado com trecho de '{donor.label}'."

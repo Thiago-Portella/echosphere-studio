@@ -190,8 +190,11 @@ class TestRestEditorComments:
         assert ln.text == original_text
         assert all("//" not in w.text for w in ln.words)
 
-        # 2. Texto sem `//` preserva as notas existentes (ex.: troca de personagem)
-        r2 = client.post("/api/script/update-line", json={"line_id": line.id, "text": original_text}).json()
+        # 2. Troca de personagem sem alterar texto (`text=None`) preserva as notas existentes
+        new_speaker = "MARIA" if line.speaker != "MARIA" else "JOAO"
+        r2 = client.post("/api/script/update-line", json={"line_id": line.id, "speaker": new_speaker}).json()
+        assert r2["ok"] is True
+        assert r2["speaker"] == new_speaker
         assert r2["editor_notes"] == ["enfatizar a última palavra"]
 
         # 3. Apenas `//` vazio remove as notas mantendo o texto falado intacto

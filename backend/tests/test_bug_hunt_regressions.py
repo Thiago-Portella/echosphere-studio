@@ -203,6 +203,7 @@ def test_telemetry_retention_protects_bug_markers_and_pinned_even_if_ephemeral(t
                 sessions = {r[0] for r in c.execute("SELECT session_id FROM telemetry_sessions").fetchall()}
         assert "s_eph_bug" in sessions and "s_eph_pin" in sessions
     finally:
+        store.close()
         import gc
         gc.collect()
         for suf in ("", "-wal", "-shm"):

@@ -162,6 +162,11 @@ class AgentTelemetryService:
     def close(self) -> None: self.sqlite_store.close(self.session_id)
     def update_snapshot(self, snapshot: Dict[str, Any]) -> None: self._last_Snapshot = snapshot
 
+    def record_perf_sample(self, operation: str, tick_ms: float, max_tick_ms: float = 0.0, active_voices: int = 0) -> None:
+        if not self.enabled: return
+        try: self.sqlite_store.insert_perf_sample(self.session_id, {"sim_tick": int(time.time() * 1000) & 0x7FFFFFFF, "tick_ms": float(tick_ms), "max_tick_ms": float(max_tick_ms or tick_ms), "active_voices": int(active_voices), "active_reverb": str(operation or "OP")})
+        except Exception as exc: _LOGGER.debug("Falha ao gravar perf sample (%s): %s", operation, exc)
+
     def get_agent_summary(self) -> Dict[str, Any]:
         spoken = [{"timestamp_ms": e.timestamp_ms, "key_before": e.key_combo, "nvda_text": txt, "panel": e.active_panel} for e in self.events if e.category == "SCREEN_READER_OUTPUT" for txt in (extract_event_spoken_text(e),) if txt]
         eleven_evts = [e.model_dump() for e in self.events if e.category.startswith("ELEVENLABS_")]
@@ -179,8 +184,8 @@ class AgentTelemetryService:
 
     def get_session_log_text(self, session_id: Optional[str] = None) -> str:
         s_id = session_id or self.session_id
-        if not self.sqlite_store.db_path.exists():
-            return ""
+        self.sqlite_store.flush()
+        if not self.sqlite_store.db_path.exists(): return ""
         with closing(sqlite3.connect(str(self.sqlite_store.db_path), timeout=5.0)) as conn:
             rows = conn.execute("SELECT payload FROM telemetry_events WHERE session_id = ? ORDER BY seq ASC", (s_id,)).fetchall()
         lines = [r[0] for r in rows if r and r[0]]

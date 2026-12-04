@@ -155,7 +155,8 @@ def splice_intra_line_word_pause(
         merged = np.vstack([left[:-cf], cross, right[cf:]]).astype(np.float32)
     else:
         merged = np.vstack([left, right]).astype(np.float32)
-    removed_ms = int(round(((s1 - s0 - (cf if cf > 2 else 0)) / float(sr)) * 1000.0))
+    removed_samples = max(0, int(clean.shape[0] - merged.shape[0]))
+    removed_ms = int(round((removed_samples / float(sr)) * 1000.0))
     for i in range(target_word_idx, len(updated)):
         updated[i].start_ms = max(w_prev.end_ms + 10, updated[i].start_ms - removed_ms)
         updated[i].end_ms = max(updated[i].start_ms + 30, updated[i].end_ms - removed_ms)

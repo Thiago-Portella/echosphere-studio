@@ -62,39 +62,37 @@ def resolve_event_keyframes_ms(
 
 
 def _build_param_curve(
-    n_samples: int,
-    sr: int,
-    base_val: float,
-    keyframes: List[Dict[str, Any]],
-    key: str,
-    end_val: Optional[float] = None,
+    n_samples: int, sr: int, base_val: float, keyframes: List[Dict[str, Any]], key: str,
+    end_val: Optional[float] = None, slice_offset_samples: int = 0, total_event_samples: Optional[int] = None,
 ) -> np.ndarray:
-    if end_val is not None and abs(end_val - base_val) > 1e-4:
-        curve_arr = np.linspace(float(base_val), float(end_val), n_samples, dtype=np.float32)
+    offset = max(0, int(slice_offset_samples))
+    total_n = max(offset + n_samples, int(total_event_samples)) if total_event_samples is not None else (offset + n_samples)
+    has_slope = end_val is not None and abs(end_val - base_val) > 1e-4 and total_n > 1
+    if has_slope:
+        idx_arr = np.arange(offset, offset + n_samples, dtype=np.float32)
+        curve_arr = (float(base_val) + (float(end_val) - float(base_val)) * (idx_arr / float(total_n - 1))).astype(np.float32)
     else:
         curve_arr = np.full(n_samples, float(base_val), dtype=np.float32)
-
     pts = [kf for kf in keyframes if kf.get(key) is not None]
     if not pts:
         return curve_arr
-
-    prev_val = float(base_val)
+    win_start, win_end, prev_val, prev_end_global = offset, offset + n_samples, float(base_val), 0
     for idx, kf in enumerate(pts):
         target = float(kf[key])
-        s_idx = max(0, min(n_samples - 1, int(sr * (kf["rel_ms"] / 1000.0))))
+        s_global = max(0, int(sr * (kf["rel_ms"] / 1000.0)))
         r_len = max(1, int(sr * (kf["ramp_ms"] / 1000.0)))
-        e_idx = min(n_samples, s_idx + r_len)
-        next_start = n_samples
-        if idx + 1 < len(pts):
-            next_start = max(e_idx, min(n_samples, int(sr * (pts[idx + 1]["rel_ms"] / 1000.0))))
-        if e_idx > s_idx:
-            t_lin = np.linspace(0.0, 1.0, e_idx - s_idx, dtype=np.float32)
-            shaped = _shape_curve(t_lin, kf["curve"])
-            start_v = float(curve_arr[s_idx]) if s_idx > 0 else prev_val
-            curve_arr[s_idx:e_idx] = start_v + (target - start_v) * shaped
-        if next_start > e_idx:
-            curve_arr[e_idx:next_start] = target
-        prev_val = target
+        e_global = s_global + r_len
+        next_start_global = max(e_global, int(sr * (pts[idx + 1]["rel_ms"] / 1000.0))) if idx + 1 < len(pts) else total_n
+        base_at_s = (float(base_val) + (float(end_val) - float(base_val)) * max(0.0, min(1.0, float(s_global) / float(total_n - 1)))) if has_slope else float(base_val)
+        start_v = prev_val if (idx > 0 and s_global >= prev_end_global) else base_at_s
+        ov_s, ov_e = max(win_start, s_global), min(win_end, e_global)
+        if ov_e > ov_s:
+            t_lin = ((np.arange(ov_s, ov_e, dtype=np.float32) - float(s_global)) / float(r_len - 1)) if r_len > 1 else np.ones(ov_e - ov_s, dtype=np.float32)
+            curve_arr[ov_s - win_start : ov_e - win_start] = start_v + (target - start_v) * _shape_curve(t_lin, kf["curve"])
+        hold_s, hold_e = max(win_start, e_global), min(win_end, next_start_global)
+        if hold_e > hold_s:
+            curve_arr[hold_s - win_start : hold_e - win_start] = target
+        prev_val, prev_end_global = target, e_global
     return curve_arr
 
 
@@ -189,44 +187,29 @@ def _apply_variable_biquad_filter(
 
 
 def apply_elastic_automation_to_signal(
-    audio: np.ndarray,
-    sr: int,
-    base_gain_db: float,
-    base_pan: float,
-    pan_end: Optional[float],
-    keyframes_resolved: List[Dict[str, Any]],
+    audio: np.ndarray, sr: int, base_gain_db: float, base_pan: float, pan_end: Optional[float],
+    keyframes_resolved: List[Dict[str, Any]], slice_offset_samples: int = 0, total_event_samples: Optional[int] = None,
 ) -> np.ndarray:
     """Aplica automação contínua de ganho, pan (-3 dB centro) e filtragem LPF/HPF ancorada."""
     if audio is None or np.asarray(audio).size == 0 or not keyframes_resolved:
         return audio if audio is not None else np.zeros((0, 2), dtype=np.float32)
-
     stereo, _, _ = coerce_stereo_f32(audio)
     n = stereo.shape[0]
     if n == 0:
         return stereo
     sr_safe = max(8000, int(sr if sr else 44100))
-    gain_db_curve = _build_param_curve(n, sr_safe, float(base_gain_db), keyframes_resolved, "target_gain_db")
-    pan_curve = _build_param_curve(n, sr_safe, float(base_pan), keyframes_resolved, "target_pan", end_val=pan_end)
-
-    has_lp = any(kf.get("lowpass_hz") is not None for kf in keyframes_resolved)
-    has_hp = any(kf.get("highpass_hz") is not None for kf in keyframes_resolved)
-    lp_curve = _build_param_curve(n, sr_safe, 20000.0, keyframes_resolved, "lowpass_hz") if has_lp else None
-    hp_curve = _build_param_curve(n, sr_safe, 20.0, keyframes_resolved, "highpass_hz") if has_hp else None
-
+    kw = {"slice_offset_samples": slice_offset_samples, "total_event_samples": total_event_samples}
+    gain_db_curve = _build_param_curve(n, sr_safe, float(base_gain_db), keyframes_resolved, "target_gain_db", **kw)
+    pan_curve = _build_param_curve(n, sr_safe, float(base_pan), keyframes_resolved, "target_pan", end_val=pan_end, **kw)
+    lp_curve = _build_param_curve(n, sr_safe, 20000.0, keyframes_resolved, "lowpass_hz", **kw) if any(kf.get("lowpass_hz") is not None for kf in keyframes_resolved) else None
+    hp_curve = _build_param_curve(n, sr_safe, 20.0, keyframes_resolved, "highpass_hz", **kw) if any(kf.get("highpass_hz") is not None for kf in keyframes_resolved) else None
     proc = _apply_variable_biquad_filter(stereo, sr_safe, lp_curve, hp_curve)
-
-    delta_db = gain_db_curve - float(base_gain_db)
-    gain_lin = np.power(10.0, np.clip(delta_db, -60.0, 24.0) / 20.0).astype(np.float32)
-    has_pan_kf = any(kf.get("target_pan") is not None for kf in keyframes_resolved)
-    if has_pan_kf:
-        p = np.clip(pan_curve, -1.0, 1.0)
-        angles = (p + 1.0) * (math.pi / 4.0)
-        w_l = np.cos(angles) * gain_lin
-        w_r = np.sin(angles) * gain_lin
-        out = np.column_stack([proc[:, 0] * w_l, proc[:, 1] * w_r]).astype(np.float32)
+    gain_lin = np.power(10.0, np.clip(gain_db_curve - float(base_gain_db), -60.0, 24.0) / 20.0).astype(np.float32)
+    if any(kf.get("target_pan") is not None for kf in keyframes_resolved):
+        angles = (np.clip(pan_curve, -1.0, 1.0) + 1.0) * (math.pi / 4.0)
+        out = np.column_stack([proc[:, 0] * np.cos(angles) * gain_lin, proc[:, 1] * np.sin(angles) * gain_lin]).astype(np.float32)
     else:
         out = (proc * gain_lin[:, None]).astype(np.float32)
-
     return np.nan_to_num(out, nan=0.0, posinf=0.98, neginf=-0.98).astype(np.float32)
 
 

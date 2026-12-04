@@ -6,6 +6,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import shutil
 from typing import Any, Dict, List, Optional
 import zipfile
@@ -14,13 +15,13 @@ from backend.models.project import PluginInstance, ProjectModel, StemBusConfig, 
 from backend.storage.project_serializer import slugify_project_title
 
 
-def record_pro_mutation(project: ProjectModel, undo_label: Optional[str], action_name: str, summary: str, payload: Optional[Dict[str, Any]] = None) -> None:
+def record_pro_mutation(project: ProjectModel, undo_label: Optional[str], action_name: str, summary: str, payload: Optional[Dict[str, Any]] = None, save: bool = True) -> None:
     """Registra histórico de desfazer, salva projeto ativo e emite telemetria na caixa-preta."""
     try:
         from backend.main import state as app_state
         if getattr(app_state, "project", None) is project:
             if undo_label: app_state.push_undo(undo_label)
-            app_state.auto_save()
+            if save: app_state.auto_save()
         tel = getattr(app_state, "telemetry", None)
         if tel is not None:
             tel.record_event({"category": "STATE_MUTATION", "source": "BACKEND", "summary": f"[{action_name}] {summary}", "details": payload or {}})
@@ -53,14 +54,16 @@ def toggle_ab_comparison_impl(project: ProjectModel, audio_engine: Any, scope_ke
         project.master_fx_chain = [PluginInstance.model_validate(deepcopy(x)) for x in (snap.get("master_fx_chain") or [])]
 
     cur_slot = "B" if entry.get("active") == "B" else "A"
+    target_slot = "B" if action == "SAVE_B" else ("B" if cur_slot == "A" else "A")
+    # Captura snapshot de Undo ANTES da mutação para que Ctrl+Z restaure o estado anterior à alternância A/B.
+    record_pro_mutation(project, f"Comparação A/B ({scope_key}) → Slot {target_slot}", "AB_COMPARISON_PREPARE", f"Preparando A/B ({scope_key})", {"scope": scope_key}, save=False)
     entry[cur_slot] = _capture()
     if action == "SAVE_B":
         entry["B"], entry["active"] = _capture(), "B"
     else:
-        next_slot = "B" if cur_slot == "A" else "A"
-        if entry.get(next_slot) is None: entry[next_slot] = deepcopy(entry[cur_slot])
-        _apply(entry[next_slot])
-        entry["active"] = next_slot
+        if entry.get(target_slot) is None: entry[target_slot] = deepcopy(entry[cur_slot])
+        _apply(entry[target_slot])
+        entry["active"] = target_slot
     slots[scope_key] = entry
     project.settings.ab_slots = slots
     audio_engine.invalidate_mix_cache()
@@ -71,26 +74,35 @@ def toggle_ab_comparison_impl(project: ProjectModel, audio_engine: Any, scope_ke
 
 def handle_lexicon_or_preroll_command(project: ProjectModel, audio_engine: Any, cmd: str, low: str, app_state: Any = None) -> Optional[Dict[str, Any]]:
     """Processa comandos de barra '/pronuncia' e '/preroll' mantendo estado e cache sincronizados."""
+    def _push_and_commit(undo_lbl: str, action: str, summary: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        if app_state is not None and hasattr(app_state, "auto_save"):
+            app_state.auto_save()
+            record_pro_mutation(project, None, action, summary, payload, save=False)
+        else:
+            record_pro_mutation(project, None, action, summary, payload, save=True)
+
+    def _begin_undo(undo_lbl: str, action: str, summary: str) -> None:
+        if app_state is not None and hasattr(app_state, "push_undo"): app_state.push_undo(undo_lbl)
+        else: record_pro_mutation(project, undo_lbl, action, summary, save=False)
+
     if low.startswith("pronuncia ") and "=" in cmd:
         term, repl = cmd.split(" ", 1)[1].split("=", 1)
         t_clean, r_clean = term.strip(), repl.strip()
+        _begin_undo(f"Pronúncia '{t_clean}'='{r_clean}'", "LEXICON_UPDATE_START", f"Preparando pronúncia '{t_clean}'")
         lex = dict(project.settings.pronunciation_lexicon or {})
         lex[t_clean] = r_clean
         project.settings.pronunciation_lexicon = lex
         audio_engine.invalidate_mix_cache()
-        if app_state is not None and hasattr(app_state, "auto_save"): app_state.auto_save()
-        record_pro_mutation(project, None, "LEXICON_UPDATED", f"Pronúncia '{t_clean}'='{r_clean}'")
+        _push_and_commit(f"Pronúncia '{t_clean}'='{r_clean}'", "LEXICON_UPDATED", f"Pronúncia '{t_clean}'='{r_clean}'")
         return {"ok": True, "action": "LEXICON_UPDATED", "spoken": f"Pronúncia cadastrada: '{t_clean}' soará como '{r_clean}'."}
     if low.startswith(("preroll ", "pre-roll ", "pre roll ")):
-        import re
         m = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*(ms|s)?", low)
         if not m: return None
         val = float(m.group(1).replace(",", "."))
-        ms = int(round(val if m.group(2) == "ms" or (m.group(2) is None and val >= 20.0) else val * 1000.0))
-        clamped = max(0, min(5000, ms))
+        clamped = max(0, min(5000, int(round(val if m.group(2) == "ms" or (m.group(2) is None and val >= 20.0) else val * 1000.0))))
+        _begin_undo(f"Pré-roll contínuo ({clamped} ms)", "PREROLL_UPDATE_START", f"Preparando pré-roll {clamped} ms")
         project.settings.continuous_preroll_ms = clamped
-        if app_state is not None and hasattr(app_state, "auto_save"): app_state.auto_save()
-        record_pro_mutation(project, None, "PREROLL_UPDATED", f"Pré-roll {clamped} ms", {"continuous_preroll_ms": clamped})
+        _push_and_commit(f"Pré-roll contínuo ({clamped} ms)", "PREROLL_UPDATED", f"Pré-roll {clamped} ms", {"continuous_preroll_ms": clamped})
         return {"ok": True, "action": "PREROLL_UPDATED", "continuous_preroll_ms": clamped, "spoken": f"Pré-roll contínuo ajustado para {clamped} ms ({clamped / 1000.0:.1f}s)."}
     return None
 
@@ -101,51 +113,37 @@ def import_cast_bible_from_project(target_project: ProjectModel, source_project:
     for key, member in (source_project.voice_cast or {}).items():
         target_project.voice_cast[key] = deepcopy(member)
         copied_cast += 1
-
     src_lex = dict(getattr(source_project.settings, "pronunciation_lexicon", None) or {})
     cur_lex = dict(getattr(target_project.settings, "pronunciation_lexicon", None) or {})
     cur_lex.update(src_lex)
     target_project.settings.pronunciation_lexicon = cur_lex
-
     for layer, bus in (source_project.stems or {}).items():
-        if layer in target_project.stems:
-            target_project.stems[layer] = deepcopy(bus)
-    if source_project.master_fx_chain:
-        target_project.master_fx_chain = deepcopy(source_project.master_fx_chain)
-
-    spoken = (
-        f"Bíblia de Elenco importada de '{source_project.title}': "
-        f"{copied_cast} voz(es) e {len(src_lex)} termo(s) fonético(s)."
-    )
+        if layer in target_project.stems: target_project.stems[layer] = deepcopy(bus)
+    if source_project.master_fx_chain: target_project.master_fx_chain = deepcopy(source_project.master_fx_chain)
+    spoken = f"Bíblia de Elenco importada de '{source_project.title}': {copied_cast} voz(es) e {len(src_lex)} termo(s) fonético(s)."
     return {"ok": True, "cast_count": copied_cast, "lexicon_count": len(src_lex), "spoken": spoken}
 
 
 def export_portable_echopack(project: ProjectModel, base_dir: Path, output_zip_path: Path) -> Dict[str, Any]:
     """Empacota manifesto JSON do projeto e todas as mídias referenciadas em arquivo .echopack."""
-    base = Path(base_dir).resolve()
-    out_zip = Path(output_zip_path).resolve()
+    base, out_zip = Path(base_dir).resolve(), Path(output_zip_path).resolve()
     out_zip.parent.mkdir(parents=True, exist_ok=True)
-    cloned = deepcopy(project)
-    packed_files: Dict[str, str] = {}
+    cloned, packed_files = deepcopy(project), {}
 
     def _stage_path(raw: str | None, prefix: str) -> str | None:
-        if not raw:
-            return raw
+        if not raw: return raw
         p = Path(raw)
         src = p if p.is_absolute() else (base / p)
-        if not src.exists():
-            return raw
+        if not src.exists(): return raw
         src_key = str(src.resolve())
-        if src_key in packed_files:
-            return packed_files[src_key]
+        if src_key in packed_files: return packed_files[src_key]
         rel = f"media/{prefix}_{len(packed_files)}_{src.name}"
         packed_files[src_key] = rel
         return rel
 
     for act in cloned.acts:
         for sc in act.scenes:
-            if sc.custom_ir_path:
-                sc.custom_ir_path = _stage_path(sc.custom_ir_path, "ir")
+            if sc.custom_ir_path: sc.custom_ir_path = _stage_path(sc.custom_ir_path, "ir")
             for ln in sc.lines:
                 ln.audio_path = _stage_path(ln.audio_path, "voice")
                 for trk in ln.voice_tracks:
@@ -159,7 +157,6 @@ def export_portable_echopack(project: ProjectModel, base_dir: Path, output_zip_p
         zf.writestr("project.echo.json", json.dumps(cloned.model_dump(), ensure_ascii=False, indent=2))
         for src_abs, arc_rel in packed_files.items():
             zf.write(src_abs, arcname=arc_rel)
-
     spoken = f"Pacote portátil '{out_zip.name}' criado com {len(packed_files)} arquivo(s) de mídia."
     return {"ok": True, "path": str(out_zip), "media_count": len(packed_files), "spoken": spoken}
 
@@ -177,20 +174,25 @@ def import_portable_echopack(zip_path: Path, base_dir: Path, project_service: An
         manifest = json.loads(zf.read("project.echo.json").decode("utf-8"))
         proj = ProjectModel.model_validate(manifest)
 
+        # Sanitiza proj.id ANTES de checar colisão contra existing_ids para evitar sobrescrita pós-sanitização.
+        safe_proj_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(proj.id or "pack")).strip("_") or "pack"
+        proj.id = safe_proj_id
         repo = getattr(project_service, "project_repo", None)
         target_slug: Optional[str] = None
         if repo is not None:
             existing_ids = {str(r["id"]) for r in repo.list_projects_metadata()}
             target_slug = repo.allocate_unique_slug(proj.title or proj.id)
             if proj.id in existing_ids or proj.id == "proj-echosphere-demo":
-                base_id = f"proj-{target_slug}"
+                base_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"proj-{target_slug}").strip("_") or "pack"
                 cand_id, idx = base_id, 2
                 while cand_id in existing_ids or cand_id == "proj-echosphere-demo":
                     cand_id, idx = f"{base_id}-{idx}", idx + 1
-                proj.id = cand_id
+                proj.id = safe_proj_id = cand_id
                 target_slug = repo.allocate_unique_slug(proj.title or proj.id, exclude_project_id=proj.id)
-
-        media_dir = base / "projects" / f"pack_{proj.id}_media"
+        projects_root = (base / "projects").resolve()
+        media_dir = (projects_root / f"pack_{safe_proj_id}_media").resolve()
+        if not media_dir.is_relative_to(projects_root):
+            return {"ok": False, "spoken": "Identificador de projeto inválido no pacote .echopack."}
         media_dir.mkdir(parents=True, exist_ok=True)
         extracted_map: Dict[str, str] = {}
         used_targets: set[str] = set()

@@ -247,8 +247,9 @@ def test_purge_orphan_takes_moves_to_trash_protects_custom_ir_and_aborts_on_sqli
         finally:
             sqlite3.connect = orig_connect  # type: ignore[assignment]
         assert res_spy["ok"] is True
-        assert str(captured_connect.get("database", "")).endswith("?mode=ro")
-        assert str(captured_connect.get("database", "")).startswith("file:")
+        db_uri = str(captured_connect.get("database", ""))
+        assert db_uri.endswith("?mode=ro&immutable=1")
+        assert db_uri.startswith("file:")
         assert captured_connect.get("uri") is True
         assert captured_connect.get("timeout") == 5.0
     finally:
@@ -432,7 +433,9 @@ def test_hydrate_project_from_cache_protects_takes_and_matches_bracket_tags(tmp_
     assert lines["l-raw-comment"].text == "[sad] Olá mundo // nota inline nao separada"
 
 
-def test_echopack_basename_collision_and_trash_name_collision(tmp_path: Path) -> None:
+def test_echopack_basename_collision_and_trash_name_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Extração .echopack não sobrescreve basenames colidentes e lixeira desambigua nomes iguais."""
     import zipfile
 
@@ -473,10 +476,11 @@ def test_echopack_basename_collision_and_trash_name_collision(tmp_path: Path) ->
         assert (base_zip / p1).read_bytes() == b"AUDIO_CONTEUDO_1"
         assert (base_zip / p2).read_bytes() == b"AUDIO_CONTEUDO_2"
 
-        # Colisão de arquivo na lixeira _trash_orphans/<ts>/ não sobrescreve o anterior
+        # Congela time.strftime para impedir falha intermitente na virada de segundo
         import time
 
-        ts_fixed = time.strftime("%Y%m%d_%H%M%S")
+        ts_fixed = "20261126_120000"
+        monkeypatch.setattr(time, "strftime", lambda *_args, **_kwargs: ts_fixed)
         existing_trash = base_zip / "assets" / "audio" / "_trash_orphans" / ts_fixed
         existing_trash.mkdir(parents=True, exist_ok=True)
         (existing_trash / "take_colide.wav").write_bytes(b"ANTIGO_NO_LIXO")

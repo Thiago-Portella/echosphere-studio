@@ -35,11 +35,12 @@ class AddSfxFileDialog(wx.Dialog):
         self.word_id = word_id or getattr(state.project, "selected_word_id", None)
         self.origin_control, self.origin_element_id = origin_control, origin_element_id
         self.anchored_event: Optional[Dict[str, Any]] = None
+        self._last_auto_name: str = ""
         self.builtin_items: List[Dict[str, Any]] = state.sfx_librarian.list_builtin_stems(limit=60)
         self._build_ui()
         if initial_file_path:
             self.txt_path.SetValue(str(initial_file_path))
-            self.txt_name.SetValue(Path(str(initial_file_path)).stem)
+            self._set_auto_name(Path(str(initial_file_path)).stem)
             self._apply_suggested_layer(str(initial_file_path))
         self._bind_events()
         self.CentreOnParent()
@@ -156,8 +157,14 @@ class AddSfxFileDialog(wx.Dialog):
                 self._on_audition(); return
         event.Skip()
 
-    def _apply_suggested_layer(self, file_path: str) -> None:
-        low, dur_s = str(file_path or "").lower(), 0.0
+    def _set_auto_name(self, candidate: str) -> None:
+        cur = self.txt_name.GetValue().strip()
+        if not cur or cur == self._last_auto_name:
+            self.txt_name.SetValue(candidate)
+            self._last_auto_name = candidate
+
+    def _apply_suggested_layer(self, file_path: str, hint: str = "") -> None:
+        low, dur_s = f"{file_path or ''} {hint or ''}".lower(), 0.0
         try:
             dur_s = float(state.sfx_librarian.inspect_audio_file(file_path).get("duration_ms", 0) or 0) / 1000.0
         except Exception as exc:
@@ -175,8 +182,7 @@ class AddSfxFileDialog(wx.Dialog):
                 picked = fd.GetPath()
                 self.txt_path.SetValue(picked)
                 self.choice_builtin.SetSelection(0)
-                if not self.txt_name.GetValue().strip():
-                    self.txt_name.SetValue(Path(picked).stem)
+                self._set_auto_name(Path(picked).stem)
                 self._apply_suggested_layer(picked)
                 self.ctrl.announce(f"Arquivo selecionado: {Path(picked).name}.", assertive=True)
         schedule_safe_focus(self.txt_path)
@@ -186,8 +192,8 @@ class AddSfxFileDialog(wx.Dialog):
         if idx > 0 and (idx - 1) < len(self.builtin_items):
             item = self.builtin_items[idx - 1]
             self.txt_path.SetValue(item["file_path"])
-            if not self.txt_name.GetValue().strip():
-                self.txt_name.SetValue(item["name"])
+            self._set_auto_name(item["name"])
+            self._apply_suggested_layer(item["file_path"], hint=f"{item.get('name', '')} {item.get('category', '')}")
 
     def _current_request_kwargs(self) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         raw_path, idx = self.txt_path.GetValue().strip(), self.choice_builtin.GetSelection()

@@ -19,22 +19,17 @@ from backend.models.project import AnchoredEvent, DialogueLine, ProjectModel, Sc
 
 def ensure_stereo_f32(audio: Optional[np.ndarray]) -> np.ndarray:
     """Converte sinal 1D, (N, 1) ou multi-canal para matriz estéreo `(N, 2)` float32 finita."""
-    if audio is None or audio.size == 0:
-        return np.zeros((0, 2), dtype=np.float32)
+    if audio is None or audio.size == 0: return np.zeros((0, 2), dtype=np.float32)
     clean = np.nan_to_num(np.asarray(audio, dtype=np.float32), copy=False, nan=0.0, posinf=0.98, neginf=-0.98)
-    if clean.ndim == 1:
-        return np.ascontiguousarray(np.column_stack([clean, clean]), dtype=np.float32)
-    if clean.shape[1] == 1:
-        return np.ascontiguousarray(np.column_stack([clean[:, 0], clean[:, 0]]), dtype=np.float32)
+    if clean.ndim == 1: return np.ascontiguousarray(np.column_stack([clean, clean]), dtype=np.float32)
+    if clean.shape[1] == 1: return np.ascontiguousarray(np.column_stack([clean[:, 0], clean[:, 0]]), dtype=np.float32)
     return np.ascontiguousarray(clean[:, :2], dtype=np.float32)
 
 
 def compute_stem_pan_weights(gain_db: float, pan: float) -> np.ndarray:
     """Calcula pesos L/R igual-potência sem boost positivo nas bordas ou salto em pan=0."""
-    gain_lin = 10.0 ** (float(gain_db) / 20.0)
-    p = max(-1.0, min(1.0, float(pan)))
-    if abs(p) <= 1e-4:
-        return np.array([gain_lin, gain_lin], dtype=np.float32)
+    gain_lin, p = 10.0 ** (float(gain_db) / 20.0), max(-1.0, min(1.0, float(pan)))
+    if abs(p) <= 1e-4: return np.array([gain_lin, gain_lin], dtype=np.float32)
     ang = (p + 1.0) * (math.pi / 4.0)
     return np.array([math.cos(ang) * gain_lin, math.sin(ang) * gain_lin], dtype=np.float32)
 
@@ -109,7 +104,14 @@ def render_scene_event_audio(
     if getattr(evt, "fx_chain", None):
         res_ev = engine.vst_host.process_chain_with_auto_gain(e_sig, evt.fx_chain)
         e_sig = res_ev[0] if isinstance(res_ev, tuple) else res_ev
-    e_sig = engine.painter.apply_spatial_preset(e_sig, evt.spatial_preset, evt.pan, evt.gain_db, pan_end=getattr(evt, "pan_end", None))
+    has_pan_kf = any(
+        (kf.get("target_pan") if isinstance(kf, dict) else getattr(kf, "target_pan", None)) is not None
+        for kf in (getattr(evt, "automation_keyframes", None) or [])
+    )
+    e_sig = engine.painter.apply_spatial_preset(
+        e_sig, evt.spatial_preset, 0.0 if has_pan_kf else evt.pan, evt.gain_db,
+        pan_end=None if has_pan_kf else getattr(evt, "pan_end", None), skip_pan=has_pan_kf,
+    )
     e_sig = engine._apply_event_elastic_automation(project, evt, e_sig, ev_start_ms, ev_end_ms)
     scene_xfade_ms = int(getattr(scene, "crossfade_ms", 1200) or 0) if scene is not None else 0
     is_bridge = bool(getattr(scene, "music_bridge", False)) if scene is not None else False
@@ -218,11 +220,11 @@ def render_single_scene_buses(engine: Any, project: ProjectModel, scene: Scene, 
         send_seg = sc_rev_send[loc_v_start:loc_v_end]
         peak_send = float(np.max(np.abs(send_seg)))
         if peak_send > 1e-7:
-            c_ir = engine._load_wav_cached(getattr(scene, "custom_ir_path", None) or "") if getattr(scene, "custom_ir_path", None) else build_synthetic_scene_ir(scene.environment_preset, engine.sr)
+            c_ir = engine._load_wav_cached(scene.custom_ir_path) if getattr(scene, "custom_ir_path", None) else None
+            c_ir = build_synthetic_scene_ir(scene.environment_preset, engine.sr) if c_ir is None else c_ir
             scale_k = max(1.0, peak_send * 8.0)
             conv_res = apply_scene_ir_convolution(send_seg / scale_k, c_ir, 1.0, sample_rate=engine.sr, tail_samples=max(0, int(engine.sr * (spill_ms / 1000.0))))
-            wet_only = conv_res.copy()
-            n_in = min(conv_res.shape[0], send_seg.shape[0])
+            wet_only, n_in = conv_res.copy(), min(conv_res.shape[0], send_seg.shape[0])
             wet_only[:n_in] -= send_seg[:n_in] / scale_k
             put_len = min(sc_len - loc_v_start, wet_only.shape[0])
             if put_len > 0:

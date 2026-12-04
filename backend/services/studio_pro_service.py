@@ -134,8 +134,13 @@ def preview_automation_ramp(project: ProjectModel, audio_engine: Any, event_id: 
     win_start_ms, win_end_ms = build_automation_ramp_preview_window(ev_start_ms, target["abs_ms"] if target else ev_start_ms, target["ramp_ms"] if target else 1000)
     voice_bus, bg_bus, _ = audio_engine.render_full_mix(project)
     mix = voice_bus + bg_bus
-    s0 = max(0, min(mix.shape[0], int(audio_engine.sr * (win_start_ms / 1000.0))))
-    s1 = max(s0 + 64, min(mix.shape[0], int(audio_engine.sr * (win_end_ms / 1000.0))))
+    if hasattr(audio_engine, "_apply_project_master_stage"):
+        mix = audio_engine._apply_project_master_stage(project, mix)
+    n_tot = int(mix.shape[0])
+    raw_s0 = max(0, int(audio_engine.sr * (win_start_ms / 1000.0)))
+    raw_s1 = max(raw_s0 + 64, int(audio_engine.sr * (win_end_ms / 1000.0)))
+    s1 = min(n_tot, raw_s1)
+    s0 = min(raw_s0, max(0, s1 - 64))
     buf = mix[s0:s1].copy()
     audio_engine._play_buffer_nonblocking(buf, abs_start_ms=None, loop=False)
     return {"ok": True, "win_start_ms": win_start_ms, "win_end_ms": win_end_ms, "samples": int(buf.shape[0])}
@@ -169,9 +174,10 @@ def cycle_or_set_line_hygiene(
     return {"ok": True, "line_id": ln.id, "hygiene_mode": next_mode, "effective_mode": effective, "spoken": spoken}
 
 
-def update_publication_metadata(project: ProjectModel, payload: Dict[str, Any]) -> Dict[str, Any]:
+def update_publication_metadata(project: ProjectModel, payload: Dict[str, Any], audio_engine: Any = None) -> Dict[str, Any]:
     """Atualiza metadados editoriais e padrão de higiene/capítulos em `project.settings`."""
     st = project.settings
+    old_hygiene = str(getattr(st, "default_hygiene_mode", "SMOOTH") or "SMOOTH").upper()
     if "title" in payload and str(payload["title"]).strip():
         project.title = str(payload["title"]).strip()
     for field_name, key in (("publication_author", "author"), ("publication_director", "director"), ("publication_series", "series"), ("publication_copyright", "copyright"), ("publication_synopsis", "synopsis")):
@@ -186,6 +192,8 @@ def update_publication_metadata(project: ProjectModel, payload: Dict[str, Any]) 
     if "default_hygiene_mode" in payload:
         norm = normalize_hygiene_mode(str(payload["default_hygiene_mode"]))
         st.default_hygiene_mode = "SMOOTH" if norm == "INHERIT" else norm
+        if audio_engine is not None and st.default_hygiene_mode != old_hygiene:
+            audio_engine.invalidate_mix_cache()
     return {"ok": True, "spoken": f"Ficha técnica salva: {project.title} (Série: {st.publication_series or 'Independente'}, Episódio {st.publication_episode})."}
 
 

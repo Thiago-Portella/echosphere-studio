@@ -222,12 +222,10 @@ def test_audio_device_query_drops_remaining_devices_on_parse_error() -> None:
     ]
     with patch("sounddevice.query_devices", return_value=dev_list):
         data = state.audio_engine.query_audio_devices()
-        # Notice: because the try/except wraps the entire loop in audio_engine.py:
-        # device 0 was added, then Bad Device 1 raised ValueError on int("corrupted"),
-        # causing Device 2 to be dropped!
-        # If per-device isolation were implemented, len would be 2 (devices 0 and 2).
-        # Currently len is 1:
-        assert len(data["devices"]) in (1, 2)
+        assert len(data["devices"]) == 2
+        names = [d["name"] for d in data["devices"]]
+        assert names == ["Device 0", "Device 2"]
+        assert "Bad Device 1" not in names
 
 
 def test_split_monitoring_invalid_devices_and_same_device() -> None:

@@ -1,47 +1,18 @@
 # Role: controller
-"""Diálogo da Paleta de Comandos Natural (`/`) em wxPython.
-
-Permite digitar comandos naturais (ex.: `/volume +3db`, `/ambiente taverna`, `/cortar silencio`,
-`/plugin vozes gform`, `/criar voz`, `/comunidade`, `/vozes`) com sugestões filtradas
-em tempo real por `NFKD` e restauração exata do foco de origem ao fechar.
-"""
+"""Diálogo da Paleta de Comandos Natural (`/`) em wxPython."""
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Optional
 import wx
 
 from ui_wx.controller import StudioController
+from ui_wx.dialogs.command_palette_catalog import (
+    COMMAND_SUGGESTIONS,
+    filter_command_suggestions,
+)
+from ui_wx.dialogs.command_palette_executor import execute_palette_command
 from ui_wx.focus_guard import schedule_safe_focus
-from ui_wx.voice_profile import normalize_nfkd
-
-COMMAND_SUGGESTIONS: List[Dict[str, str]] = [
-    {"cmd": "/volume +3db", "desc": "Aumenta em 3 dB o volume do personagem ou seleção atual"},
-    {"cmd": "/volume fala -2db", "desc": "Reduz em 2 dB apenas a fala atual"},
-    {"cmd": "/cortar silencio", "desc": "Atenua respirações e encurta pausas longas acima de 400ms"},
-    {"cmd": "/ambiente taverna de madeira", "desc": "Aplica ambiência contínua de Taverna de Madeira na cena"},
-    {"cmd": "/ambiente chuva -3s", "desc": "Ancora ambiência de chuva iniciando 3s antes da fala (abre espaço com Ripple)"},
-    {"cmd": "/musica suspense -5s sobrepor", "desc": "Ancora música iniciando 5s antes da fala (sobrepondo na fala anterior com Auto-Ducking)"},
-    {"cmd": "/sfx trovao -1.5s", "desc": "Ancora efeito sonoro iniciando 1.5s antes da palavra atual"},
-    {"cmd": "/ambiente floresta aberta", "desc": "Aplica ambiência de Floresta Aberta na cena"},
-    {"cmd": "/espaco esquerda", "desc": "Move o personagem atual para Esquerda Próxima (Teatro)"},
-    {"cmd": "/espaco direita", "desc": "Move o personagem atual para Direita Próxima (Teatro)"},
-    {"cmd": "/espaco centro", "desc": "Move o personagem atual para Centro Próximo (Intimista)"},
-    {"cmd": "/plugin vozes compressor", "desc": "Adiciona Compressor Óptico na camada de Vozes"},
-    {"cmd": "/plugin vozes deesser", "desc": "Adiciona De-Esser Dinâmico na camada de Vozes"},
-    {"cmd": "/plugin vozes eq", "desc": "Adiciona Equalizador Paramétrico na camada de Vozes"},
-    {"cmd": "/ducking ativar", "desc": "Ativa o Auto-Ducking Espectral na camada de Música/Ambiência"},
-    {"cmd": "/criar voz", "desc": "Abre o Voice Design para criar uma nova voz por descrição"},
-    {"cmd": "/comunidade", "desc": "Abre a Biblioteca Pública da Comunidade ElevenLabs"},
-    {"cmd": "/buscar vozes", "desc": "Abre o Catálogo de Vozes da sua conta ElevenLabs"},
-    {"cmd": "/creditos", "desc": "Consulta o saldo de créditos da ElevenLabs e economia de cache"},
-    {"cmd": "/resumo mix", "desc": "Lê o Resumo de Saúde da Mixagem (LUFS, Pico e Mascaramento Vocal)"},
-    {"cmd": "/exportar", "desc": "Abre o diálogo de Exportação e Masterização de Áudio (Ctrl+E)"},
-    {"cmd": "/parar musica", "desc": "Define ponto de saída (fade-out) para a música ativa no cursor da cena"},
-    {"cmd": "/parar ambiente", "desc": "Define ponto de saída (fade-out) para a ambiência ativa no cursor da cena"},
-    {"cmd": "/gerar sfx explosao laser", "desc": "Gera efeito sonoro procedural ou com IA (ElevenLabs SFX)"},
-    {"cmd": "/manual", "desc": "Abre o Manual Interativo e Guia prático 'Como Fazer...' (Shift+F1)"},
-]
 
 
 class CommandPaletteDialog(wx.Dialog):
@@ -137,16 +108,7 @@ class CommandPaletteDialog(wx.Dialog):
             self.suggestions_list.Thaw()
 
     def _on_text_change(self, _event: wx.CommandEvent) -> None:
-        raw = self.cmd_input.GetValue()
-        q = normalize_nfkd(raw.lstrip("/"))
-        if not q:
-            self.filtered = list(COMMAND_SUGGESTIONS)
-        else:
-            self.filtered = [
-                it
-                for it in COMMAND_SUGGESTIONS
-                if q in normalize_nfkd(it["cmd"]) or q in normalize_nfkd(it["desc"])
-            ]
+        self.filtered = filter_command_suggestions(self.cmd_input.GetValue())
         self.selected_idx = 0
         self._populate_suggestions()
 
@@ -185,17 +147,21 @@ class CommandPaletteDialog(wx.Dialog):
     def _on_list_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         if code == wx.WXK_DOWN:
-            self.move_selection(1); return
+            self.move_selection(1)
+            return
         if code == wx.WXK_UP:
-            self.move_selection(-1); return
+            self.move_selection(-1)
+            return
         event.Skip()
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         if code == wx.WXK_DOWN:
-            self.move_selection(1); return
+            self.move_selection(1)
+            return
         if code == wx.WXK_UP:
-            self.move_selection(-1); return
+            self.move_selection(-1)
+            return
         if code == wx.WXK_TAB and not event.ShiftDown():
             focused = wx.Window.FindFocus()
             if event.GetEventObject() is not self.suggestions_list and focused is not self.suggestions_list:
@@ -229,101 +195,7 @@ class CommandPaletteDialog(wx.Dialog):
         if not raw_val:
             self._cancel()
             return
-
-        self.executed_command = raw_val
-        norm_cmd = normalize_nfkd(raw_val.lstrip("/"))
-
-        # Roteamento especial de comandos que abrem abas do Catálogo de Vozes
-        if norm_cmd.startswith("criar voz") or norm_cmd.startswith("voice design"):
-            prompt_part = raw_val.lstrip("/")
-            for prefix in ("criar voz", "voice design"):
-                if prompt_part.lower().startswith(prefix):
-                    prompt_part = prompt_part[len(prefix) :].strip()
-                    break
-            self._finish_close(wx.ID_OK)
-            if self.on_open_voice_hub:
-                self.on_open_voice_hub("DESIGN", prompt_part)
-            return
-
-        if (
-            norm_cmd.startswith("comunidade")
-            or norm_cmd.startswith("biblioteca publica")
-            or norm_cmd.startswith("vozes comunidade")
-        ):
-            q_part = raw_val.lstrip("/")
-            for prefix in ("comunidade", "biblioteca publica", "biblioteca pública", "vozes comunidade"):
-                if q_part.lower().startswith(prefix):
-                    q_part = q_part[len(prefix) :].strip()
-                    break
-            self._finish_close(wx.ID_OK)
-            if self.on_open_voice_hub:
-                self.on_open_voice_hub("COMMUNITY", q_part)
-            return
-
-        if norm_cmd.startswith("buscar vozes") or norm_cmd.startswith("vozes"):
-            q_part = raw_val.lstrip("/")
-            for prefix in ("buscar vozes", "vozes"):
-                if q_part.lower().startswith(prefix):
-                    q_part = q_part[len(prefix) :].strip()
-                    break
-            tab = "COMMUNITY" if "comunidade" in q_part.lower() else "MY_VOICES"
-            clean_q = q_part.replace("comunidade", "").replace("Comunidade", "").strip()
-            self._finish_close(wx.ID_OK)
-            if self.on_open_voice_hub:
-                self.on_open_voice_hub(tab, clean_q)
-            return
-
-        norm_cmd = " ".join(normalize_nfkd(raw_val.lstrip("/")).split())
-        if norm_cmd.startswith(("manual", "guia", "como fazer")):
-            q_part = norm_cmd
-            for prefix in ("como fazer", "manual", "guia"):
-                if q_part == prefix or q_part.startswith(prefix + " "):
-                    q_part = q_part[len(prefix):].strip()
-                    break
-            self._finish_close(wx.ID_OK)
-            parent = self.GetParent() if hasattr(self.GetParent(), "open_user_manual_dialog") else self.GetTopLevelParent()
-            if hasattr(parent, "open_user_manual_dialog"):
-                wx.CallAfter(parent.open_user_manual_dialog, q_part)
-            return
-
-        if norm_cmd.startswith("exportar"):
-            self._finish_close(wx.ID_OK)
-            parent = self.GetParent() if hasattr(self.GetParent(), "open_export_dialog") else self.GetTopLevelParent()
-            if hasattr(parent, "open_export_dialog"):
-                wx.CallAfter(parent.open_export_dialog)
-            return
-
-        if norm_cmd.startswith(("parar musica", "parar ambiente", "ponto de saida")):
-            self._finish_close(wx.ID_OK)
-            parent = self.GetParent() if hasattr(self.GetParent(), "script_panel") else self.GetTopLevelParent()
-            if hasattr(parent, "script_panel"):
-                wx.CallAfter(parent.script_panel.set_exit_anchor_point_at_cursor)
-            return
-
-        if norm_cmd.startswith("gerar sfx") or norm_cmd.startswith("gerar efeito"):
-            prompt_part = raw_val.lstrip("/")
-            for prefix in ("gerar sfx", "gerar efeito"):
-                if prompt_part.lower().startswith(prefix):
-                    prompt_part = prompt_part[len(prefix) :].strip()
-                    break
-            self._finish_close(wx.ID_OK)
-            parent = self.GetParent()
-            def _open_gen_dialog() -> None:
-                from ui_wx.dialogs.generate_sfx_dialog import GenerateSfxDialog
-                dlg = GenerateSfxDialog(
-                    parent=parent,
-                    controller=self.controller,
-                    initial_prompt=prompt_part,
-                    origin_element_id=self.origin_element_id,
-                    origin_control=self.origin_control,
-                )
-                dlg.ShowModal()
-                dlg.Destroy()
-            wx.CallAfter(_open_gen_dialog)
-            return
-
-        self._finish_close(wx.ID_OK)
-        self.controller.execute_natural_command(raw_val)
+        execute_palette_command(self, raw_val)
 
     def _cancel(self) -> None:
         self._finish_close(wx.ID_CANCEL)

@@ -511,11 +511,10 @@ def test_parse_jump_target_bizarre_adversarial_inputs() -> None:
     assert r["mode"] == "time"
     assert r["time_ms"] == 99999000
 
-    # Sufixos com valores negativos -> devem ser limitados a zero ms
-    r = parse_jump_target("-5s")
-    assert r["mode"] == "time"
-    assert r["time_ms"] == 0
-    assert r["seconds"] == 0.0
+    # Sufixos com valores negativos -> devem ser rejeitados como inválidos
+    assert parse_jump_target("-5s") is None
+    assert parse_jump_target("-1:30") is None
+    assert parse_jump_target("1:-30") is None
 
     # 4. Decimais com ponto ou vírgula
     r = parse_jump_target("12.5")
@@ -529,9 +528,8 @@ def test_parse_jump_target_bizarre_adversarial_inputs() -> None:
     r = parse_jump_target("0.0")
     assert r["time_ms"] == 0
 
-    r = parse_jump_target("-10.5")
-    assert r["mode"] == "time"
-    assert r["time_ms"] == 0
+    assert parse_jump_target("-10.5") is None
+    assert parse_jump_target("12,5s")["time_ms"] == 12500
 
     # 5. Ordinais inteiros de fala
     r = parse_jump_target("1")

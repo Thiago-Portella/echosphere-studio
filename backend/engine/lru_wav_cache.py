@@ -32,6 +32,7 @@ class LruWavCache:
         self.target_sr = int(target_sr)
         self.max_bytes = max(64 * 1024, int(max_bytes))
         self._store: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._dur_cache: dict[str, tuple[int, int, int]] = {}
         self._current_bytes: int = 0
         self._lock = threading.RLock()
 
@@ -60,6 +61,16 @@ class LruWavCache:
                 return default
             self._store.move_to_end(key)
             return self._store[key].copy()
+
+    def get_readonly(self, key: str, default: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+        """Retorna visão somente leitura já em RAM sem alocar cópia."""
+        with self._lock:
+            if key not in self._store:
+                return default
+            self._store.move_to_end(key)
+            arr = self._store[key]
+            arr.flags.writeable = False
+            return arr
 
     def __getitem__(self, key: str) -> np.ndarray:
         with self._lock:
@@ -95,6 +106,7 @@ class LruWavCache:
 
     def pop(self, key: str, default: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
         with self._lock:
+            self._dur_cache.pop(key, None)
             if key not in self._store:
                 return default
             val = self._store.pop(key)
@@ -104,7 +116,51 @@ class LruWavCache:
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._dur_cache.clear()
             self._current_bytes = 0
+
+    def get_duration_samples(self, path_str: Optional[str]) -> int:
+        """Retorna duração em amostras na taxa alvo sem copiar buffers da RAM nem decodificar PCM."""
+        if not path_str:
+            return 0
+        with self._lock:
+            if path_str in self._store:
+                return int(self._store[path_str].shape[0])
+        p = Path(path_str)
+        if not p.exists():
+            return 0
+        try:
+            st = p.stat()
+            meta_key = (int(st.st_mtime_ns), int(st.st_size))
+            with self._lock:
+                cached_d = self._dur_cache.get(path_str)
+                if cached_d is not None and cached_d[0] == meta_key[0] and cached_d[1] == meta_key[1]:
+                    return int(cached_d[2])
+            info = sf.info(str(p))
+            frames = int(getattr(info, "frames", 0) or 0)
+            in_sr = int(getattr(info, "samplerate", 0) or 0)
+            if frames <= 0 or in_sr <= 0:
+                return 0
+            samples = frames if in_sr == self.target_sr else int(round(frames * (self.target_sr / float(in_sr))))
+            with self._lock:
+                self._dur_cache[path_str] = (meta_key[0], meta_key[1], samples)
+            return samples
+        except Exception as exc:
+            _LOGGER.debug("Falha ao consultar duração de '%s': %s", path_str, exc)
+            return 0
+
+    def load_readonly(self, path_str: Optional[str]) -> Optional[np.ndarray]:
+        """Carrega ou retorna visão somente leitura em RAM sem copiar o buffer."""
+        if not path_str:
+            return None
+        cached = self.get_readonly(path_str)
+        if cached is not None:
+            return cached
+        loaded = self.load(path_str)
+        if loaded is None:
+            return None
+        ro = self.get_readonly(path_str)
+        return ro if ro is not None else loaded
 
     def load(self, path_str: Optional[str]) -> Optional[np.ndarray]:
         """Carrega do cache LRU ou lê do disco convertendo para float32 estéreo em `target_sr`."""
@@ -139,6 +195,7 @@ class LruWavCache:
                 np.nan_to_num(sig, copy=False, nan=0.0, posinf=1.0, neginf=-1.0),
                 dtype=np.float32,
             )
+            stereo.flags.writeable = False
             self._store_sanitized(path_str, stereo)
             return stereo.copy()
         except Exception as exc:

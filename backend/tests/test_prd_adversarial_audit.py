@@ -171,10 +171,7 @@ class TestBlock2Pillar2LivingScriptAndWorkflow:
     def test_pillar2_living_script_multi_scene_navigation_and_boundaries(self) -> None:
         """Tests seamless navigation across acts, scenes, and word tokens."""
         if len(state.project.acts[0].scenes) < 2:
-            try:
-                state.open_project("demo")
-            except Exception:
-                pass
+            state.open_project("demo")
         proj = state.project
         assert len(proj.acts) >= 1
         scene1 = proj.acts[0].scenes[0]
@@ -971,7 +968,8 @@ class TestBlock8Pillar8AgentDiagnosticBridgeAndSimulation:
                 audio_engine=state.audio_engine,
                 command_parser=state.cmd_parser,
             )
-            assert started is True or daemon.server is not None
+            assert started is True
+            assert daemon.server is not None
         finally:
             daemon.stop()
             assert daemon.server is None

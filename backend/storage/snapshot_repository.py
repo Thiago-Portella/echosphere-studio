@@ -172,3 +172,59 @@ class SqliteSnapshotRepository:
         undo_stack = [{"label": str(r["label"]), "snapshot": json.loads(r["payload_json"])} for r in u_rows]
         redo_stack = [{"label": str(r["label"]), "snapshot": json.loads(r["payload_json"])} for r in r_rows]
         return undo_stack, redo_stack
+
+    def append_undo_entry(
+        self,
+        project_id: str,
+        slug: str,
+        label: str,
+        snapshot: Dict[str, Any],
+        max_depth: int = 50,
+    ) -> None:
+        """Insere apenas 1 entrada incremental de UNDO, limpa REDO e poda acima de `max_depth`."""
+        if not project_id or project_id == "proj-echosphere-demo":
+            return
+        clean_slug = slug.replace(".echo.json", "").strip() or project_id
+        now_ms = int(time.time() * 1000)
+        payload_str = json.dumps(snapshot or {}, ensure_ascii=False)
+        with self.conn_mgr.connection() as conn:
+            conn.execute("DELETE FROM project_snapshots WHERE project_id = ? AND kind = 'REDO'", (project_id,))
+            row_max = conn.execute(
+                "SELECT COALESCE(MAX(seq_order), -1) AS m_seq FROM project_snapshots WHERE project_id = ? AND kind = 'UNDO'",
+                (project_id,),
+            ).fetchone()
+            next_seq = int(row_max["m_seq"] if row_max is not None else -1) + 1
+            snap_id = f"undo-{project_id}-{next_seq:08d}"
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO project_snapshots (
+                    snapshot_id, project_id, slug, kind, seq_order, label,
+                    structural_hash, scene_count, line_count, created_at_ms, payload_json
+                ) VALUES (?, ?, ?, 'UNDO', ?, ?, '', 1, 1, ?, ?)
+                """,
+                (snap_id, project_id, clean_slug, next_seq, str(label or "Alteração"), now_ms, payload_str),
+            )
+            excess = conn.execute(
+                "SELECT snapshot_id FROM project_snapshots WHERE project_id = ? AND kind = 'UNDO' ORDER BY seq_order DESC LIMIT -1 OFFSET ?",
+                (project_id, max(1, int(max_depth))),
+            ).fetchall()
+            if excess:
+                conn.executemany(
+                    "DELETE FROM project_snapshots WHERE snapshot_id = ?",
+                    [(r["snapshot_id"],) for r in excess],
+                )
+
+    def update_latest_undo_label(self, project_id: str, label: str) -> None:
+        """Atualiza apenas o rótulo da entrada mais recente de UNDO após coalescência."""
+        if not project_id or project_id == "proj-echosphere-demo":
+            return
+        with self.conn_mgr.connection() as conn:
+            row = conn.execute(
+                "SELECT snapshot_id FROM project_snapshots WHERE project_id = ? AND kind = 'UNDO' ORDER BY seq_order DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "UPDATE project_snapshots SET label = ? WHERE snapshot_id = ?",
+                    (str(label or "Alteração"), row["snapshot_id"]),
+                )

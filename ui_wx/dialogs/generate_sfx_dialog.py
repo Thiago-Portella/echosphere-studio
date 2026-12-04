@@ -65,7 +65,7 @@ class GenerateSfxDialog(wx.Dialog):
         self._restore_origin_focus = bind_dialog_safe_close(
             self, origin_control=self.origin_control, origin_element_id=self.origin_element_id, controller=self.controller,
         )
-
+        self.Bind(wx.EVT_CLOSE, self._on_window_close)
         self.controller.record_telemetry("FOCUS_CHANGE", "GenerateSfxDialog aberto", active_element_id="generate-sfx-prompt")
         self.controller.announce(
             "Geração de Efeito Sonoro por IA aberta. Descreva o som desejado (Enter quebra linha) e pressione Ctrl+Enter para gerar.",
@@ -73,48 +73,34 @@ class GenerateSfxDialog(wx.Dialog):
         )
         schedule_safe_focus(self.txt_prompt)
 
+    def _on_window_close(self, event: wx.CloseEvent) -> None:
+        if self.is_generating:
+            if event.CanVeto():
+                event.Veto()
+            self.controller.announce("Geração de efeito sonoro em andamento, aguarde.", assertive=True)
+            return
+        event.Skip()
+
     def _focus_prompt(self) -> None:
         schedule_safe_focus(self.txt_prompt, delay_ms=0)
 
     def _build_ui(self, initial_prompt: str, anchor_at_cursor: bool) -> None:
         root_sizer = wx.BoxSizer(wx.VERTICAL)
-
-        lbl_prompt = wx.StaticText(
-            self,
-            label="&Descrição do Efeito Sonoro (em Português ou Inglês):",
-        )
+        lbl_prompt = wx.StaticText(self, label="&Descrição do Efeito Sonoro (em Português ou Inglês):")
         root_sizer.Add(lbl_prompt, 0, wx.ALL | wx.EXPAND, 8)
-
-        self.txt_prompt = wx.TextCtrl(
-            self,
-            value=initial_prompt,
-            style=wx.TE_MULTILINE,
-            size=(-1, 100),
-        )
+        self.txt_prompt = wx.TextCtrl(self, value=initial_prompt, style=wx.TE_MULTILINE, size=(-1, 100))
         self.txt_prompt.SetName("Prompt Descritivo do Efeito Sonoro")
         root_sizer.Add(self.txt_prompt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-
         form_sizer = wx.FlexGridSizer(rows=3, cols=2, vgap=10, hgap=12)
         form_sizer.AddGrowableCol(1, 1)
-
-        # Duração
         lbl_dur = wx.StaticText(self, label="&Duração Estimada:")
-        dur_labels = [label for label, _ in DURATION_OPTIONS]
-        self.choice_duration = wx.Choice(self, choices=dur_labels)
-        self.choice_duration.SetName("Duração Estimada do Efeito")
-        self.choice_duration.SetSelection(0)
-        form_sizer.Add(lbl_dur, 0, wx.ALIGN_CENTER_VERTICAL)
-        form_sizer.Add(self.choice_duration, 1, wx.EXPAND)
-
-        # Camada
+        self.choice_duration = wx.Choice(self, choices=[label for label, _ in DURATION_OPTIONS])
+        self.choice_duration.SetName("Duração Estimada do Efeito"); self.choice_duration.SetSelection(0)
+        form_sizer.Add(lbl_dur, 0, wx.ALIGN_CENTER_VERTICAL); form_sizer.Add(self.choice_duration, 1, wx.EXPAND)
         lbl_layer = wx.StaticText(self, label="&Camada Destino:")
-        layer_labels = [label for label, _ in LAYER_OPTIONS]
-        self.choice_layer = wx.Choice(self, choices=layer_labels)
-        self.choice_layer.SetName("Camada Destino do Efeito")
-        self.choice_layer.SetSelection(0)
-        form_sizer.Add(lbl_layer, 0, wx.ALIGN_CENTER_VERTICAL)
-        form_sizer.Add(self.choice_layer, 1, wx.EXPAND)
-
+        self.choice_layer = wx.Choice(self, choices=[label for label, _ in LAYER_OPTIONS])
+        self.choice_layer.SetName("Camada Destino do Efeito"); self.choice_layer.SetSelection(0)
+        form_sizer.Add(lbl_layer, 0, wx.ALIGN_CENTER_VERTICAL); form_sizer.Add(self.choice_layer, 1, wx.EXPAND)
         root_sizer.Add(form_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         opts_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -183,29 +169,48 @@ class GenerateSfxDialog(wx.Dialog):
             if is_sync:
                 self.controller.announce(msg, assertive=True)
             else:
-                wx.CallAfter(self.controller.announce, msg, assertive=True)
+                def _say_safe() -> None:
+                    if is_window_alive(self):
+                        self.controller.announce(msg, assertive=True)
+                wx.CallAfter(_say_safe)
+
+        def _invoke_success(res: Dict[str, Any]) -> None:
+            if is_window_alive(self) and self.on_success:
+                self.on_success(res)
 
         def _do_generate() -> None:
+            succeeded = False
             try:
                 res = self.controller.generate_sfx(payload)
                 if res.get("ok"):
-                    self.anchored_event = res.get("event")
-                    self.generated_event = res.get("event")
+                    succeeded = True
+                    ev = res.get("anchored_event") or res.get("event")
+                    self.anchored_event = ev
+                    self.generated_event = ev
                     msg = res.get("spoken") or f"Efeito sonoro gerado com sucesso: '{payload['prompt']}'."
                     _say(msg)
                     if self.on_success:
-                        self.on_success(res) if is_sync else wx.CallAfter(lambda: self.on_success(res))
+                        _invoke_success(res) if is_sync else wx.CallAfter(_invoke_success, res)
                 else:
                     _say(res.get("spoken") or "Falha ao gerar efeito sonoro na ElevenLabs.")
             except Exception as ex:
                 _say(f"Erro na geração de SFX: {ex}")
             finally:
-                self._finish_and_close() if is_sync else wx.CallAfter(self._finish_and_close)
+                done_cb = self._finish_and_close if succeeded else self._recover_after_failure
+                done_cb() if is_sync else wx.CallAfter(done_cb)
 
         if is_sync:
             _do_generate()
         else:
             threading.Thread(target=_do_generate, daemon=True).start()
+
+    def _recover_after_failure(self) -> None:
+        self.is_generating = False
+        if not is_window_alive(self):
+            return
+        self.btn_generate.Enable(True)
+        self.btn_cancel.Enable(True)
+        schedule_safe_focus(self.txt_prompt, delay_ms=0)
 
     def _finish_and_close(self) -> None:
         self.is_generating = False

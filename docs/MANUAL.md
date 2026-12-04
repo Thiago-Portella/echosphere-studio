@@ -237,6 +237,7 @@ Sempre que uma tecla alternar opções no Echosphere Studio, vale a mesma regra:
 | `Seta Cima` / `Seta Baixo` | Fala anterior / próxima (atravessando cenas continuamente) |
 | `Ctrl+Seta Cima` / `Ctrl+Seta Baixo` | Saltar para cena anterior / próxima |
 | `Seta Esquerda` / `Seta Direita` | Palavra anterior / próxima (leitura limpa) |
+| `Ctrl+Seta Esquerda` / `Ctrl+Seta Direita` | Saltar 5 palavras atrás / adiante dentro da fala atual |
 | `Home` / `End` | Primeira / última palavra da fala atual |
 | `Ctrl+Home` / `Ctrl+End` | Primeira fala / última palavra da cena atual |
 | `Shift+Esq/Dir` ou `Shift+Home/End` | Selecionar palavras dentro da fala |
@@ -281,6 +282,7 @@ Sempre que uma tecla alternar opções no Echosphere Studio, vale a mesma regra:
 | `G` | Gerar novo efeito sonoro com IA (ElevenLabs SFX) |
 | `V` | Abrir Rack VST (`Alt+4`) focado no efeito selecionado |
 | `Enter` / `P` | Saltar no roteiro para a palavra ancorada / Pré-escuta rápida |
+| `Ctrl+Espaço` | Tocar/Pausar reprodução contínua a partir do evento selecionado (inclui Pre-Roll na 1ª palavra) |
 | `Espaço` / `Delete` | Mutar ou Desmutar efeito / Remover efeito da cena |
 | `Seta Esq/Dir` ou `[` / `]` | Ajustar volume (+/- 1 dB, `Shift` +/- 3 dB) em silêncio com audition |
 | `,` / `.` (`Shift` ajusta ponto final) | Ajustar Pan Estéreo (-10% / +10%) |

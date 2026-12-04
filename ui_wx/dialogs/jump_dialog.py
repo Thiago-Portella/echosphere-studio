@@ -11,6 +11,7 @@ Garante foco inicial com 30ms e restauração do controle de origem com acessibi
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 import wx
@@ -21,6 +22,18 @@ if TYPE_CHECKING:
     from ui_wx.controller import StudioController
 
 _LOGGER = logging.getLogger(__name__)
+_SEC_SUFFIX_RE = re.compile(r"^\s*([+-]?[0-9]+(?:[.,][0-9]+)?)\s*(?:segs|seg|s)\s*$")
+_DEC_NUM_RE = re.compile(r"^\s*([+-]?[0-9]+[.,][0-9]+)\s*$")
+
+
+def _build_time_target(total_secs: float, label: str) -> Optional[Dict[str, Any]]:
+    if not math.isfinite(total_secs) or total_secs < 0.0:
+        return None
+    ms_f = total_secs * 1000.0
+    if not math.isfinite(ms_f):
+        return None
+    ms = int(ms_f)
+    return {"mode": "time", "time_ms": ms, "seconds": ms / 1000.0, "label": label}
 
 
 def parse_jump_target(text: str) -> Optional[Dict[str, Any]]:
@@ -33,39 +46,41 @@ def parse_jump_target(text: str) -> Optional[Dict[str, Any]]:
     if ":" in s:
         parts = s.split(":")
         try:
-            if len(parts) == 2:
-                mins = float(parts[0])
-                secs = float(parts[1])
-                ms = int((mins * 60.0 + secs) * 1000.0)
-                return {"mode": "time", "time_ms": max(0, ms), "seconds": max(0.0, ms / 1000.0), "label": f"{mins:.0f}m{secs:.1f}s"}
-            elif len(parts) == 3:
-                hrs = float(parts[0])
-                mins = float(parts[1])
-                secs = float(parts[2])
-                ms = int((hrs * 3600.0 + mins * 60.0 + secs) * 1000.0)
-                return {"mode": "time", "time_ms": max(0, ms), "seconds": max(0.0, ms / 1000.0), "label": f"{hrs:.0f}h{mins:.0f}m{secs:.1f}s"}
-        except ValueError as exc:
+            vals = [float(p.replace(",", ".")) for p in parts]
+            if any((not math.isfinite(v) or v < 0.0) for v in vals):
+                return None
+            if len(vals) == 2:
+                mins, secs = vals
+                return _build_time_target(mins * 60.0 + secs, f"{mins:.0f}m{secs:.1f}s")
+            if len(vals) == 3:
+                hrs, mins, secs = vals
+                return _build_time_target(hrs * 3600.0 + mins * 60.0 + secs, f"{hrs:.0f}h{mins:.0f}m{secs:.1f}s")
+        except (ValueError, OverflowError) as exc:
             _LOGGER.debug("Alvo de tempo com ':' inválido (%s): %s", s, exc)
             return None
+        return None
 
-    # Caso 2: Sufixo em segundos (ex.: 45s, 12.5s, 0.5s)
-    if s.endswith("s") or s.endswith("seg") or s.endswith("segs"):
-        num_str = re.sub(r"[a-z]", "", s)
+    # Caso 2: Sufixo em segundos (ex.: 45s, 12.5s, 12,5s, 0.5seg)
+    m_sec = _SEC_SUFFIX_RE.match(s)
+    if m_sec:
         try:
-            secs = float(num_str)
-            ms = int(secs * 1000.0)
-            return {"mode": "time", "time_ms": max(0, ms), "seconds": max(0.0, ms / 1000.0), "label": f"{secs:.1f}s"}
-        except ValueError as exc:
+            secs = float(m_sec.group(1).replace(",", "."))
+            return _build_time_target(secs, f"{secs:.1f}s")
+        except (ValueError, OverflowError) as exc:
             _LOGGER.debug("Alvo em segundos inválido (%s): %s", s, exc)
             return None
+    if s.endswith("s") or s.endswith("seg") or s.endswith("segs"):
+        return None
 
-    # Caso 3: Número com ponto decimal (ex.: 12.5, 90.0) -> interpretado como segundos
+    # Caso 3: Número decimal sem sufixo (ex.: 12.5, 12,5) -> segundos
     if "." in s or "," in s:
+        m_dec = _DEC_NUM_RE.match(s)
+        if not m_dec:
+            return None
         try:
-            secs = float(s.replace(",", "."))
-            ms = int(secs * 1000.0)
-            return {"mode": "time", "time_ms": max(0, ms), "seconds": max(0.0, ms / 1000.0), "label": f"{secs:.1f}s"}
-        except ValueError as exc:
+            secs = float(m_dec.group(1).replace(",", "."))
+            return _build_time_target(secs, f"{secs:.1f}s")
+        except (ValueError, OverflowError) as exc:
             _LOGGER.debug("Alvo decimal inválido (%s): %s", s, exc)
             return None
 
@@ -73,7 +88,7 @@ def parse_jump_target(text: str) -> Optional[Dict[str, Any]]:
     try:
         ord_val = int(s)
         return {"mode": "line", "line_ordinal": ord_val, "label": f"fala {ord_val}"}
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         _LOGGER.debug("Alvo ordinal inválido (%s): %s", s, exc)
         return None
 
@@ -165,7 +180,7 @@ class JumpDirectDialog(wx.Dialog):
 
     def _do_jump(self) -> None:
         raw_val = self.txt_input.GetValue().strip()
-        parsed = parse_jump_target(raw_val)
+        parsed = self.parse_target(raw_val)
         if not parsed:
             self.controller.announce(
                 f"Formato de salto inválido: '{raw_val}'. Digite um número de fala (ex.: 15) ou tempo (ex.: 45s ou 01:30)."

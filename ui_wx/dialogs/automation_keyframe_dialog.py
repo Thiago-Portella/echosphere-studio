@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import logging
 from typing import TYPE_CHECKING, Any, Optional
 import wx
@@ -56,30 +57,18 @@ class AutomationKeyframeDialog(wx.Dialog):
         grid.Add(wx.StaticText(self, label="&Evento Alvo:"), 0, wx.ALIGN_CENTER_VERTICAL)
         grid.Add(self.choice_event, 1, wx.EXPAND)
 
-        self.txt_gain = wx.TextCtrl(self, value="-14.0")
-        self.txt_gain.SetName("Volume Alvo em dB (vazio para manter)")
-        grid.Add(wx.StaticText(self, label="&Volume Alvo (dB):"), 0, wx.ALIGN_CENTER_VERTICAL)
-        grid.Add(self.txt_gain, 1, wx.EXPAND)
+        def _add_text_field(label: str, name: str, initial: str = "") -> wx.TextCtrl:
+            ctrl = wx.TextCtrl(self, value=initial)
+            ctrl.SetName(name)
+            grid.Add(wx.StaticText(self, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(ctrl, 1, wx.EXPAND)
+            return ctrl
 
-        self.txt_pan = wx.TextCtrl(self, value="")
-        self.txt_pan.SetName("Pan Alvo de -1.0 a +1.0 (vazio para manter)")
-        grid.Add(wx.StaticText(self, label="P&an Alvo (-1 a +1):"), 0, wx.ALIGN_CENTER_VERTICAL)
-        grid.Add(self.txt_pan, 1, wx.EXPAND)
-
-        self.txt_lpf = wx.TextCtrl(self, value="")
-        self.txt_lpf.SetName("Filtro Low-Pass Oclusão em Hz (80 a 20000)")
-        grid.Add(wx.StaticText(self, label="Filtro &Low-Pass (Hz):"), 0, wx.ALIGN_CENTER_VERTICAL)
-        grid.Add(self.txt_lpf, 1, wx.EXPAND)
-
-        self.txt_hpf = wx.TextCtrl(self, value="")
-        self.txt_hpf.SetName("Filtro High-Pass Corte Grave em Hz (20 a 4000)")
-        grid.Add(wx.StaticText(self, label="Filtro &High-Pass (Hz):"), 0, wx.ALIGN_CENTER_VERTICAL)
-        grid.Add(self.txt_hpf, 1, wx.EXPAND)
-
-        self.txt_ramp = wx.TextCtrl(self, value="1000")
-        self.txt_ramp.SetName("Duração da Rampa em milissegundos")
-        grid.Add(wx.StaticText(self, label="Duração da &Rampa (ms):"), 0, wx.ALIGN_CENTER_VERTICAL)
-        grid.Add(self.txt_ramp, 1, wx.EXPAND)
+        self.txt_gain = _add_text_field("&Volume Alvo (dB):", "Volume Alvo em dB (vazio para manter)", "-14.0")
+        self.txt_pan = _add_text_field("P&an Alvo (-1 a +1):", "Pan Alvo de -1.0 a +1.0 (vazio para manter)")
+        self.txt_lpf = _add_text_field("Filtro &Low-Pass (Hz):", "Filtro Low-Pass Oclusão em Hz (80 a 20000)")
+        self.txt_hpf = _add_text_field("Filtro &High-Pass (Hz):", "Filtro High-Pass Corte Grave em Hz (20 a 4000)")
+        self.txt_ramp = _add_text_field("Duração da &Rampa (ms):", "Duração da Rampa em milissegundos", "1000")
 
         self.choice_curve = wx.Choice(self, choices=["S_CURVE (Suave Cosseno)", "LINEAR (Reta)"])
         self.choice_curve.SetName("Tipo de Curva da Rampa")
@@ -148,26 +137,31 @@ class AutomationKeyframeDialog(wx.Dialog):
             _LOGGER.debug("Valor numérico ignorado no diálogo de automação: %s", exc)
             return None
 
+    def _field_kwargs(self, ev_id: str) -> dict:
+        ramp_val = self._opt_float(self.txt_ramp)
+        return {
+            "event_id": ev_id, "word_id": self.controller.project.selected_word_id,
+            "line_id": self.controller.project.selected_line_id,
+            "ramp_ms": int(ramp_val) if ramp_val is not None else 1000,
+            "curve": "LINEAR" if self.choice_curve.GetSelection() == 1 else "S_CURVE",
+            "target_gain_db": self._opt_float(self.txt_gain), "target_pan": self._opt_float(self.txt_pan),
+            "lowpass_hz": self._opt_float(self.txt_lpf), "highpass_hz": self._opt_float(self.txt_hpf),
+        }
+
     def _apply_current_fields(self, auto_preview: bool = False) -> Optional[dict]:
         ev = self._current_event()
         if not ev:
             self.controller.announce("Nenhum evento ancorado na cena atual.")
             return None
-        ramp_val = self._opt_float(self.txt_ramp)
-        curve = "LINEAR" if self.choice_curve.GetSelection() == 1 else "S_CURVE"
-        self.controller.state.push_undo("Automação elástica em evento")
+        saved_redo = self.controller.state.push_undo("Automação elástica em evento")
         res = upsert_event_automation_keyframe(
-            self.controller.project, self.controller.state.audio_engine,
-            event_id=ev.id, word_id=self.controller.project.selected_word_id,
-            line_id=self.controller.project.selected_line_id,
-            ramp_ms=int(ramp_val) if ramp_val is not None else 1000, curve=curve,
-            target_gain_db=self._opt_float(self.txt_gain), target_pan=self._opt_float(self.txt_pan),
-            lowpass_hz=self._opt_float(self.txt_lpf), highpass_hz=self._opt_float(self.txt_hpf),
-            auto_preview=auto_preview,
+            self.controller.project, self.controller.state.audio_engine, **self._field_kwargs(ev.id), auto_preview=auto_preview,
         )
         if res.get("ok"):
             self.controller.state.auto_save()
             self._refresh_kfs()
+        else:
+            self.controller.state.rollback_last_undo(saved_redo)
         return res
 
     def _on_preview(self, _event: Optional[Any] = None) -> None:
@@ -175,11 +169,21 @@ class AutomationKeyframeDialog(wx.Dialog):
         if not ev:
             return
         self.controller.silence_announcer()
-        self._apply_current_fields(auto_preview=False)
-        kfs = getattr(ev, "automation_keyframes", None) or []
-        sel = self.list_kfs.GetSelection()
-        kf_id = kfs[sel].id if 0 <= sel < len(kfs) else (kfs[-1].id if kfs else None)
-        preview_automation_ramp(self.controller.project, self.controller.state.audio_engine, ev.id, kf_id)
+        proj = self.controller.project
+        temp_proj = proj.model_copy(deep=True) if hasattr(proj, "model_copy") else deepcopy(proj)
+        try:
+            res = upsert_event_automation_keyframe(
+                temp_proj, self.controller.state.audio_engine, **self._field_kwargs(ev.id), auto_preview=False,
+            )
+            if not res.get("ok"): return
+            kfs = getattr(ev, "automation_keyframes", None) or []
+            sel = self.list_kfs.GetSelection()
+            fallback_kf = kfs[sel].id if 0 <= sel < len(kfs) else (kfs[-1].id if kfs else None)
+            kf_id = (res.get("keyframe") or {}).get("id") or fallback_kf
+            preview_automation_ramp(temp_proj, self.controller.state.audio_engine, ev.id, kf_id)
+        finally:
+            inv = getattr(self.controller.state.audio_engine, "invalidate_mix_cache", None)
+            if callable(inv): inv()
 
     def _on_remove(self, _event: Optional[Any] = None) -> None:
         ev = self._current_event()
@@ -188,10 +192,12 @@ class AutomationKeyframeDialog(wx.Dialog):
         if not ev or not (0 <= sel < len(kfs)):
             self.controller.announce("Selecione um ponto de automação na lista para remover.")
             return
-        self.controller.state.push_undo("Remover ponto de automação")
+        saved_redo = self.controller.state.push_undo("Remover ponto de automação")
         res = remove_event_automation_keyframe(self.controller.project, self.controller.state.audio_engine, ev.id, kfs[sel].id)
         if res.get("ok"):
             self.controller.state.auto_save()
+        else:
+            self.controller.state.rollback_last_undo(saved_redo)
         self._refresh_kfs()
         self.controller.announce(res.get("spoken") or "Ponto removido.")
 

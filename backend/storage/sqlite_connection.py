@@ -195,11 +195,10 @@ class SqliteConnectionManager:
     @staticmethod
     def _migrate_nullable_selection_cols(conn: sqlite3.Connection) -> None:
         info = conn.execute("PRAGMA table_info(projects)").fetchall()
-        needs = any(r["name"].startswith("selected_") and r["notnull"] for r in info)
-        if not needs:
+        if not any(r["name"].startswith("selected_") and r["notnull"] for r in info):
             return
         conn.execute("PRAGMA foreign_keys=OFF;")
-        conn.executescript(
+        conn.execute(
             """
             CREATE TABLE projects_v2 (
                 id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
@@ -211,7 +210,14 @@ class SqliteConnectionManager:
                 scene_count INTEGER NOT NULL DEFAULT 1, line_count INTEGER NOT NULL DEFAULT 1,
                 modified_at REAL NOT NULL, settings_json TEXT NOT NULL, stems_json TEXT NOT NULL
             );
-            INSERT INTO projects_v2 SELECT * FROM projects;
+            """
+        )
+        target_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(projects_v2)").fetchall()}
+        common_cols = [str(r["name"]) for r in info if str(r["name"]) in target_cols]
+        col_list = ", ".join(f'"{c}"' for c in common_cols)
+        conn.execute(f"INSERT INTO projects_v2 ({col_list}) SELECT {col_list} FROM projects;")
+        conn.executescript(
+            """
             DROP TABLE projects;
             ALTER TABLE projects_v2 RENAME TO projects;
             CREATE INDEX IF NOT EXISTS idx_projects_modified_at ON projects(modified_at DESC);

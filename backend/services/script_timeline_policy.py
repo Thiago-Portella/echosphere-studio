@@ -28,6 +28,32 @@ READONLY_CMD_ACTIONS = frozenset(
         "BUG_FLAGGED",
         "VOICE_DESIGN_GENERATED",
         "VOICE_DESIGN_HELP",
+        "EXPORTED",
+        "ORPHAN_TAKES_PURGED",
+    }
+)
+
+SELF_PERSISTED_CMD_ACTIONS = frozenset(
+    {
+        "PROJECT_OPENED",
+        "PROJECT_SAVED",
+        "PROJECT_CREATED",
+        "PROJECT_BACKUP_RESTORED",
+        "SCENE_CREATED",
+        "SCENE_UPDATED",
+        "SCENE_SPLIT",
+        "SCENE_MERGED",
+        "LEXICON_UPDATED",
+        "PREROLL_UPDATED",
+        "MASTER_UPDATED",
+        "AUTO_LEVEL_DONE",
+        "CHORUS_SPREAD_APPLIED",
+        "PROJECT_CONSOLIDATED",
+        "PLUGIN_ADDED",
+        "PLUGIN_BYPASSED",
+        "PLUGIN_REMOVED",
+        "SPATIAL_PRESET_APPLIED",
+        "AUTOSAVE_CONFIG",
     }
 )
 
@@ -163,13 +189,14 @@ def classify_natural_command(cmd_norm: str) -> Tuple[bool, bool]:
         "validar projeto", "camadas", "gerenciar camadas", "takes", "autosave", "auto save",
         "auto-save", "salvamento automatico", "saldo", "credito", "creditos", "quota",
         "elevenlabs status", "ver saldo", "ver credito", "ver creditos", "ver quota",
+        "exportar", "renderizar",
     }
     ro_prefixes = (
         "ajuda ", "help ", "manual ", "guia ", "como fazer ", "plugins ", "listar plugins ",
         "comunidade", "vozes comunidade", "buscar comunidade", "shared voices", "biblioteca vozes",
         "buscar vozes", "buscar voz", "procurar vozes", "procurar voz", "marcar bug", "bug ",
         "status ", "inspecionar ", "listar ", "saldo ", "credito ", "creditos ", "quota ",
-        "elevenlabs status ",
+        "elevenlabs status ", "exportar ", "renderizar ",
     )
     as_prefixes = ("autosave", "auto save", "auto-save", "salvamento automatico")
     is_as_status = any(cmd_norm == p or cmd_norm.startswith(p + " ") for p in as_prefixes) and "status" in cmd_norm
@@ -181,24 +208,26 @@ def classify_natural_command(cmd_norm: str) -> Tuple[bool, bool]:
         or (cmd_norm.startswith("novo ") and not cmd_norm.startswith("novo take"))
     )
     is_scene_self = (
-        cmd_norm == "cena"
+        cmd_norm in ("cena", "cena renomear", "renomear cena")
         or cmd_norm.startswith(
-            ("cena nova", "nova cena", "cena criar", "cena dividir", "dividir cena", "cena fundir", "fundir cena")
+            ("cena ", "nova cena", "dividir cena", "fundir cena", "renomear cena ")
         )
-        or (cmd_norm.startswith("cena ") and not cmd_norm.startswith("cena renomear"))
     )
     is_pro_self = (
         cmd_norm in ("nivelar", "nivelar vozes", "auto level", "autolevel", "mono", "checagem mono", "master mono")
-        or cmd_norm.startswith(("nivelar ", "auto level "))
+        or cmd_norm.startswith(("nivelar ", "auto level ", "pronuncia ", "preroll ", "pre-roll ", "pre roll "))
     )
     is_pan_self = (
         cmd_norm in ("espalhar", "palco", "separar vozes", "pan coro")
         or cmd_norm.startswith(("espalhar ", "palco ", "separar vozes ", "pan coro "))
     )
-    other_self = cmd_norm.startswith(
-        (
-            "telemetria", "debug", "modo debug", "biblioteca", "pasta sfx",
-            "limpar orfaos", "purgar orfaos", "limpar takes", "expurgar takes", "abrir",
+    other_self = (
+        cmd_norm == "salvar"
+        or cmd_norm.startswith(
+            (
+                "salvar ", "telemetria", "debug", "modo debug", "biblioteca", "pasta sfx",
+                "limpar orfaos", "purgar orfaos", "limpar takes", "expurgar takes", "abrir",
+            )
         )
     )
     return False, (is_new_proj or is_scene_self or is_pro_self or is_pan_self or other_self)

@@ -33,6 +33,12 @@ def jump_script_cursor_to_issue(frame: EchosphereMainFrame, item: Dict[str, Any]
     target_sc = item.get("scene_id") or proj.selected_scene_id
     target_ln = item.get("line_id") or proj.selected_line_id
     target_w = item.get("word_id") or proj.selected_word_id
+    scenes = [sc for act in getattr(proj, "acts", []) for sc in getattr(act, "scenes", [])]
+    matched_sc = next((sc for sc in scenes if sc.id == target_sc), None)
+    matched_ln = next((ln for ln in getattr(matched_sc, "lines", []) if ln.id == target_ln), None) if matched_sc else None
+    if matched_sc is None or matched_ln is None:
+        frame.controller.announce("Alvo não encontrado no roteiro atual.", assertive=True)
+        return
     ms = int(item.get("timestamp_ms", proj.cursor_ms) or proj.cursor_ms)
     frame.switch_to_panel("SCRIPT", announce=False)
     frame.controller.select_word_cursor(target_w or "", ms, target_ln, target_sc)
@@ -108,8 +114,12 @@ def open_import_cast_bible_dialog(frame: EchosphereMainFrame) -> None:
     items = [CycleDropdownItem(id=str(p.get("id") or p.get("filename")), label=str(p.get("title", "Projeto")), description=f"{p.get('line_count', 0)} falas") for p in projects]
 
     def _on_sel(it: CycleDropdownItem) -> None:
-        loaded = frame.controller.state.project_service.open_project(it.id)
-        src = loaded[0] if isinstance(loaded, tuple) else loaded
+        ps = frame.controller.state.project_service
+        if it.id in ("demo", "proj-echosphere-demo"):
+            src = ps.demo_gen.ensure_demo_assets_and_project()
+        else:
+            loaded = ps.project_repo.load_project(it.id)
+            src = loaded[0] if isinstance(loaded, tuple) else loaded
         if src:
             frame.controller.state.push_undo("Importar Bíblia de Elenco")
             res = import_cast_bible_from_project(frame.controller.project, src)
@@ -141,8 +151,13 @@ def import_echopack_dialog(frame: EchosphereMainFrame) -> None:
         if fd.ShowModal() == wx.ID_OK:
             res = import_portable_echopack(Path(fd.GetPath()), frame.controller.state.base_dir, frame.controller.state.project_service)
             if res.get("ok") and res.get("project"):
-                frame.controller.state.project = res["project"]
-                frame.controller.audio_engine.invalidate_mix_cache()
+                st = frame.controller.state
+                if hasattr(st, "activate_imported_project"):
+                    st.activate_imported_project(res["project"])
+                else:
+                    st.project = res["project"]
+                    st.current_project_path = st.project_service.current_project_path
+                    frame.controller.audio_engine.invalidate_mix_cache()
                 frame._on_controller_state_change()
             frame.controller.announce(res["spoken"], assertive=True)
     schedule_safe_focus(origin_ctrl)
@@ -155,6 +170,10 @@ def adjust_master_bus_gain(mixer: Any, delta_db: float) -> None:
     new_gain = max(-24.0, min(12.0, round(cur + delta_db, 1)))
     hit_floor = new_gain <= -24.0 and delta_db < 0
     hit_ceiling = new_gain >= 12.0 and delta_db > 0
+    if abs(new_gain - cur) <= 1e-4:
+        if hit_floor or hit_ceiling:
+            mixer.controller.announce(f"{new_gain:+.1f} dB ({'máximo' if hit_ceiling else 'mínimo'}).")
+        return
     mixer.controller.silence_announcer()
     update_master_bus_config(mixer.controller.project, mixer.controller.audio_engine, gain_db=new_gain)
     mixer.sync_from_project()

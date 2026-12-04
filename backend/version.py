@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import Any, Dict, Tuple
 
 APP_NAME: str = "Echosphere Studio"
-APP_VERSION: str = "1.17.3"
+APP_VERSION: str = "1.18.19"
 __version__: str = APP_VERSION
-BUILD_DATE: str = "2026-11-19"
+BUILD_DATE: str = "2026-12-04"
 
 
 def parse_semver(version_str: str = APP_VERSION) -> Tuple[int, int, int, int]:

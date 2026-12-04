@@ -44,24 +44,39 @@ class VoiceChangeRegenDialog(wx.Dialog):
                 "id": "KEEP",
                 "label": "1. Manter os áudios atuais (usar a nova voz apenas nas próximas gerações)",
             },
-            {
-                "id": "CURRENT_LINE",
-                "label": f"2. Regenerar apenas a fala atual de {self.speaker} com a nova voz",
-            },
+        ]
+        if self.has_current_line:
+            self.options.append(
+                {
+                    "id": "CURRENT_LINE",
+                    "label": f"2. Regenerar apenas a fala atual de {self.speaker} com a nova voz",
+                }
+            )
+            all_num, keys_hint = 3, "1, 2 ou 3"
+            opts_spoken = (
+                "1: Manter os áudios atuais. 2: Regenerar apenas a fala atual. "
+                f"3: Regenerar todas as {self.speaker_lines_count} falas de {self.speaker}."
+            )
+        else:
+            all_num, keys_hint = 2, "1 ou 2"
+            opts_spoken = (
+                "1: Manter os áudios atuais. "
+                f"2: Regenerar todas as {self.speaker_lines_count} falas de {self.speaker}."
+            )
+        self.options.append(
             {
                 "id": "ALL_SPEAKER_LINES",
-                "label": f"3. Regenerar todas as {self.speaker_lines_count} falas de {self.speaker} no roteiro com a nova voz",
-            },
-        ]
+                "label": f"{all_num}. Regenerar todas as {self.speaker_lines_count} falas de {self.speaker} no roteiro com a nova voz",
+            }
+        )
 
         self._build_ui()
         self.controller.record_focus_change("voice-change-regen-dialog", "SCRIPT")
         self.controller.announce(
             f"Voz de {self.speaker} alterada para {self.voice_name}. "
             f"{self.speaker} já possui áudio gerado no roteiro. "
-            "O que deseja fazer? 1: Manter os áudios atuais. 2: Regenerar apenas a fala atual. "
-            f"3: Regenerar todas as {self.speaker_lines_count} falas de {self.speaker}. "
-            "Use Setas Cima/Baixo e Enter (ou pressione 1, 2 ou 3)."
+            f"O que deseja fazer? {opts_spoken} "
+            f"Use Setas Cima/Baixo e Enter (ou pressione {keys_hint})."
         )
         schedule_safe_focus(self.listbox)
 
@@ -122,9 +137,13 @@ class VoiceChangeRegenDialog(wx.Dialog):
             return
         rep = is_auto_repeat(event)
         num_map = {
-            ord("1"): 0, wx.WXK_NUMPAD1: 0,
-            ord("2"): 1, wx.WXK_NUMPAD2: 1,
-            ord("3"): 2, wx.WXK_NUMPAD3: 2,
+            k: idx
+            for k, idx in (
+                (ord("1"), 0), (wx.WXK_NUMPAD1, 0),
+                (ord("2"), 1), (wx.WXK_NUMPAD2, 1),
+                (ord("3"), 2), (wx.WXK_NUMPAD3, 2),
+            )
+            if idx < count
         }
         if code in num_map and not event.ControlDown() and not event.AltDown():
             if not rep:

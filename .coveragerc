@@ -1,0 +1,16 @@
+[run]
+source =
+    backend
+    ui_wx
+omit =
+    backend/tests/*
+    */__pycache__/*
+
+[report]
+precision = 2
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    if __name__ == "__main__":
+    raise NotImplementedError
+    ^\s*\.\.\.\s*$

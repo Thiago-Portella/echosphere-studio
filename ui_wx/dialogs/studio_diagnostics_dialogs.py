@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+import math
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import wx
 
 from ui_wx.focus_guard import allow_tab_in_char, bind_dialog_safe_close, is_auto_repeat, schedule_safe_focus
@@ -177,22 +178,35 @@ class LineVoiceExpressionDialog(wx.Dialog):
             controller=self.ctrl, origin_panel="SCRIPT",
         )
 
-    def _parse_opt_float(self, ctrl: wx.TextCtrl, lo: float, hi: float) -> Optional[float]:
+    def _parse_opt_float(self, ctrl: wx.TextCtrl, lo: float, hi: float) -> Tuple[bool, Optional[float]]:
         raw = ctrl.GetValue().strip().replace(",", ".")
         if not raw:
-            return None
+            return True, None
         try:
-            return round(max(lo, min(hi, float(raw))), 2)
+            val = float(raw)
         except ValueError as exc:
             _LOGGER.warning("Valor inválido no campo numérico da fala (%s): %s", raw, exc)
-            return None
+            return False, None
+        if not math.isfinite(val):
+            return False, None
+        return True, round(max(lo, min(hi, val)), 2)
 
     def _apply(self) -> None:
+        parsed_vals: List[Optional[float]] = []
+        for ctrl, lo, hi, lbl in (
+            (self.txt_stability, 0.0, 1.0, "Estabilidade"),
+            (self.txt_style, 0.0, 1.0, "Expressividade / Estilo"),
+            (self.txt_speed, 0.7, 1.2, "Velocidade da fala"),
+        ):
+            ok, val = self._parse_opt_float(ctrl, lo, hi)
+            if not ok:
+                self.ctrl.announce(f"Valor inválido em {lbl}. Informe um número entre {lo:.2f} e {hi:.2f} ou deixe vazio.", assertive=True)
+                schedule_safe_focus(ctrl, select_all=True)
+                return
+            parsed_vals.append(val)
+        new_stab, new_sty, new_spd = parsed_vals
         self.ctrl.state.push_undo(f"Direção vocal e léxico em {self.line.speaker}")
         prev_vals = (self.line.stability_override, self.line.style_override, getattr(self.line, "speed_override", None))
-        new_stab = self._parse_opt_float(self.txt_stability, 0.0, 1.0)
-        new_sty = self._parse_opt_float(self.txt_style, 0.0, 1.0)
-        new_spd = self._parse_opt_float(self.txt_speed, 0.7, 1.2)
         self.line.stability_override, self.line.style_override, self.line.speed_override = new_stab, new_sty, new_spd
         if (new_stab, new_sty, new_spd) != prev_vals:
             self.line.cache_hash = None

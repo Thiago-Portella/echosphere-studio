@@ -190,7 +190,7 @@ def test_scene_mix_cache_local_interval_lru_bytes_hygiene_and_sidechain(tmp_path
     """SceneMixCache usa intervalos locais, respeita max_bytes, inclui higiene na assinatura e soma sidechain no hit."""
     # Cada bus (200, 2) float32 ocupa 1600 bytes -> 4 buses = 6400 bytes por entrada; max_bytes=8000 retém 1 e despeja a 1a
     cache = SceneMixCache(max_scenes=8, max_bytes=8000)
-    z = np.zeros((200, 2), dtype=np.float32)
+    z = np.full((200, 2), 0.1, dtype=np.float32)
     cache.put("s1", "sig1", z, z, z, z, start_sample=100)
     cache.put("s2", "sig2", z, z, z, z, start_sample=500)
     assert cache.get("s1", "sig1") is None

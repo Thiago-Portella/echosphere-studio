@@ -136,8 +136,15 @@ class MediaConsolidator:
                     if ev.get("asset_path"):
                         out_names.add(Path(str(ev["asset_path"])).name.lower())
 
+    @staticmethod
+    def _build_readonly_uri(db_path: Path) -> str:
+        resolved = db_path.resolve()
+        has_sidecar = Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
+        # Evita criação de sidecars -wal/-shm órfãos quando nenhum escritor WAL está ativo.
+        return f"{resolved.as_uri()}?mode=ro" if has_sidecar else f"{resolved.as_uri()}?mode=ro&immutable=1"
+
     def _collect_sqlite_references(self, db_path: Path, out_names: Set[str]) -> None:
-        db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        db_uri = self._build_readonly_uri(db_path)
         with contextlib.closing(sqlite3.connect(db_uri, uri=True, timeout=5.0)) as conn:
             for (stems_raw,) in conn.execute("SELECT stems_json FROM projects WHERE stems_json IS NOT NULL"):
                 stems_obj = json.loads(stems_raw) if stems_raw else {}

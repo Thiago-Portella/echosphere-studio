@@ -77,7 +77,10 @@ if _WORKER_ID:
     _src_db = ROOT_DIR / "data" / "echosphere.db"
     _dst_db = _WORKER_TMP_DIR / "echosphere.db"
     if _src_db.exists():
-        _src_conn = sqlite3.connect(f"file:{_src_db.resolve().as_posix()}?mode=ro", uri=True, timeout=15.0)
+        _src_res = _src_db.resolve()
+        _has_sc = Path(f"{_src_res}-wal").exists() or Path(f"{_src_res}-shm").exists()
+        _src_uri = f"{_src_res.as_uri()}?mode=ro" if _has_sc else f"{_src_res.as_uri()}?mode=ro&immutable=1"
+        _src_conn = sqlite3.connect(_src_uri, uri=True, timeout=15.0)
         _dst_conn = sqlite3.connect(str(_dst_db), timeout=15.0)
         try:
             _src_conn.backup(_dst_conn)

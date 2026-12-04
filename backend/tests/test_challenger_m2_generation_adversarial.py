@@ -578,6 +578,6 @@ def test_adv_blackbox_telemetry_records_speaker_and_masks_keys() -> None:
 
     # Auditoria de segurança: Procura qualquer vazamento de chaves
     event_str = str(gen_event)
-    assert "sk_" not in event_str.lower() or "sk_..." in event_str.lower() or "masked" in event_str.lower()
+    assert re.search(r"(?:sk[-_]|xi[-_])[a-z0-9]{8,}", event_str, re.I) is None
     assert "xi-" not in event_str.lower()
 

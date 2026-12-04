@@ -63,14 +63,26 @@ _init_standard_streams()
 
 from backend.version import APP_NAME, APP_VERSION, get_version_info
 
-if any(arg in ("--version", "-v") for arg in sys.argv[1:]):
-    _vinfo = get_version_info()
-    try:
-        sys.stdout.write(f"{_vinfo['app_name']} {_vinfo['version']}\n")
-        sys.stdout.flush()
-    except Exception as exc:
-        _LOGGER.debug("Falha ao imprimir versão em stdout: %s", exc)
-    if __name__ == "__main__":
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION} — Interface Nativa wxPython")
+    parser.add_argument("--version", "-v", action="store_true", help="Exibe a versão do Echosphere Studio e encerra")
+    parser.add_argument("--debug", action="store_true", help="Ativa a Caixa-Preta (Agent Flight Recorder) em modo debug")
+    parser.add_argument("--no-api", action="store_true", help="Não inicia o servidor HTTP FastAPI em background")
+    parser.add_argument("--port", type=int, default=8765, help="Porta local para a API embutida (padrão: 8765)")
+    return parser
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    _early_args = build_cli_parser().parse_args()
+    if _early_args.version:
+        _vinfo = get_version_info()
+        try:
+            sys.stdout.write(f"{_vinfo['app_name']} {_vinfo['version']}\n")
+            sys.stdout.flush()
+        except Exception as exc:
+            _LOGGER.debug("Falha ao imprimir versão em stdout: %s", exc)
         sys.exit(0)
 
 import uvicorn
@@ -164,12 +176,7 @@ class EchosphereWxApp(wx.App):
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=f"{APP_NAME} v{APP_VERSION} — Interface Nativa wxPython")
-    parser.add_argument("--version", "-v", action="store_true", help="Exibe a versão do Echosphere Studio e encerra")
-    parser.add_argument("--debug", action="store_true", help="Ativa a Caixa-Preta (Agent Flight Recorder) em modo debug")
-    parser.add_argument("--no-api", action="store_true", help="Não inicia o servidor HTTP FastAPI em background")
-    parser.add_argument("--port", type=int, default=8765, help="Porta local para a API embutida (padrão: 8765)")
-    args = parser.parse_args(argv)
+    args = build_cli_parser().parse_args(argv)
 
     if args.version:
         vinfo = get_version_info()
@@ -190,5 +197,4 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
     sys.exit(main())

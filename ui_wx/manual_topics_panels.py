@@ -45,7 +45,7 @@ PANEL_REFERENCE_TOPICS: Tuple[ManualTopic, ...] = (
         ),
         details_text=(
             "NAVEGAÇÃO, SELEÇÃO E BUSCA (Alt+1):\n"
-            "- Cima/Baixo: Fala anterior/próxima (atravessa cenas) | Ctrl+Cima/Baixo: Cena | Esq/Dir: Palavra | J/L: -/+ 2 palavras (L em seleção=Comping)\n"
+            "- Cima/Baixo: Fala anterior/próxima (atravessa cenas) | Ctrl+Cima/Baixo: Cena | Esq/Dir: Palavra | Ctrl+Esq/Dir: Saltar 5 palavras | J/L: -/+ 2 palavras (L em seleção=Comping)\n"
             "- Home/End: Fala | Ctrl+Home/End: Cena | Ctrl+G: Salto direto | Ctrl+F / F3 / Shift+F3: Busca Unificada\n"
             "- Shift+Esq/Dir/Home/End: Selecionar palavras | Shift+Cima/Baixo ou Ctrl+Shift+Home/End: Selecionar falas | Escape: Limpar seleção\n\n"
             "REPRODUÇÃO, VOZES E EDIÇÃO:\n"
@@ -80,7 +80,7 @@ PANEL_REFERENCE_TOPICS: Tuple[ManualTopic, ...] = (
             "NO GERENCIADOR DE EFEITOS (Alt+2):\n"
             "- Cima/Baixo/Home/End: Navegar efeitos | Tab/Shift+Tab: Navegar controles do diálogo | Ctrl+F: Filtrar | H: Detalhes\n"
             "- A ou Insert: Adicionar áudio | G: Gerar SFX com IA | V: Plugins VST do efeito | E ou F2: Editor Cirúrgico (Trim/Pitch/Reverse/Sidechain)\n"
-            "- P: Preview | Enter: Ir à palavra | Espaço: Mutar | Delete: Remover | Ctrl+Z / Ctrl+Y: Desfazer / Refazer\n"
+            "- P: Preview | Ctrl+Espaço: Tocar/Pausar contínuo no contexto | Enter: Ir à palavra | Espaço: Mutar | Delete: Remover | Ctrl+Z / Ctrl+Y: Desfazer / Refazer\n"
             "- Esq/Dir ou [/]: Volume | Alt+Esq/Dir (Shift 10ms): Nudge Pre-Roll | , / . (Shift fim): Pan | O/Shift+O/Ctrl+O: Pre-Roll\n"
             "- M/Ctrl+M: RIPPLE/SOBREPOR | L/Shift+L/Ctrl+L: Camada | R: Loop Equal-Power | I/F: Fade-In/Out | T: Saída | Ctrl+C/V: Copiar/Colar"
         ),

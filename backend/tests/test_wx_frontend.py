@@ -1305,9 +1305,11 @@ def test_consecutive_character_volume_adjustments_do_not_leak_first_value(studio
     assert ctrl.project.voice_cast["KLEBERSON"].gain_db == 3.0
     assert sp.list_ctrl.GetItemText(1, 6) == "+3.0 dB"
 
-    # 3. Na fala de coro, ajustar KLEBERSON atualiza ln.gain_db e exibe os dois volumes no detalhe (H)
-    assert l_chorus.gain_db == 3.0
-    assert sp.list_ctrl.GetItemText(2, 6) == "+3.0 dB"
+    # 3. Na fala de coro, ajustar KLEBERSON atualiza apenas a VoiceTrack dele sem contaminar l_chorus.gain_db
+    assert l_chorus.gain_db == 0.0
+    assert l_chorus.voice_tracks[0].gain_db == 12.0
+    assert l_chorus.voice_tracks[1].gain_db == 3.0
+    assert sp.list_ctrl.GetItemText(2, 6) == "+0.0 dB"
     det_chorus = sp.line_details(l_chorus, 2, len(sc0.lines), sc0)
     assert "RAIMUNDA: +12.0 dB" in det_chorus
     assert "KLEBERSON: +3.0 dB" in det_chorus

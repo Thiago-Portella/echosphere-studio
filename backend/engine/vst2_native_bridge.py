@@ -185,6 +185,8 @@ class Vst2NativeBridge:
                     return None
                 rep_in, rep_out = int(ae.numInputs), int(ae.numOutputs)
                 if rep_in < 1 or rep_out < 1:
+                    _DispatcherProc(ae.dispatcher)(aeffect_ptr, _EFF_CLOSE, 0, 0, None, 0.0)
+                    self._blacklist.add(key)
                     return None
 
                 disp = _DispatcherProc(ae.dispatcher)

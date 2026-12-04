@@ -47,11 +47,17 @@ class TelemetrySqliteRepository:
             self._store = TelemetrySqliteStore(self.db_path)
         return self._store
 
+    @staticmethod
+    def _build_readonly_uri(db_file: Path) -> str:
+        resolved = db_file.resolve()
+        has_sidecar = Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists()
+        # Sem escritor WAL ativo, immutable=1 evita deixar sidecars -wal/-shm órfãos após close().
+        return f"{resolved.as_uri()}?mode=ro" if has_sidecar else f"{resolved.as_uri()}?mode=ro&immutable=1"
+
     def _get_connection(self) -> Optional[sqlite3.Connection]:
         if not self.db_path.exists():
             return None
-        uri_path = f"{self.db_path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri_path, uri=True, timeout=5.0)
+        conn = sqlite3.connect(self._build_readonly_uri(self.db_path), uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -167,7 +173,7 @@ class TelemetrySqliteRepository:
         if not db_file.exists():
             return None
         try:
-            with closing(sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)) as p_conn:
+            with closing(sqlite3.connect(self._build_readonly_uri(db_file), uri=True, timeout=5.0)) as p_conn:
                 p_conn.row_factory = sqlite3.Row
                 sql = "SELECT id, slug, title, scene_count, line_count, modified_at FROM projects " + ("WHERE id = ?" if proj_id else "ORDER BY modified_at DESC LIMIT 1")
                 p_row = p_conn.execute(sql, (proj_id,) if proj_id else ()).fetchone()
@@ -200,7 +206,7 @@ class TelemetrySqliteRepository:
 
         if db_file.exists():
             try:
-                with closing(sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
+                with closing(sqlite3.connect(self._build_readonly_uri(db_file), uri=True, timeout=5.0)) as conn:
                     conn.row_factory = sqlite3.Row
                     cfg_row = conn.execute("SELECT config_value_json FROM app_config WHERE config_key = 'last_project'").fetchone()
                     if cfg_row and cfg_row[0]:

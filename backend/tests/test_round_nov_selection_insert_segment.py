@@ -1115,19 +1115,22 @@ def test_consecutive_character_volume_switch_and_chorus_ref_gain() -> None:
         assert res_k["preview"]["line_id"] == k_id
         assert state.project.selected_line_id == k_id
 
-        # 3. Na fala de coro, ln.gain_db e spoken refletem o último personagem ajustado e não ficam travados em spks[0]
+        # 3. Na fala de coro, ln.gain_db permanece em 0.0 dB (não contamina outras faixas do coro) e cada faixa guarda seu próprio ganho
         ch_line = next(l for l in _all_lines() if l.id == ch_id)
-        assert ch_line.gain_db == 3.0
+        assert ch_line.gain_db == 0.0
         assert next(t for t in ch_line.voice_tracks if t.speaker == "RAIMUNDA").gain_db == 12.0
         assert next(t for t in ch_line.voice_tracks if t.speaker == "KLEBERSON").gain_db == 3.0
 
-        # 4. Comando /volume na fala de coro com speaker explícito KLEBERSON retorna +5.0 dB e não +12.0 dB
+        # 4. Comando /volume na fala de coro com speaker explícito KLEBERSON retorna +5.0 dB sem contaminar RAIMUNDA nem ln.gain_db
         state.project.selected_line_id = ch_id
         state.project.selected_word_id = ch_line.words[0].id if ch_line.words else None
         cmd_k = client.post("/api/command", json={"command": "/volume KLEBERSON +2db"}).json()
         assert cmd_k["ok"] is True
         assert cmd_k["gain_db"] == 5.0
-        assert next(l for l in _all_lines() if l.id == ch_id).gain_db == 5.0
+        ch_after = next(l for l in _all_lines() if l.id == ch_id)
+        assert ch_after.gain_db == 0.0
+        assert next(t for t in ch_after.voice_tracks if t.speaker == "RAIMUNDA").gain_db == 12.0
+        assert next(t for t in ch_after.voice_tracks if t.speaker == "KLEBERSON").gain_db == 5.0
     finally:
         for lid in (r_id, k_id, ch_id):
             for p in AUDIO_DIR.glob(f"take_{lid}*"):
