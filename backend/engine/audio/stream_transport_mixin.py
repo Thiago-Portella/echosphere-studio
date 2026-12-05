@@ -121,10 +121,18 @@ class AudioTransportMixin:
 
     def close(self) -> None:
         self._streamer.cancel()
+        rec_lock = getattr(self, "_recording_lock", None)
+        if rec_lock is not None:
+            with rec_lock: self.is_recording, rec_stream, self._recording_stream = False, getattr(self, "_recording_stream", None), None
+        else:
+            self.is_recording, rec_stream, self._recording_stream = False, getattr(self, "_recording_stream", None), None
+        if rec_stream is not None:
+            try: rec_stream.stop(); rec_stream.close()
+            except Exception as exc: _logger.debug("Falha ao encerrar stream de gravação em close(): %s", exc)
         with self._pb_lock:
             self._pb_buffer = self._monitor_buffer = None; self._pb_queue.clear(); self._get_monitor_queue().clear()
             self._pb_played_samples = self._pb_stream_gen = self._monitor_pos = 0
-        with self._stream_init_lock: self._close_stream_attrs(("_stream", "_monitor_stream", "_recording_stream"))
+        with self._stream_init_lock: self._close_stream_attrs(("_stream", "_monitor_stream"))
 
     def get_playback_position_ms(self) -> Optional[int]:
         """Posição absoluta (ms na linha do tempo) do áudio da história em reprodução."""

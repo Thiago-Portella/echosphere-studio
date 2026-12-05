@@ -79,7 +79,7 @@ def clear_plugin_chain(req: VstClearChainRequest) -> Dict[str, Any]:
     target_t = str(req.target_type or "").upper()
     if target_t == "LINE" and req.line_ids:
         sync_line_fx_chain_to_selected_lines(req.target_id, req.line_ids)
-    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "CHARACTER", "LINE", "TRACK", "EVENT"):
+    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "TRACK", "EVENT"):
         sync_voice_fx_chain_from_bus(chain, req.speaker)
     if had_painter:
         _reset_spatial_when_painter_removed(target_t, req.target_id)
@@ -116,7 +116,7 @@ def reorder_plugin_in_layer(req: VstReorderPluginRequest) -> Dict[str, Any]:
     target_t = str(req.target_type or "").upper()
     if target_t == "LINE" and req.line_ids:
         sync_line_fx_chain_to_selected_lines(req.target_id, req.line_ids)
-    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "CHARACTER", "LINE", "TRACK", "EVENT"):
+    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "TRACK", "EVENT"):
         sync_voice_fx_chain_from_bus(chain, req.speaker)
 
     state.audio_engine.invalidate_mix_cache()
@@ -164,7 +164,7 @@ def reset_plugin_param(req: VstResetParamRequest) -> Dict[str, Any]:
     target_t = str(req.target_type or "").upper()
     if target_t == "LINE" and req.line_ids:
         sync_line_fx_chain_to_selected_lines(req.target_id, req.line_ids)
-    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "CHARACTER", "LINE", "TRACK", "EVENT"):
+    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "TRACK", "EVENT"):
         sync_voice_fx_chain_from_bus(chain, req.speaker)
 
     state.audio_engine.invalidate_mix_cache()

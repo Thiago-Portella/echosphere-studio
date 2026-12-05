@@ -150,7 +150,7 @@ class VoiceChangeRegenDialog(wx.Dialog):
                 self.listbox.SetSelection(num_map[code])
                 self._confirm_selection()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE) and not event.AltDown() and not event.ControlDown():
             if not rep:
                 self._confirm_selection()
             return

@@ -145,13 +145,13 @@ class OpenProjectDialog(wx.Dialog):
             self._announce_current()
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        if code == wx.WXK_DOWN and self.filtered_projects:
+        code, ctrl, alt = event.GetKeyCode(), event.ControlDown(), event.AltDown()
+        if not alt and not ctrl and code == wx.WXK_DOWN and self.filtered_projects:
             self.selected_idx = (self.selected_idx + 1) % len(self.filtered_projects)
             self.listbox.SetSelection(self.selected_idx)
             self._announce_current()
             return
-        if code == wx.WXK_UP and self.filtered_projects:
+        if not alt and not ctrl and code == wx.WXK_UP and self.filtered_projects:
             self.selected_idx = (self.selected_idx - 1 + len(self.filtered_projects)) % len(self.filtered_projects)
             self.listbox.SetSelection(self.selected_idx)
             self._announce_current()

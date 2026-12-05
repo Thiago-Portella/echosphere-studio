@@ -42,41 +42,39 @@ def _fallback_line_tone(ln_obj: DialogueLine, sr: int) -> np.ndarray:
 def _propagate_ripple_and_anchors(
     project: ProjectModel, intersecting: List[Tuple[Optional[Scene], DialogueLine]],
     touched_scenes: List[Tuple[Scene, int]], deleted_ids: set[str],
-    cut_s_ms: int, cut_e_ms: int, ripple_ms: int,
+    word_scene: Dict[str, str], cut_s_ms: int, cut_e_ms: int, ripple_ms: int,
 ) -> None:
-    surv = [w for _, ln_s in intersecting for w in ln_s.words if w.id not in deleted_ids] if deleted_ids else []
     if deleted_ids:
+        surv_by_sc: Dict[str, List[WordToken]] = {}
+        for sc_s, ln_s in intersecting:
+            if sc_s is not None: surv_by_sc.setdefault(sc_s.id, []).extend(w for w in ln_s.words if w.id not in deleted_ids)
         ref_by_sc = {sc_ev.id: ref_s_ms for sc_ev, ref_s_ms in touched_scenes}
-        near_id = min(surv, key=lambda sw: abs(sw.start_ms - cut_s_ms)).id if surv else None
+        def _pick(wid: str, fb_sc: str, ref_ms: int, use_end: bool = False) -> Optional[str]:
+            o_surv = surv_by_sc.get(word_scene.get(wid, fb_sc), [])
+            return min(o_surv, key=lambda sw: abs((sw.end_ms if use_end else sw.start_ms) - ref_ms)).id if o_surv else None
         for act in project.acts:
             for sc in act.scenes:
-                ref_s_ms = ref_by_sc.get(sc.id, cut_s_ms)
                 for ev in list(getattr(sc, "events", None) or []) + list(getattr(sc, "scene_events", None) or []):
                     if ev.anchor_word_id in deleted_ids:
-                        ev.anchor_word_id = min(surv, key=lambda sw: abs(sw.start_ms - ref_s_ms)).id if surv else None
+                        ev.anchor_word_id = _pick(ev.anchor_word_id, sc.id, ref_by_sc.get(word_scene.get(ev.anchor_word_id, sc.id), cut_s_ms))
                     if getattr(ev, "end_anchor_word_id", None) in deleted_ids:
-                        ev.end_anchor_word_id = min(surv, key=lambda sw: abs(sw.end_ms - cut_e_ms)).id if surv else None
-                        if ev.end_anchor_word_id is None:
-                            ev.end_line_id = None
+                        ev.end_anchor_word_id = _pick(ev.end_anchor_word_id, sc.id, cut_e_ms, use_end=True)
+                        if ev.end_anchor_word_id is None: ev.end_line_id = None
                     for kf in (getattr(ev, "automation_keyframes", None) or []):
-                        if getattr(kf, "anchor_word_id", None) in deleted_ids:
-                            kf.anchor_word_id = near_id
+                        if getattr(kf, "anchor_word_id", None) in deleted_ids: kf.anchor_word_id = _pick(kf.anchor_word_id, sc.id, cut_s_ms)
 
     touched_ids = {ln.id for _, ln in intersecting}
     for act in project.acts:
         for sc in act.scenes:
             for ln in sc.lines:
-                if ln.id in touched_ids:
-                    continue
+                if ln.id in touched_ids: continue
                 if ln.start_ms > cut_s_ms: ln.start_ms = max(0, ln.start_ms - ripple_ms)
                 if ln.end_ms > cut_s_ms: ln.end_ms = max(ln.start_ms + 50, ln.end_ms - ripple_ms)
                 seen: set[int] = set()
                 for coll in ([ln.words] + [getattr(trk, "words", []) or [] for trk in getattr(ln, "voice_tracks", []) or []]):
                     for tok in coll:
                         if id(tok) not in seen and tok.start_ms > cut_s_ms:
-                            tok.start_ms = max(0, tok.start_ms - ripple_ms)
-                            tok.end_ms = max(tok.start_ms + 40, tok.end_ms - ripple_ms)
-                            seen.add(id(tok))
+                            tok.start_ms = max(0, tok.start_ms - ripple_ms); tok.end_ms = max(tok.start_ms + 40, tok.end_ms - ripple_ms); seen.add(id(tok))
 
 
 class WordCutMixin:
@@ -211,9 +209,8 @@ class WordCutMixin:
                     spliced_v, orig_d, new_d = splice_word_cut_waveform(raw_v, int(self.sr * (rel_s / 1000.0)), int(self.sr * (rel_e / 1000.0)), self.sr, crossfade_ms=5.0)
                     dest_p = audio_dir / f"take_{ln_i.id}_{ts_ms + ln_idx}.wav"
                     self._write_cut_take(dest_p, spliced_v, written_paths)
-                    pending_tracks = []
-                    new_audio_path = str(dest_p)
-                    line_cut_ms = max(20, orig_d - new_d)
+                    pending_tracks, new_audio_path = [], str(dest_p)
+                    line_cut_ms = max(20, orig_d - new_d) if (orig_d - new_d) > 0 else 0
                     new_start_ms = max(0, orig_s_ms - shift_b)
                     new_end_ms = new_start_ms + new_d
             except Exception as exc:
@@ -224,6 +221,7 @@ class WordCutMixin:
             total_ripple_ms += line_cut_ms
 
         # Fase 2: aplica atomicamente todas as mutações em memória após todas as gravações terem sucesso.
+        word_scene: Dict[str, str] = {w.id: sc_i.id for sc_i, ln_i, *_ in staged_commits if sc_i is not None for w in ln_i.words}
         for sc_i, ln_i, ln_idx, loc_s, loc_e, shift_b, ln_word_ids, tracks, pending_tracks, new_audio_path, new_start_ms, new_end_ms, line_cut_ms in staged_commits:
             self._apply_pending_tracks(ln_i, pending_tracks, new_audio_path, new_start_ms, new_end_ms)
             target_w = word.id if (word and ln_idx == 0) else None
@@ -235,7 +233,7 @@ class WordCutMixin:
             if sc_i is not None and not any(s.id == sc_i.id for s, _ in touched_scenes):
                 touched_scenes.append((sc_i, loc_s))
 
-        _propagate_ripple_and_anchors(project, intersecting, touched_scenes, deleted_ids, cut_s_ms, cut_e_ms, total_ripple_ms)
+        _propagate_ripple_and_anchors(project, intersecting, touched_scenes, deleted_ids, word_scene, cut_s_ms, cut_e_ms, total_ripple_ms)
         project.selection_start_ms = project.selection_end_ms = None
         if line.words:
             project.selected_word_id, project.cursor_ms = line.words[0].id, line.words[0].start_ms

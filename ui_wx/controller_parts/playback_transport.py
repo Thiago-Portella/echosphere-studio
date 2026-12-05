@@ -53,8 +53,11 @@ def locate_word_at(controller: Any, abs_ms: float) -> Optional[Dict[str, Any]]:
         for sc in act.scenes:
             for ln in sc.lines:
                 if ln.start_ms <= abs_ms <= ln.end_ms and ln.words:
-                    best = ln.words[0]
-                    for w in ln.words:
+                    active_words = [w for w in ln.words if not getattr(w, "deleted", False)]
+                    if not active_words:
+                        continue
+                    best = active_words[0]
+                    for w in active_words:
                         if w.start_ms <= abs_ms:
                             best = w
                     return {"scene": sc, "line": ln, "word": best}
@@ -167,6 +170,19 @@ def pause_playback(controller: Any) -> Dict[str, Any]:
 def select_word_cursor(controller: Any, word_id: str, cursor_ms: int, line_id: str, scene_id: str) -> None:
     if not line_id or not scene_id:
         return
+    get_scenes = getattr(controller, "get_all_scenes", None)
+    scenes = None
+    if callable(get_scenes):
+        scenes = get_scenes()
+    else:
+        proj = getattr(controller, "project", None)
+        acts = getattr(proj, "acts", None) if proj is not None else None
+        if acts is not None:
+            scenes = [sc for act in acts for sc in getattr(act, "scenes", ())]
+    if scenes is not None:
+        target_scene = next((sc for sc in scenes if sc.id == scene_id), None)
+        if target_scene is None or not any(ln.id == line_id for ln in target_scene.lines):
+            return
     same_line = controller.project.selected_line_id == line_id and controller.project.selected_scene_id == scene_id
     was_playing = bool(controller.project.is_playing or controller._play_start_info)
     if was_playing:

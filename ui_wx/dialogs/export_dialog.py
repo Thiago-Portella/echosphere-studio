@@ -125,7 +125,7 @@ class ExportProjectDialog(wx.Dialog):
 
     def _on_subtitles_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
-        if code == wx.WXK_SPACE:
+        if code == wx.WXK_SPACE and not event.AltDown() and not event.ControlDown():
             if not is_auto_repeat(event):
                 sel = self.clb_subtitles.GetSelection()
                 if sel != wx.NOT_FOUND:

@@ -90,7 +90,7 @@ def auto_level_project_dialogues(
         if not (sc_upper == "SCENE" and sel_exists and sc.id != project.selected_scene_id)
         for ln in sc.lines if not getattr(ln, "muted", False) and (not id_set or ln.id in id_set)
     ]
-    pending_updates: List[tuple[DialogueLine, float]] = []
+    pending_updates: List[tuple[DialogueLine, float, float]] = []
     for ln in target_lines:
         sig = audio_engine.precompose_line_monitoring_buffer(project, ln)
         if sig is None or sig.size == 0:
@@ -99,15 +99,25 @@ def auto_level_project_dialogues(
         lufs = float(rep.get("integrated_lufs", rep.get("lufs_integrated", -24.0)))
         dist = 75.0 if ln.spatial_preset in (SpatialPreset.LEFT_FAR, SpatialPreset.RIGHT_FAR, SpatialPreset.OUTSIDE_ROOM) else 0.0
         new_gain = compute_dramatic_auto_level_gain(lufs, target_lufs, ln.text, distance_pct=dist, current_gain_db=ln.gain_db)
-        if abs(new_gain - float(ln.gain_db)) >= 0.2:
-            pending_updates.append((ln, new_gain))
+        delta_db = round(new_gain - float(ln.gain_db), 2)
+        if abs(delta_db) >= 0.2:
+            pending_updates.append((ln, new_gain, delta_db))
     adjusted = len(pending_updates)
     if adjusted:
         record_pro_mutation(project, "Auto-Level Dramático", "AUTO_LEVEL_START", f"Nivelando {adjusted} falas", save=False)
-        for ln, new_gain in pending_updates:
-            ln.gain_db = new_gain
-            for trk in ln.voice_tracks:
-                if trk.enabled: trk.gain_db = new_gain
+        for ln, new_gain, delta_db in pending_updates:
+            spks = {s.strip().upper() for s in (getattr(ln, "speakers", None) or []) if s and s.strip()}
+            trk_spks = {(t.speaker or "").strip().upper() for t in ln.voice_tracks if (t.speaker or "").strip()}
+            enabled_trks = [t for t in ln.voice_tracks if t.enabled]
+            if (len(spks) > 1 or len(trk_spks) > 1) and enabled_trks:
+                # Preserva balanço relativo das faixas em coro sem sobrescrever line.gain_db.
+                for trk in enabled_trks:
+                    trk.gain_db = round(max(-60.0, min(24.0, float(trk.gain_db) + delta_db)), 2)
+                    trk.spatial_explicitly_set = True
+            else:
+                ln.gain_db = new_gain
+                for trk in enabled_trks:
+                    trk.gain_db = new_gain
     audio_engine.invalidate_mix_cache()
     spoken = f"Auto-Level Dramático concluído: {adjusted} fala(s) nivelada(s) para {target_lufs:.1f} LUFS."
     if adjusted: record_pro_mutation(project, None, "AUTO_LEVEL_VOICES", spoken, {"adjusted": adjusted})
@@ -180,13 +190,14 @@ def adjust_contextual_word_or_line_timing(
     dest.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(dest), merged, int(audio_engine.sr))
     audio_engine._wav_ram_cache[str(dest)] = merged
+    old_end_ms = ln.end_ms
     ln.audio_path, ln.cache_hash, ln.words = str(dest), None, new_words
     ln.end_ms = ln.start_ms + int(round((merged.shape[0] / float(audio_engine.sr)) * 1000.0))
     act_trk = ln.get_active_track() if hasattr(ln, "get_active_track") else None
     if act_trk:
         act_trk.audio_file_path, act_trk.cache_hash = str(dest), None
         act_trk.words, act_trk.duration_ms = [w.model_copy() for w in new_words], ln.end_ms - ln.start_ms
-    _shift_subsequent_lines(project, ln.id, applied_ms)
+    _shift_subsequent_lines(project, ln.id, ln.end_ms - old_end_ms)
     audio_engine.invalidate_mix_cache()
     spoken = f"Pausa antes de '{new_words[w_idx].text}' ajustada ({applied_ms:+d} ms)."
     record_pro_mutation(project, None, "INTRA_WORD_PAUSE", spoken, {"line_id": ln.id, "applied_ms": applied_ms})

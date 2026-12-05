@@ -116,6 +116,7 @@ class ExportService:
             return {"ok": False, "spoken": "Projeto vazio: nenhuma cena encontrada para exportar."}
         target_scenes = select_target_scenes(project, all_scenes, opts.scope_str, scene_id)
 
+        effective_sr = int(getattr(audio_engine, "sr", self.sr) or self.sr)
         voice_bus, bg_bus, _ = audio_engine.render_full_mix(project)
         master_bus = voice_bus + bg_bus
         if getattr(project, "master_fx_chain", None):
@@ -126,7 +127,7 @@ class ExportService:
             gain_db=opts.master_gain_db,
             ceiling_dbtp=opts.master_ceil_db,
             mono_check=opts.master_mono_check,
-            sample_rate=getattr(audio_engine, "sr", self.sr),
+            sample_rate=effective_sr,
         )
 
         chapters_embedded = 0
@@ -136,7 +137,7 @@ class ExportService:
         if opts.scope_str == "ALL_SCENES_SEPARATE":
             exported_files, exported_subs, chapters_embedded = export_scenes_separate(
                 project, audio_engine, master_bus, all_scenes, target_scenes, out_path,
-                opts, self.sr, dsp_out, self._write_audio_file,
+                opts, effective_sr, dsp_out, self._write_audio_file,
                 self.generate_subtitles_srt, self.generate_subtitles_vtt, embed_broadcast_and_chapter_metadata,
             )
         else:
@@ -144,27 +145,27 @@ class ExportService:
             t_start_ms, t_end_ms, prefix, lines_for_subs = resolve_consolidated_window(
                 project, opts.scope_str, all_scenes, target_scenes, proj_slug, resolve_ev,
             )
-            s_samp = max(0, int(self.sr * (t_start_ms / 1000.0)))
-            e_samp = min(master_bus.shape[0], int(self.sr * (t_end_ms / 1000.0)))
+            s_samp = max(0, int(effective_sr * (t_start_ms / 1000.0)))
+            e_samp = min(master_bus.shape[0], int(effective_sr * (t_end_ms / 1000.0)))
             if e_samp <= s_samp:
-                e_samp = min(master_bus.shape[0], s_samp + self.sr * 2)
+                e_samp = min(master_bus.shape[0], s_samp + effective_sr * 2)
 
             if opts.delivery_str in ("MASTER_STEREO", "MASTER"):
                 exported_files, chapters_embedded = export_master_stereo(
                     project, audio_engine, master_bus, all_scenes, target_scenes, out_path, prefix,
-                    s_samp, e_samp, t_start_ms, t_end_ms, opts, self.sr, dsp_out,
+                    s_samp, e_samp, t_start_ms, t_end_ms, opts, effective_sr, dsp_out,
                     self._write_audio_file, embed_broadcast_and_chapter_metadata,
                 )
             elif opts.delivery_str in ("FOUR_STEMS", "STEMS"):
                 exported_files = export_four_stems(
                     audio_engine, voice_bus, bg_bus, out_path, prefix, s_samp, e_samp,
-                    opts, self.sr, dsp_out, self._write_audio_file,
+                    opts, effective_sr, dsp_out, self._write_audio_file,
                     project=project, all_scenes=all_scenes, target_scenes=target_scenes, t_end_ms=t_end_ms,
                 )
             elif opts.delivery_str in ("ISOLATED_CHARACTERS", "CHARACTERS"):
                 exported_files = export_isolated_characters(
                     project, audio_engine, target_scenes, lines_for_subs, out_path, prefix,
-                    t_start_ms, e_samp - s_samp, opts, self.sr, dsp_out, self._write_audio_file,
+                    t_start_ms, e_samp - s_samp, opts, effective_sr, dsp_out, self._write_audio_file,
                 )
 
             exported_subs = write_consolidated_subtitles(

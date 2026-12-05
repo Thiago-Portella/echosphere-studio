@@ -43,7 +43,6 @@ def api_create_scene(req: SceneCreateRequest) -> Dict[str, Any]:
     pos = "before" if str(req.position or "after").strip().lower() == "before" else "after"
     insert_idx = max(0, anchor_idx if pos == "before" else anchor_idx + 1)
 
-    state.push_undo(f"Criação da cena '{req.title}'")
     new_sc_id = f"scene-{uuid.uuid4().hex[:6]}"
     spk = (req.initial_speaker or "NARRADOR").strip().upper()
     txt = (req.initial_text or "Nova cena iniciada.").strip()
@@ -63,6 +62,7 @@ def api_create_scene(req: SceneCreateRequest) -> Dict[str, Any]:
         lines=new_lines,
         scene_events=[],
     )
+    state.push_undo(f"Criação da cena '{req.title}'")
     act.scenes.insert(insert_idx, new_scene)
     recalculate_all_scene_timings(state.project)
 

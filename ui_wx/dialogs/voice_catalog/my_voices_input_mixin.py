@@ -53,7 +53,7 @@ class MyVoicesInputMixin:
                 self.delete_selected_my_voice()
             return
 
-        if code in (wx.WXK_DOWN, wx.WXK_UP, wx.WXK_PAGEDOWN, wx.WXK_PAGEUP):
+        if not alt and not ctrl and code in (wx.WXK_DOWN, wx.WXK_UP, wx.WXK_PAGEDOWN, wx.WXK_PAGEUP):
             if not self.my_voices:
                 self._announce_my_voice(-1)
                 return
@@ -65,7 +65,7 @@ class MyVoicesInputMixin:
             self._announce_my_voice(self.my_selected_idx)
             return
 
-        if not is_in_search and code in (wx.WXK_HOME, wx.WXK_END):
+        if not is_in_search and not alt and not ctrl and code in (wx.WXK_HOME, wx.WXK_END):
             if not self.my_voices:
                 self._announce_my_voice(-1)
                 return
@@ -74,11 +74,11 @@ class MyVoicesInputMixin:
             self._announce_my_voice(self.my_selected_idx)
             return
 
-        if not is_in_search and code in (wx.WXK_LEFT, wx.WXK_RIGHT):
+        if not is_in_search and not alt and not ctrl and code in (wx.WXK_LEFT, wx.WXK_RIGHT):
             self._announce_my_voice(self.my_selected_idx if self.my_voices else -1)
             return
 
-        if code == wx.WXK_SPACE:
+        if not alt and code == wx.WXK_SPACE:
             if is_in_search and not ctrl and bool(self.my_search_input.GetValue().strip()):
                 event.Skip()
                 return
@@ -91,7 +91,7 @@ class MyVoicesInputMixin:
                 self._announce_my_voice_details(self.my_selected_idx)
             return
 
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if not alt and code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             if not rep:
                 if shift:
                     self._append_my_voice_layer()

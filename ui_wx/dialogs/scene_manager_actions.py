@@ -33,13 +33,15 @@ def handle_scene_char_hook(dlg: Any, event: wx.KeyEvent) -> None:
         if not is_rep:
             res = dlg.ctrl.undo()
             dlg.refresh_scenes()
-            dlg.ctrl.announce(res.get("spoken", "Desfeito."), assertive=True)
+            if not (isinstance(res, dict) and res.get("spoken")):
+                dlg.ctrl.announce("Desfeito.", assertive=True)
         return
     if (ctrl and not shift and code == ord("Y")) or (ctrl and shift and code == ord("Z")):
         if not is_rep:
             res = dlg.ctrl.redo()
             dlg.refresh_scenes()
-            dlg.ctrl.announce(res.get("spoken", "Refeito."), assertive=True)
+            if not (isinstance(res, dict) and res.get("spoken")):
+                dlg.ctrl.announce("Refeito.", assertive=True)
         return
     event.Skip()
 
@@ -52,21 +54,21 @@ def handle_scene_list_key_down(dlg: Any, event: wx.KeyEvent) -> None:
         dlg._move_selection(1); return
     if code == wx.WXK_UP and not alt and not ctrl:
         dlg._move_selection(-1); return
-    if (alt and code == wx.WXK_UP) or code == ord("["):
+    if (alt and not ctrl and code == wx.WXK_UP) or (code == ord("[") and not alt and not ctrl):
         dlg._reorder_selected_scene(-1); return
-    if (alt and code == wx.WXK_DOWN) or code == ord("]"):
+    if (alt and not ctrl and code == wx.WXK_DOWN) or (code == ord("]") and not alt and not ctrl):
         dlg._reorder_selected_scene(1); return
-    if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+    if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not alt and not ctrl:
         dlg._jump_and_close(); return
-    if code == wx.WXK_INSERT:
+    if code == wx.WXK_INSERT and not alt:
         dlg._create_new_scene(before=shift); return
-    if code == ord("D") and not ctrl:
+    if code == ord("D") and not ctrl and not alt:
         dlg._split_at_current_line(); return
-    if code == ord("M") and not ctrl:
+    if code == ord("M") and not ctrl and not alt:
         dlg._merge_selected_scene(); return
-    if code in (wx.WXK_F2, ord("E")) and not ctrl:
+    if code in (wx.WXK_F2, ord("E")) and not ctrl and not alt:
         dlg._edit_selected_scene(); return
-    if code == wx.WXK_DELETE:
+    if code == wx.WXK_DELETE and not alt:
         dlg._delete_selected_scene(); return
     event.Skip()
 

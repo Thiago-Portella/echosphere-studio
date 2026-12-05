@@ -249,6 +249,7 @@ def test_purge_orphan_takes_moves_to_trash_protects_custom_ir_and_aborts_on_sqli
         assert res_spy["ok"] is True
         db_uri = str(captured_connect.get("database", ""))
         assert db_uri.endswith("?mode=ro&immutable=1")
+        assert not Path(f"{monkeypatch_base / 'data' / 'echosphere.db'}-wal").exists()
         assert db_uri.startswith("file:")
         assert captured_connect.get("uri") is True
         assert captured_connect.get("timeout") == 5.0

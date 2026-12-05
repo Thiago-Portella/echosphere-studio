@@ -203,11 +203,11 @@ class CycleDropdownDialog(wx.Dialog):
         event.Skip()
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        if code == ord("H") and self.FindFocus() is self.listbox and not event.ControlDown() and not event.AltDown():
+        code, ctrl, alt = event.GetKeyCode(), event.ControlDown(), event.AltDown()
+        if code == ord("H") and self.FindFocus() is self.listbox and not ctrl and not alt:
             self._announce_current_details(); return
         step_map = {wx.WXK_DOWN: (1, True), wx.WXK_UP: (-1, True), wx.WXK_PAGEDOWN: (5, False), wx.WXK_PAGEUP: (-5, False)}
-        if code in step_map:
+        if not alt and not ctrl and code in step_map:
             self.move_selection(*step_map[code]); return
         event.Skip()
 

@@ -196,13 +196,13 @@ class VoiceTracksDialog(VoiceTracksActionsMixin, wx.Dialog):
         ch = chr(uni).lower() if uni != wx.WXK_NONE and 32 <= uni <= 126 else ""
         shift, ctrl, alt, rep = event.ShiftDown(), event.ControlDown(), event.AltDown(), is_auto_repeat(event)
 
-        if code in (wx.WXK_DOWN, wx.WXK_UP):
+        if not ctrl and not alt and code in (wx.WXK_DOWN, wx.WXK_UP):
             self.move_selection(1 if code == wx.WXK_DOWN else -1); return
-        if code == wx.WXK_SPACE:
+        if not ctrl and not alt and code == wx.WXK_SPACE:
             if not rep:
                 self.action_toggle_track()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if not ctrl and not alt and code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             if not rep:
                 self.action_set_primary()
             return

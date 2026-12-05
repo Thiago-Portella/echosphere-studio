@@ -165,39 +165,36 @@ class GenerateSfxDialog(wx.Dialog):
 
         is_sync = bool(getattr(self.controller, "run_generation_sync", False))
 
-        def _say(msg: str) -> None:
-            if is_sync:
+        def _complete_on_ui(res: Optional[Dict[str, Any]], err: Optional[Exception]) -> None:
+            if not is_window_alive(self):
+                return
+            self.is_generating = False
+            if err is not None:
+                self.controller.announce(f"Erro na geração de SFX: {err}", assertive=True)
+                self._recover_after_failure()
+                return
+            if isinstance(res, dict) and res.get("ok"):
+                ev = res.get("anchored_event") or res.get("event")
+                self.anchored_event = ev
+                self.generated_event = ev
+                msg = res.get("spoken") or f"Efeito sonoro gerado com sucesso: '{payload['prompt']}'."
                 self.controller.announce(msg, assertive=True)
-            else:
-                def _say_safe() -> None:
-                    if is_window_alive(self):
-                        self.controller.announce(msg, assertive=True)
-                wx.CallAfter(_say_safe)
-
-        def _invoke_success(res: Dict[str, Any]) -> None:
-            if is_window_alive(self) and self.on_success:
-                self.on_success(res)
+                if self.on_success:
+                    self.on_success(res)
+                self._finish_and_close()
+                return
+            fail_msg = (res.get("spoken") if isinstance(res, dict) else None) or "Falha ao gerar efeito sonoro na ElevenLabs."
+            self.controller.announce(fail_msg, assertive=True)
+            self._recover_after_failure()
 
         def _do_generate() -> None:
-            succeeded = False
+            res: Optional[Dict[str, Any]] = None
+            err: Optional[Exception] = None
             try:
                 res = self.controller.generate_sfx(payload)
-                if res.get("ok"):
-                    succeeded = True
-                    ev = res.get("anchored_event") or res.get("event")
-                    self.anchored_event = ev
-                    self.generated_event = ev
-                    msg = res.get("spoken") or f"Efeito sonoro gerado com sucesso: '{payload['prompt']}'."
-                    _say(msg)
-                    if self.on_success:
-                        _invoke_success(res) if is_sync else wx.CallAfter(_invoke_success, res)
-                else:
-                    _say(res.get("spoken") or "Falha ao gerar efeito sonoro na ElevenLabs.")
             except Exception as ex:
-                _say(f"Erro na geração de SFX: {ex}")
-            finally:
-                done_cb = self._finish_and_close if succeeded else self._recover_after_failure
-                done_cb() if is_sync else wx.CallAfter(done_cb)
+                err = ex
+            _complete_on_ui(res, err) if is_sync else wx.CallAfter(_complete_on_ui, res, err)
 
         if is_sync:
             _do_generate()

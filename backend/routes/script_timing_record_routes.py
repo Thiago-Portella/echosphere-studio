@@ -26,14 +26,14 @@ def adjust_script_timing(req: ScriptAdjustTimingRequest) -> Dict[str, Any]:
         "Ajuste de pausa dramática / timing entre falas",
         coalesce_key=build_undo_coalesce_key("timing", timing_target, "gap"),
     )
-    res = state.audio_engine.adjust_line_dramatic_pause(
-        state.project,
-        line_id=req.line_id,
-        delta_ms=req.delta_ms,
-        abs_gap_ms=req.abs_gap_ms,
-        line_ids=req.line_ids,
-        auto_preview=req.auto_preview,
-    )
+    try:
+        res = state.audio_engine.adjust_line_dramatic_pause(
+            state.project, line_id=req.line_id, delta_ms=req.delta_ms,
+            abs_gap_ms=req.abs_gap_ms, line_ids=req.line_ids, auto_preview=req.auto_preview,
+        )
+    except Exception:
+        abort_coalesced_undo(undo_tx)
+        raise
     after_starts = [ln.start_ms for act in state.project.acts for sc in act.scenes for ln in sc.lines]
     no_op_limit = bool(res.get("hit_limit") and before_starts == after_starts)
     if not res.get("ok") or no_op_limit:
@@ -168,17 +168,16 @@ def stop_mic_recording(
     is_overdub = getattr(state.audio_engine, "is_overdub", False)
     undo_label = "Gravação de overdub (camada de voz)" if (is_overdub or req_as_layer) else "Gravação de voz por microfone"
     saved_redo = state.push_undo(undo_label)
-
-    res = state.audio_engine.stop_recording(state.project, state.whisper, as_layer=req_as_layer, label=req_label)
+    try:
+        res = state.audio_engine.stop_recording(state.project, state.whisper, as_layer=req_as_layer, label=req_label)
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     event_category = "OVERDUB_RECORD_STOP" if is_overdub else "RECORD_STOP"
     state.telemetry.record_event(
         {
-            "category": event_category,
-            "source": "BACKEND",
-            "active_panel": "SCRIPT",
-            "cursor_ms": state.project.cursor_ms,
-            "summary": res.get("spoken", "Gravação finalizada"),
-            "details": res,
+            "category": event_category, "source": "BACKEND", "active_panel": "SCRIPT",
+            "cursor_ms": state.project.cursor_ms, "summary": res.get("spoken", "Gravação finalizada"), "details": res,
         }
     )
     if res.get("ok"):
@@ -213,11 +212,14 @@ def import_audio_to_script(
     speaker_name = line.speaker if line else (opt_speaker or "Locutor")
     action_label = f"Importação de nova camada de áudio para {speaker_name}" if opt_as_layer else f"Importação de áudio para fala de {speaker_name}"
     saved_redo = state.push_undo(action_label)
-
-    res = state.audio_engine.import_audio_file(
-        state.project, state.whisper, source_path=target_file, line_id=target_line_id,
-        scene_id=opt_scene_id, speaker=opt_speaker, as_layer=opt_as_layer, label=opt_label,
-    )
+    try:
+        res = state.audio_engine.import_audio_file(
+            state.project, state.whisper, source_path=target_file, line_id=target_line_id,
+            scene_id=opt_scene_id, speaker=opt_speaker, as_layer=opt_as_layer, label=opt_label,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=action_label)
+        raise
     if res.get("ok"):
         state.telemetry.record_event(
             {

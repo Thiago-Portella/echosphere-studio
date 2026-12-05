@@ -145,21 +145,21 @@ class CommandPaletteDialog(wx.Dialog):
         event.Skip()
 
     def _on_list_key_down(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        if code == wx.WXK_DOWN:
+        code, ctrl, alt = event.GetKeyCode(), event.ControlDown(), event.AltDown()
+        if not alt and not ctrl and code == wx.WXK_DOWN:
             self.move_selection(1)
             return
-        if code == wx.WXK_UP:
+        if not alt and not ctrl and code == wx.WXK_UP:
             self.move_selection(-1)
             return
         event.Skip()
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        if code == wx.WXK_DOWN:
+        code, ctrl, alt = event.GetKeyCode(), event.ControlDown(), event.AltDown()
+        if not alt and not ctrl and code == wx.WXK_DOWN:
             self.move_selection(1)
             return
-        if code == wx.WXK_UP:
+        if not alt and not ctrl and code == wx.WXK_UP:
             self.move_selection(-1)
             return
         if code == wx.WXK_TAB and not event.ShiftDown():

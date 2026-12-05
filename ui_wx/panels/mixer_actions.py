@@ -179,19 +179,20 @@ def handle_mixer_key_down(panel: Any, event: wx.KeyEvent) -> None:
         panel.toggle_solo(); return
     if code == ord("H") and not ctrl and not alt:
         panel.announce_mix_health(); return
-    if panel.vertical_inspection_mode:
-        if code in (wx.WXK_UP, wx.WXK_DOWN):
-            panel.adjust_selected_gain((0.5 if shift else 1.5) * (1 if code == wx.WXK_UP else -1)); return
-        if code in (wx.WXK_LEFT, wx.WXK_RIGHT):
-            panel.adjust_selected_pan((0.02 if shift else 0.10) * (1 if code == wx.WXK_RIGHT else -1)); return
-    else:
-        if code in (wx.WXK_UP, wx.WXK_DOWN):
-            nxt = max(0, panel.selected_idx - 1) if code == wx.WXK_UP else min(len(STEM_ORDER), panel.selected_idx + 1)
-            if nxt != panel.selected_idx:
-                panel.selected_idx = nxt; panel.sync_from_project(); panel.announce_current_layer()
-            return
-        if code in (wx.WXK_LEFT, wx.WXK_RIGHT):
-            panel.adjust_selected_gain((0.5 if shift else 1.5) * (1 if code == wx.WXK_RIGHT else -1)); return
+    if not ctrl and not alt:
+        if panel.vertical_inspection_mode:
+            if code in (wx.WXK_UP, wx.WXK_DOWN):
+                panel.adjust_selected_gain((0.5 if shift else 1.5) * (1 if code == wx.WXK_UP else -1)); return
+            if code in (wx.WXK_LEFT, wx.WXK_RIGHT):
+                panel.adjust_selected_pan((0.02 if shift else 0.10) * (1 if code == wx.WXK_RIGHT else -1)); return
+        else:
+            if code in (wx.WXK_UP, wx.WXK_DOWN):
+                nxt = max(0, panel.selected_idx - 1) if code == wx.WXK_UP else min(len(STEM_ORDER), panel.selected_idx + 1)
+                if nxt != panel.selected_idx:
+                    panel.selected_idx = nxt; panel.sync_from_project(); panel.announce_current_layer()
+                return
+            if code in (wx.WXK_LEFT, wx.WXK_RIGHT):
+                panel.adjust_selected_gain((0.5 if shift else 1.5) * (1 if code == wx.WXK_RIGHT else -1)); return
     event.Skip()
 
 

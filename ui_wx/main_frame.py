@@ -177,6 +177,13 @@ class EchosphereMainFrame(wx.Frame):
     def _record_key_dispatch_perf(self, key_name: Optional[str], t0: float) -> None: kh_mod.record_key_dispatch_perf(self, key_name, t0)
 
     def _on_close(self, event: wx.CloseEvent) -> None:
+        has_gen = bool(self.controller.gen_active is not None or self.controller.gen_queue)
+        if has_gen and event.CanVeto():
+            event.Veto()
+            self.controller.announce(
+                "Há uma geração de voz em andamento na fila. Aguarde a conclusão antes de fechar o Echosphere Studio."
+            )
+            return
         try:
             sp_timer = getattr(getattr(self, "script_panel", None), "_preview_timer", None)
             if sp_timer is not None:

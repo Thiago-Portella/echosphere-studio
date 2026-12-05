@@ -58,16 +58,17 @@ def preview_community_voice(req: ElevenLabsCommunityPreviewRequest) -> Dict[str,
 
 @router.post("/api/elevenlabs/community/add")
 def add_community_voice(req: ElevenLabsCommunityAddRequest) -> Dict[str, Any]:
-    saved_redo = state.push_undo(f"Adição da voz '{req.new_name}' da comunidade")
-    res = state.elevenlabs.add_community_voice_to_account(
-        project=state.project,
-        public_owner_id=req.public_owner_id,
-        voice_id=req.voice_id,
-        new_name=req.new_name,
-        target_speaker=req.target_speaker,
-        as_layer=bool(req.as_layer),
-        active_panel=req.active_panel,
-    )
+    undo_label = f"Adição da voz '{req.new_name}' da comunidade"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = state.elevenlabs.add_community_voice_to_account(
+            project=state.project, public_owner_id=req.public_owner_id, voice_id=req.voice_id,
+            new_name=req.new_name, target_speaker=req.target_speaker,
+            as_layer=bool(req.as_layer), active_panel=req.active_panel,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok"):
         state.auto_save()
     else:
@@ -138,16 +139,16 @@ def regenerate_elevenlabs_segment(req: ElevenLabsRegenerateSegmentRequest) -> Di
 def api_append_voice_layer(req: ElevenLabsAppendLayerRequest) -> Dict[str, Any]:
     _, line = state.elevenlabs._find_line_and_scene(state.project, req.line_id)
     speaker_name = line.speaker if line else "Personagem"
-    saved_redo = state.push_undo(f"Adição de camada de voz '{req.voice_name}' na fala de {speaker_name}")
-    res = state.elevenlabs.append_voice_layer(
-        state.project,
-        line_id=req.line_id,
-        voice_id=req.voice_id,
-        voice_name=req.voice_name,
-        speaker=req.speaker,
-        spatial_preset=req.spatial_preset,
-        active_panel=req.active_panel or "VOICE_EXPLORER",
-    )
+    undo_label = f"Adição de camada de voz '{req.voice_name}' na fala de {speaker_name}"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = state.elevenlabs.append_voice_layer(
+            state.project, line_id=req.line_id, voice_id=req.voice_id, voice_name=req.voice_name,
+            speaker=req.speaker, spatial_preset=req.spatial_preset, active_panel=req.active_panel or "VOICE_EXPLORER",
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok"):
         state.auto_save()
     else:
@@ -159,14 +160,14 @@ def api_append_voice_layer(req: ElevenLabsAppendLayerRequest) -> Dict[str, Any]:
 def generate_elevenlabs_line(req: ElevenLabsGenerateLineRequest) -> Dict[str, Any]:
     undo_label = "Geração de novo take de voz na fala" if req.force_new_take else "Síntese de voz da fala"
     saved_redo = state.push_undo(undo_label)
-    res = state.elevenlabs.generate_dialogue_line(
-        state.project,
-        line_id=req.line_id,
-        force_new_take=req.force_new_take,
-        auto_play=req.auto_play,
-        active_panel=req.active_panel,
-        speaker=req.speaker,
-    )
+    try:
+        res = state.elevenlabs.generate_dialogue_line(
+            state.project, line_id=req.line_id, force_new_take=req.force_new_take,
+            auto_play=req.auto_play, active_panel=req.active_panel, speaker=req.speaker,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok", True):
         state.auto_save()
     else:

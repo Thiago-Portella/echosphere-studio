@@ -151,21 +151,23 @@ class DuckingConfigDialog(wx.Dialog):
 
     def _on_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
-        shift = event.ShiftDown()
-        ctrl = event.ControlDown()
+        shift, ctrl, alt = event.ShiftDown(), event.ControlDown(), event.AltDown()
         is_rep = is_auto_repeat(event)
 
-        if code == wx.WXK_DOWN:
+        if alt:
+            event.Skip()
+            return
+        if code == wx.WXK_DOWN and not ctrl:
             self.selected_index = (self.selected_index + 1) % len(self.PARAM_SPECS)
             self.refresh_list()
             self._announce_current()
             return
-        if code == wx.WXK_UP:
+        if code == wx.WXK_UP and not ctrl:
             self.selected_index = (self.selected_index - 1) % len(self.PARAM_SPECS)
             self.refresh_list()
             self._announce_current()
             return
-        if code in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_SPACE):
+        if code in (wx.WXK_LEFT, wx.WXK_RIGHT) or (code == wx.WXK_SPACE and not ctrl):
             if is_rep and (code == wx.WXK_SPACE or self.PARAM_SPECS[self.selected_index]["kind"] == "bool"):
                 return
             direction = -1 if code == wx.WXK_LEFT else 1
@@ -175,7 +177,7 @@ class DuckingConfigDialog(wx.Dialog):
             if not is_rep:
                 self._reset_defaults()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not ctrl:
             if not is_rep:
                 self._close_dialog()
             return

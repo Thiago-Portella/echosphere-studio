@@ -170,7 +170,7 @@ class DesignTabMixin:
             self.controller.announce(spoken_res)
 
     def _on_design_key_down(self, event: wx.KeyEvent) -> None:
-        if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if not event.AltDown() and event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             if not facade_is_auto_repeat(event):
                 self._generate_design_takes()
             return
@@ -187,7 +187,7 @@ class DesignTabMixin:
             wx.WXK_HOME: 0,
             wx.WXK_END: max(0, len(self.design_takes) - 1),
         }
-        if code in nav_targets and self.design_takes:
+        if not alt and not ctrl and code in nav_targets and self.design_takes:
             self.design_selected_take_idx = nav_targets[code]
             self._populate_design_takes()
             self.controller.announce(self._format_design_take_announcement(self.design_selected_take_idx))
@@ -196,11 +196,11 @@ class DesignTabMixin:
             if not rep:
                 self._generate_design_takes()
             return
-        if code == wx.WXK_SPACE:
+        if not alt and code == wx.WXK_SPACE:
             if not rep:
                 self._preview_design_take()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if not alt and code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             if not rep:
                 safe_focus(self.design_name_input, select_all=True)
                 self.controller.record_focus_change("voice-design-name-input", "VOICE_DESIGN")
@@ -211,7 +211,7 @@ class DesignTabMixin:
         event.Skip()
 
     def _on_design_name_key_down(self, event: wx.KeyEvent) -> None:
-        if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if not event.AltDown() and event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             if not facade_is_auto_repeat(event):
                 self._save_design_take()
             return

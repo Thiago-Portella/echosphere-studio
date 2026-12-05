@@ -95,10 +95,14 @@ class _FakeController:
         self.state_notified += 1
 
     def undo(self) -> Dict[str, Any]:
-        return {"spoken": "Ação desfeita."}
+        spoken = "Ação desfeita."
+        self.announce(spoken, assertive=True)
+        return {"ok": True, "spoken": spoken}
 
     def redo(self) -> Dict[str, Any]:
-        return {"spoken": "Ação refeita."}
+        spoken = "Ação refeita."
+        self.announce(spoken, assertive=True)
+        return {"ok": True, "spoken": spoken}
 
 
 class _DummyProfileDialog(wx.Dialog, VoiceProfileControlsMixin):

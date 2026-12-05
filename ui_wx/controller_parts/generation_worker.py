@@ -13,6 +13,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def process_gen_queue_worker(controller: Any) -> None:
+    batch_project_id = getattr(controller.project, "id", None)
     while True:
         with controller._gen_lock:
             if controller.gen_active is not None:
@@ -23,15 +24,36 @@ def process_gen_queue_worker(controller: Any) -> None:
                 controller._dispatch_ui(controller._notify_state_change)
                 return
             job = controller.gen_queue.pop(0)
+            current_project_id = getattr(controller.project, "id", None)
+            job_project_id = (
+                job.get("project_id")
+                if isinstance(job, dict)
+                else getattr(job, "project_id", None)
+            )
+            expected_project_id = job_project_id if job_project_id is not None else batch_project_id
+            if expected_project_id is not None and current_project_id != expected_project_id:
+                controller.gen_queue.clear()
+                controller.gen_done_count = 0
+                controller.gen_batch_total = 0
+                controller._dispatch_ui(controller._notify_state_change)
+                return
             controller.gen_active = job
 
         controller._dispatch_ui(controller._notify_state_change)
 
-        started_project_id = getattr(controller.project, "id", None)
+        started_project_id = expected_project_id if expected_project_id is not None else getattr(controller.project, "id", None)
 
         ok = False
         spoken = ""
         try:
+            if getattr(controller.project, "id", None) != started_project_id:
+                with controller._gen_lock:
+                    controller.gen_active = None
+                    controller.gen_queue.clear()
+                    controller.gen_done_count = 0
+                    controller.gen_batch_total = 0
+                controller._dispatch_ui(controller._notify_state_change)
+                return
             if job.kind == "segment":
                 res = bm.regenerate_elevenlabs_segment(
                     bm.ElevenLabsRegenerateSegmentRequest(
@@ -61,13 +83,19 @@ def process_gen_queue_worker(controller: Any) -> None:
             ok = False
             spoken = f"Falha ao gerar {job.label}."
 
+        same_project = getattr(controller.project, "id", None) == started_project_id
         with controller._gen_lock:
-            controller.gen_done_count += 1
             controller.gen_active = None
+            if not same_project:
+                controller.gen_queue.clear()
+                controller.gen_done_count = 0
+                controller.gen_batch_total = 0
+                controller._dispatch_ui(controller._notify_state_change)
+                return
+            controller.gen_done_count += 1
             remaining = len(controller.gen_queue)
 
-        same_project = getattr(controller.project, "id", None) == started_project_id
-        info = controller.find_line_info(job.line_id) if same_project else None
+        info = controller.find_line_info(job.line_id)
         if ok:
             pos = f" (fala {info['l_idx'] + 1})" if info else ""
             spoken = (
@@ -86,6 +114,9 @@ def process_gen_queue_worker(controller: Any) -> None:
             info_val: Optional[Dict[str, Any]] = info,
             proj_id_val: Any = started_project_id,
         ) -> None:
+            if getattr(controller.project, "id", None) != proj_id_val:
+                controller._notify_state_change()
+                return
             if controller.project.settings.earcons_enabled:
                 try:
                     bm.api_play_earcon(bm.EarconRequest(kind="marker" if ok_val else "clip"))

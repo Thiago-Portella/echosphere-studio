@@ -64,7 +64,7 @@ class CommunityInputMixin:
                 self.prev_comm_page_block() if code == wx.WXK_LEFT else self.next_comm_page_or_load_more()
             return
 
-        if code in (wx.WXK_DOWN, wx.WXK_UP, wx.WXK_PAGEDOWN, wx.WXK_PAGEUP):
+        if not alt and not ctrl and code in (wx.WXK_DOWN, wx.WXK_UP, wx.WXK_PAGEDOWN, wx.WXK_PAGEUP):
             if not self.comm_voices:
                 self._announce_comm_voice(-1)
                 return
@@ -92,7 +92,7 @@ class CommunityInputMixin:
             self._announce_comm_voice(self.comm_selected_idx)
             return
 
-        if not is_in_search and code in (wx.WXK_HOME, wx.WXK_END):
+        if not is_in_search and not alt and not ctrl and code in (wx.WXK_HOME, wx.WXK_END):
             if not self.comm_voices:
                 self._announce_comm_voice(-1)
                 return
@@ -100,11 +100,11 @@ class CommunityInputMixin:
             self._announce_comm_voice(self.comm_selected_idx)
             return
 
-        if not is_in_search and code in (wx.WXK_LEFT, wx.WXK_RIGHT):
+        if not is_in_search and not alt and not ctrl and code in (wx.WXK_LEFT, wx.WXK_RIGHT):
             self._announce_comm_voice(self.comm_selected_idx if self.comm_voices else -1)
             return
 
-        if code == wx.WXK_SPACE:
+        if not alt and code == wx.WXK_SPACE:
             if is_in_search and not ctrl and bool(self.comm_search_input.GetValue().strip()):
                 event.Skip()
                 return
@@ -117,7 +117,7 @@ class CommunityInputMixin:
                 self._announce_comm_voice_details(self.comm_selected_idx)
             return
 
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if not alt and code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             if rep:
                 return
             if is_in_search and not ctrl and not shift and self._comm_debounce_timer.IsRunning():

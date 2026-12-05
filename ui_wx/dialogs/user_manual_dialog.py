@@ -176,16 +176,16 @@ class UserManualDialog(wx.Dialog):
 
     def _on_search_key_down(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
-        self.move_selection(*_NAV_STEPS[code]) if code in _NAV_STEPS else event.Skip()
+        self.move_selection(*_NAV_STEPS[code]) if (code in _NAV_STEPS and not event.AltDown() and not event.ControlDown()) else event.Skip()
 
     def _on_list_key_down(self, event: wx.KeyEvent) -> None:
-        code = event.GetKeyCode()
-        if code in _NAV_STEPS: self.move_selection(*_NAV_STEPS[code]); return
-        if code in (wx.WXK_HOME, wx.WXK_END): self.set_selection_index(0 if code == wx.WXK_HOME else max(0, len(self.filtered_topics) - 1)); return
-        if code in (wx.WXK_LEFT, wx.WXK_RIGHT):
+        code, no_mod = event.GetKeyCode(), (not event.AltDown() and not event.ControlDown())
+        if no_mod and code in _NAV_STEPS: self.move_selection(*_NAV_STEPS[code]); return
+        if no_mod and code in (wx.WXK_HOME, wx.WXK_END): self.set_selection_index(0 if code == wx.WXK_HOME else max(0, len(self.filtered_topics) - 1)); return
+        if no_mod and code in (wx.WXK_LEFT, wx.WXK_RIGHT):
             msg = format_topic_for_speech(self.filtered_topics[self.selected_idx], self.selected_idx, len(self.filtered_topics)) if self.filtered_topics else "Nenhum tópico encontrado para a busca atual."
             self.controller.announce(msg, assertive=True); return
-        if code == wx.WXK_SPACE: self.read_selected_topic(); return
+        if no_mod and code == wx.WXK_SPACE: self.read_selected_topic(); return
         event.Skip()
 
     def read_selected_topic(self) -> None:

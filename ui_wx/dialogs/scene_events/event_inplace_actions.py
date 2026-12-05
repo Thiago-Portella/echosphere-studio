@@ -118,6 +118,7 @@ def adjust_gain_selected(dlg: Any, delta_db: float) -> None:
 
 
 def adjust_pan_selected(dlg: Any, delta_pan: float, is_end: bool = False) -> None:
+    """Cala o NVDA durante o ajuste de pan, falando apenas ao atingir os limites (-1.0 / +1.0)."""
     ev = dlg._current_event()
     if not ev:
         return
@@ -129,10 +130,19 @@ def adjust_pan_selected(dlg: Any, delta_pan: float, is_end: bool = False) -> Non
         event_id=ev.id, delta_pan_end=delta_pan if is_end else None,
         delta_pan=None if is_end else delta_pan, auto_preview=not use_deb, active_panel="SCRIPT",
     )
-    upd_fn(req)
+    res = upd_fn(req) or {}
     dlg.refresh_events(preserve_event_id=ev.id)
-    if use_deb:
+    hit_limit = res.get("hit_limit") if isinstance(res, dict) else None
+    limit_spoken = (res.get("limit_spoken") or "") if isinstance(res, dict) else ""
+    if use_deb and not hit_limit:
         dlg._schedule_debounced_preview(ev.id)
+    if hit_limit or limit_spoken:
+        msg = limit_spoken or (
+            "Limite esquerdo atingido (-1.0)."
+            if (hit_limit == "MIN" or (hit_limit != "MAX" and delta_pan < 0))
+            else "Limite direito atingido (+1.0)."
+        )
+        dlg.ctrl.announce(msg, assertive=True)
 
 
 def adjust_offset_selected(dlg: Any, delta_ms: int) -> None:

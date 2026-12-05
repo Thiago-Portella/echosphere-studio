@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List
@@ -22,6 +23,8 @@ from backend.routes.vst_chain_resolver import (
     sync_voice_fx_chain_from_bus,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def get_fx_presets_file() -> Path:
     return get_app_state().base_dir / "data" / "fx_chain_presets.json"
@@ -36,8 +39,8 @@ def load_all_fx_presets() -> List[Dict[str, Any]]:
             if isinstance(raw, list):
                 state.project_service.kv_repo.replace_user_fx_presets(raw)
                 f_path.unlink(missing_ok=True)
-        except Exception as _exc:
-            _ = _exc
+        except Exception as exc:
+            logger.warning("Falha ao migrar presets legados de %s: %s", f_path, exc)
     for item in state.project_service.kv_repo.list_user_fx_presets():
         item["factory"] = False
         presets.append(item)
@@ -107,7 +110,6 @@ def apply_vst_chain_preset_impl(req: VstPresetApplyRequest) -> Dict[str, Any]:
     if not target:
         return {"ok": False, "spoken": "Preset de cadeia não encontrado."}
 
-    state.push_undo(f"Aplicação do preset de efeitos '{target['name']}'")
     new_instances: List[PluginInstance] = []
     for p_spec in target.get("plugins", []):
         pid = p_spec.get("plugin_id", "")
@@ -123,6 +125,7 @@ def apply_vst_chain_preset_impl(req: VstPresetApplyRequest) -> Dict[str, Any]:
                 param.value = max(param.min_value, min(param.max_value, float(param_overrides[param.id])))
         new_instances.append(inst)
 
+    state.push_undo(f"Aplicação do preset de efeitos '{target['name']}'")
     if req.replace_existing:
         chain.clear()
         chain.extend(new_instances)

@@ -173,7 +173,7 @@ class VoiceFilterDialog(wx.Dialog):
             safe_focus(next_lb)
             self.controller.announce(f"Filtro {next_idx + 1} de {len(self.filter_lists)} — {next_title}: {next_opts[sel]['label']} ({sel + 1} de {len(next_opts)}).")
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE) and not event.AltDown() and not event.ControlDown():
             if not is_auto_repeat(event):
                 self._apply_and_close()
             return
@@ -189,7 +189,7 @@ class VoiceFilterDialog(wx.Dialog):
             if not rep:
                 self._reset_and_apply()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.AltDown() and not event.ControlDown():
             focused = wx.Window.FindFocus()
             if isinstance(focused, wx.Button) and focused is not getattr(self, "btn_apply", None):
                 event.Skip()

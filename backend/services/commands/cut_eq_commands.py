@@ -12,6 +12,9 @@ def handle_cut_eq_command(
     parser: Any, cmd: str, low: str, project: ProjectModel
 ) -> Optional[Dict[str, Any]]:
     if low.startswith("cortar") or low.startswith("deletar") or low == "apagar":
+        prev_start = project.selection_start_ms
+        prev_end = project.selection_end_ms
+        selection_mutated = False
         match_dur = re.search(r"(-?\d+(?:\.\d+)?)\s*(s|seg|ms)", low)
         if match_dur:
             val = abs(float(match_dur.group(1)))
@@ -21,7 +24,17 @@ def handle_cut_eq_command(
             if line:
                 project.selection_start_ms = max(line.start_ms, int(line.end_ms - dur_ms))
                 project.selection_end_ms = line.end_ms
-        res = parser.audio_engine.delete_word_or_selection_with_ripple(project)
+                selection_mutated = True
+        try:
+            res = parser.audio_engine.delete_word_or_selection_with_ripple(project)
+        except Exception:
+            if selection_mutated:
+                project.selection_start_ms = prev_start
+                project.selection_end_ms = prev_end
+            raise
+        if not res.get("ok") and selection_mutated:
+            project.selection_start_ms = prev_start
+            project.selection_end_ms = prev_end
         return {"ok": res["ok"], "action": "RIPPLE_CUT", "spoken": res["spoken"]}
 
     if low.startswith("eq ") or low.startswith("equalizador ") or "eq voz" in low or "equalizador voz" in low:

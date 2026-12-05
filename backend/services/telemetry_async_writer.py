@@ -43,9 +43,31 @@ class TelemetryAsyncWriter:
 
     def get_connection(self) -> sqlite3.Connection:
         with self._conn_lock:
+            if self._closed:
+                # Após close(), nunca reatribui self._conn; retorna conexão efêmera ao chamador.
+                return self._open_connection()
             if self._conn is None:
                 self._conn = self._open_connection()
             return self._conn
+
+    def _run_ephemeral_ops(self, ops: list[Callable[[sqlite3.Connection], Any]]) -> None:
+        with closing(self._open_connection()) as tmp_conn:
+            try:
+                with tmp_conn:
+                    for fn in ops:
+                        fn(tmp_conn)
+            except Exception as exc:
+                _LOGGER.warning("Falha no lote efêmero pós-close; aplicando fallback individual: %s", exc)
+                for fn in ops:
+                    try:
+                        with tmp_conn:
+                            fn(tmp_conn)
+                    except Exception as item_exc:
+                        _LOGGER.warning("Operação individual de telemetria descartada: %s", item_exc)
+            try:
+                tmp_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.OperationalError as exc:
+                _LOGGER.debug("Checkpoint WAL adiado em escrita pós-fechamento: %s", exc)
 
     def mark_session_known(self, session_id: str) -> bool:
         """Retorna True se a sessão já foi garantida anteriormente no banco."""
@@ -69,6 +91,9 @@ class TelemetryAsyncWriter:
         """Enfileira escrita em segundo plano no app desktop ou executa na hora em runtime de teste."""
         if self._is_test_fn():
             with self._conn_lock:
+                if self._closed:
+                    self._run_ephemeral_ops([op_fn])
+                    return
                 conn = self.get_connection()
                 with conn:
                     op_fn(conn)
@@ -76,13 +101,7 @@ class TelemetryAsyncWriter:
         with self._conn_lock:
             if self._closed:
                 # Conexão efêmera evita vazar self._conn ou travar sidecar -wal após close().
-                with closing(self._open_connection()) as tmp_conn:
-                    with tmp_conn:
-                        op_fn(tmp_conn)
-                    try:
-                        tmp_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                    except sqlite3.OperationalError as exc:
-                        _LOGGER.debug("Checkpoint WAL adiado em escrita pós-fechamento: %s", exc)
+                self._run_ephemeral_ops([op_fn])
                 return
             self._ensure_worker()
             self._queue.put(op_fn)
@@ -108,22 +127,28 @@ class TelemetryAsyncWriter:
                 ops.append(it)
 
         if ops:
-            try:
-                with self._conn_lock:
-                    conn = self.get_connection()
-                    with conn:
-                        for fn in ops:
-                            fn(conn)
-            except Exception as exc:
-                _LOGGER.warning("Falha no lote assíncrono de telemetria SQLite; aplicando fallback individual: %s", exc)
-                with self._conn_lock:
-                    conn = self.get_connection()
-                    for fn in ops:
-                        try:
-                            with conn:
+            with self._conn_lock:
+                if self._closed:
+                    # Worker atrasado após timeout de close() usa conexão efêmera sem reabrir self._conn.
+                    self._run_ephemeral_ops(ops)
+                else:
+                    try:
+                        conn = self.get_connection()
+                        with conn:
+                            for fn in ops:
                                 fn(conn)
-                        except Exception as item_exc:
-                            _LOGGER.warning("Operação individual de telemetria descartada: %s", item_exc)
+                    except Exception as exc:
+                        _LOGGER.warning("Falha no lote assíncrono de telemetria SQLite; aplicando fallback individual: %s", exc)
+                        if self._closed:
+                            self._run_ephemeral_ops(ops)
+                        else:
+                            conn = self.get_connection()
+                            for fn in ops:
+                                try:
+                                    with conn:
+                                        fn(conn)
+                                except Exception as item_exc:
+                                    _LOGGER.warning("Operação individual de telemetria descartada: %s", item_exc)
 
         for _ in items:
             self._queue.task_done()
@@ -159,24 +184,35 @@ class TelemetryAsyncWriter:
             t.join(timeout=3.0)
 
         with self._conn_lock:
-            if self.db_path.exists():
-                conn = self.get_connection()
-                if session_id and ended_at_ms > 0:
-                    with conn:
+            existing_conn = self._conn
+            self._conn = None
+            if existing_conn is not None:
+                try:
+                    if self.db_path.exists():
+                        if session_id and ended_at_ms > 0:
+                            with existing_conn:
+                                existing_conn.execute(
+                                    "UPDATE telemetry_sessions SET ended_at_ms = ? WHERE session_id = ?;",
+                                    (int(ended_at_ms), session_id),
+                                )
+                        try:
+                            existing_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                        except sqlite3.OperationalError as exc:
+                            _LOGGER.debug("Checkpoint WAL adiado no fechamento de telemetria: %s", exc)
+                finally:
+                    try:
+                        existing_conn.close()
+                    except Exception as exc:
+                        _LOGGER.debug("Erro ao fechar conexão persistente de telemetria: %s", exc)
+            elif self.db_path.exists():
+                def _finalize_close(conn: sqlite3.Connection) -> None:
+                    if session_id and ended_at_ms > 0:
                         conn.execute(
                             "UPDATE telemetry_sessions SET ended_at_ms = ? WHERE session_id = ?;",
                             (int(ended_at_ms), session_id),
                         )
-                try:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                except sqlite3.OperationalError as exc:
-                    _LOGGER.debug("Checkpoint WAL adiado no fechamento de telemetria: %s", exc)
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except Exception as exc:
-                    _LOGGER.debug("Erro ao fechar conexão persistente de telemetria: %s", exc)
-                self._conn = None
+
+                self._run_ephemeral_ops([_finalize_close])
             self._known_sessions.clear()
 
     def __del__(self) -> None:

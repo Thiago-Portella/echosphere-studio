@@ -153,6 +153,9 @@ class FxChainPresetsDialog(wx.Dialog):
 
     def _on_list_key_down(self, event: wx.KeyEvent) -> None:
         code, is_rep = event.GetKeyCode(), event.IsAutoRepeat()
+        alt, ctrl = event.AltDown(), event.ControlDown()
+        if alt or ctrl:
+            event.Skip(); return
         if is_rep and code in (wx.WXK_CONTROL, wx.WXK_SHIFT, wx.WXK_ALT, wx.WXK_DELETE, wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, ord("H")):
             return
         if code in (wx.WXK_DOWN, wx.WXK_UP, wx.WXK_HOME, wx.WXK_END):

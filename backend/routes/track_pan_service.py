@@ -6,9 +6,12 @@ from typing import Any, Dict, List, Tuple
 from backend.models.project import DialogueLine, VoiceCastMember, VoiceTrack
 from backend.routes import live_state as state
 from backend.routes.schemas_script_tracks import LineTrackPanRequest
+from backend.routes.volume_scope_service import is_multi_speaker_line
 
 
 def _should_sync_line_pan(ln: DialogueLine, trk: VoiceTrack) -> bool:
+    if is_multi_speaker_line(ln):
+        return False
     primary_spk = (ln.speakers[0] if ln.speakers else ln.speaker)
     primary_spk = primary_spk.strip().upper() if primary_spk else ""
     last_spk = ln.last_generated_speaker.strip().upper() if ln.last_generated_speaker else ""

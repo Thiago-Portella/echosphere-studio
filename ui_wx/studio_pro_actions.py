@@ -212,7 +212,7 @@ def handle_mixer_pro_key(mixer: Any, code: int, ctrl: bool, shift: bool, alt: bo
             nxt = ceils[(min(range(len(ceils)), key=lambda i: abs(ceils[i] - cur)) + (-1 if shift else 1)) % len(ceils)]
             res = update_master_bus_config(mixer.controller.project, mixer.controller.audio_engine, ceiling_dbtp=nxt)
             mixer.sync_from_project(); mixer.controller.announce(res["spoken"], assertive=True); return True
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) or (code == ord("D") and ctrl and not shift and not alt):
+        if (code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not ctrl and not alt) or (code == ord("D") and ctrl and not shift and not alt):
             presets = [(-16.0, -1.0, "Podcast / Web Stereo (-16 LUFS, -1.0 dBTP)"), (-14.0, -1.0, "Streaming Alto (-14 LUFS, -1.0 dBTP)"), (-23.0, -2.0, "Broadcast EBU R128 (-23 LUFS, -2.0 dBTP)"), (-16.0, -0.3, "Master Quente (-16 LUFS, -0.3 dBTP)")]
             items = [CycleDropdownItem(id=f"{lu}|{tp}", label=lbl, description=f"Alvo {lu:.1f} LUFS / Teto {tp:.1f} dBTP", is_current=(abs(mixer.controller.project.target_lufs - lu) < 0.2 and abs(float(st.master_ceiling_dbtp) - tp) < 0.2)) for lu, tp, lbl in presets]
             cur_i = next((i for i, x in enumerate(items) if x.is_current), 0)

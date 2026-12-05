@@ -93,10 +93,9 @@ class PlaybackWindowStreamer:
         if use_worker and self.is_active(gen_id):
             proj_snapshot = project.model_copy(deep=True)
             loop_origin_ms = int(abs_start_ms)
-            worker_start = loop_origin_ms if (next_ms >= int(end_ms) and loop) else next_ms
             t = threading.Thread(
                 target=self._stream_worker,
-                args=(engine, proj_snapshot, gen_id, worker_start, int(end_ms), bool(loop), loop_origin_ms),
+                args=(engine, proj_snapshot, gen_id, next_ms, int(end_ms), bool(loop), loop_origin_ms),
                 name=f"PlaybackStreamer-{gen_id}",
                 daemon=True,
             )

@@ -114,6 +114,11 @@ def toggle_eq_band_solo(panel: Any) -> None:
     if panel.soloed_band_param_id == param.id:
         panel.soloed_band_param_id = None
         panel._soloed_band_context = None
+        stop_fn = getattr(bm_mod, "transport_stop", None)
+        if callable(stop_fn):
+            stop_fn()
+        elif hasattr(panel.controller, "audio_engine") and hasattr(panel.controller.audio_engine, "stop_playback"):
+            panel.controller.audio_engine.stop_playback(panel.controller.project)
         panel.sync_from_project()
         panel.controller.announce(f"Solo de banda desativado em {param.name}. Espectro completo restaurado.")
     else:

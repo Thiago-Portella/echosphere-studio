@@ -90,16 +90,15 @@ class AudioRecordingMixin:
             monitor_buf = self.precompose_line_monitoring_buffer(project, line)
             self._last_overdub_monitor_buffer = monitor_buf
 
+        rec_stream: Optional[Any] = None
         with self._recording_lock:
             if self.is_recording:
                 return {"ok": False, "is_recording": True, "spoken": "Uma gravação já está em andamento."}
             self._recording_frames = []
             self.is_recording, self.is_overdub, self.monitor_existing = True, is_overdub, monitor_existing
             self.recording_as_layer, self.recording_label = as_layer, label
-            self.recording_speaker = speaker or line.speaker
-            self.recording_line_id = line.id
-            self.recording_scene_id = scene.id if scene else "scene-1"
-            self._recording_start_time = time.time()
+            self.recording_speaker, self.recording_line_id = speaker or line.speaker, line.id
+            self.recording_scene_id, self._recording_start_time = (scene.id if scene else "scene-1"), time.time()
             if has_sounddevice() and not getattr(self, "_headless_test_stream_disabled", False):
                 sd_mod = get_sounddevice()
                 try:
@@ -108,15 +107,25 @@ class AudioRecordingMixin:
                         with self._recording_lock:
                             if self.is_recording:
                                 self._recording_frames.append(indata.copy())
-
                     in_dev = self.query_audio_devices().get("default_input", 0)
-                    self._recording_stream = sd_mod.InputStream(
-                        samplerate=self.sr, channels=1, dtype="float32", device=in_dev, callback=_rec_callback,
-                    )
-                    self._recording_stream.start()
+                    rec_stream = sd_mod.InputStream(samplerate=self.sr, channels=1, dtype="float32", device=in_dev, callback=_rec_callback)
+                    self._recording_stream = rec_stream
                 except Exception as exc:
                     _logger.debug("Falha ao abrir InputStream de gravação: %s", exc)
-                    self._recording_stream = None
+                    self._recording_stream = rec_stream = None
+        # Inicia o stream fora de _recording_lock para evitar deadlock com _rec_callback.
+        if rec_stream is not None:
+            try:
+                rec_stream.start()
+            except Exception as exc:
+                _logger.debug("Falha ao iniciar InputStream de gravação: %s", exc)
+                with self._recording_lock:
+                    if self._recording_stream is rec_stream:
+                        self._recording_stream = None
+                try:
+                    rec_stream.close()
+                except Exception as close_exc:
+                    _logger.debug("Falha ao fechar InputStream após erro em start(): %s", close_exc)
 
         project.is_recording, project.recording_line_id = True, line.id
         if is_overdub and monitor_existing and monitor_buf.shape[0] > 0:
@@ -168,9 +177,11 @@ class AudioRecordingMixin:
             frames = list(self._recording_frames)
             self._recording_frames.clear()
 
+        # Cancela o streamer fora de _pb_lock para manter ordem de trava consistente com stop_playback().
+        if is_overdub:
+            self._streamer.cancel()
         with self._pb_lock:
             if is_overdub:
-                self._streamer.cancel()
                 self._pb_buffer = self._pb_abs_start_ms = None
                 self._pb_queue.clear()
                 self._pb_played_samples = self._pb_stream_gen = self._pb_pos = 0

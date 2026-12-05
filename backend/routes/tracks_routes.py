@@ -201,11 +201,16 @@ def align_line_chorus(req: LineChorusAlignRequest) -> Dict[str, Any]:
     target_line_id = req.line_id or state.project.selected_line_id
     _, line = state.elevenlabs._find_line_and_scene(state.project, target_line_id or "")
     spk_label = line.speaker if line else (target_line_id or "fala")
-    saved_redo = state.push_undo(f"Alinhamento de coro na fala de {spk_label}")
-    res = state.audio_engine.align_multi_track_chorus(
-        state.project, line_id=target_line_id, technique=req.technique, direction=req.direction,
-        start_word_id=req.start_word_id, end_word_id=req.end_word_id, auto_play=req.auto_play,
-    )
+    undo_label = f"Alinhamento de coro na fala de {spk_label}"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = state.audio_engine.align_multi_track_chorus(
+            state.project, line_id=target_line_id, technique=req.technique, direction=req.direction,
+            start_word_id=req.start_word_id, end_word_id=req.end_word_id, auto_play=req.auto_play,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if not res.get("ok"):
         state.rollback_last_undo(saved_redo)
         state.telemetry.record_event({

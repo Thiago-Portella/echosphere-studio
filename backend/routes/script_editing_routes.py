@@ -87,22 +87,22 @@ def set_script_selection(
 
 @router.post("/api/script/batch-cleanup")
 def api_batch_cleanup(req: BatchCleanupRequest) -> Dict[str, Any]:
-    saved_redo = state.push_undo("Limpeza em lote da voz")
-    res = state.audio_engine.batch_cleanup(
-        state.project,
-        action=req.action,
-        attenuation_db=req.attenuation_db if req.attenuation_db is not None else -12.0,
-        max_pause_ms=req.max_pause_ms if req.max_pause_ms is not None else 400.0,
-        line_id=req.line_id,
-    )
+    undo_label = "Limpeza em lote da voz"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = state.audio_engine.batch_cleanup(
+            state.project, action=req.action,
+            attenuation_db=req.attenuation_db if req.attenuation_db is not None else -12.0,
+            max_pause_ms=req.max_pause_ms if req.max_pause_ms is not None else 400.0,
+            line_id=req.line_id,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     state.telemetry.record_event(
         {
-            "category": "STATE_MUTATION",
-            "source": "BACKEND",
-            "active_panel": "SCRIPT",
-            "cursor_ms": state.project.cursor_ms,
-            "summary": res.get("spoken", "Limpeza em lote processada"),
-            "details": res,
+            "category": "STATE_MUTATION", "source": "BACKEND", "active_panel": "SCRIPT",
+            "cursor_ms": state.project.cursor_ms, "summary": res.get("spoken", "Limpeza em lote processada"), "details": res,
         }
     )
     if res.get("ok"):
@@ -121,16 +121,18 @@ def analyze_script_markers(req: AnalyzeMarkersRequest = AnalyzeMarkersRequest())
     raw_sig = state.audio_engine._load_wav_cached(line.audio_path)
     if raw_sig is None:
         return {"ok": False, "spoken": "Falha ao carregar áudio da fala."}
-    state.push_undo("Raio-X Semântico da fala")
-    markers = state.audio_engine.dsp.analyze_semantic_xray(raw_sig, line.id, line.start_ms)
+    undo_label = "Raio-X Semântico da fala"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        markers = state.audio_engine.dsp.analyze_semantic_xray(raw_sig, line.id, line.start_ms)
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     line.acoustic_markers = markers
     state.audio_engine.invalidate_mix_cache()
     state.auto_save()
     return {
-        "ok": True,
-        "line_id": line.id,
-        "markers": [m.model_dump() for m in markers],
-        "count": len(markers),
+        "ok": True, "line_id": line.id, "markers": [m.model_dump() for m in markers], "count": len(markers),
         "spoken": f"Raio-X Semântico: {len(markers)} marcadores acústicos detectados na fala.",
         "project": state.project.model_dump(),
     }
@@ -199,26 +201,23 @@ def api_delete_script_lines(req: ScriptDeleteLinesRequest = ScriptDeleteLinesReq
 
 @router.post("/api/script/update-line")
 def update_script_line(req: LineTextUpdateRequest) -> Dict[str, Any]:
-    saved_redo = state.push_undo("Edição de texto ou personagem da fala")
-    res = state.elevenlabs.update_line_text(
-        state.project,
-        line_id=req.line_id,
-        new_text=req.text,
-        speaker=req.speaker,
-        active_panel=req.active_panel,
-        clear_missing_editor_notes=req.clear_missing_editor_notes,
-    )
+    undo_label = "Edição de texto ou personagem da fala"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = state.elevenlabs.update_line_text(
+            state.project, line_id=req.line_id, new_text=req.text, speaker=req.speaker,
+            active_panel=req.active_panel, clear_missing_editor_notes=req.clear_missing_editor_notes,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if not res.get("ok"):
         state.rollback_last_undo(saved_redo)
         return res
     state.auto_save()
     if req.synthesize_now:
         synth_res = state.elevenlabs.generate_dialogue_line(
-            state.project,
-            line_id=req.line_id,
-            force_new_take=False,
-            auto_play=True,
-            active_panel=req.active_panel,
+            state.project, line_id=req.line_id, force_new_take=False, auto_play=True, active_panel=req.active_panel,
         )
         state.auto_save()
         return {**synth_res, "new_speakers": res.get("new_speakers", []), "project": state.project.model_dump()}

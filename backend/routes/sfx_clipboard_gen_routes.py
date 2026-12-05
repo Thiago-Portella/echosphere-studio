@@ -43,28 +43,18 @@ def update_anchored_sfx_event(req: SfxEventUpdateRequest) -> Dict[str, Any]:
             fld_grp = "fade"
     c_key = build_undo_coalesce_key("sfx", req.event_id, fld_grp) if fld_grp else None
     undo_tx = begin_coalesced_undo("Edição de efeito sonoro ancorado na cena", coalesce_key=c_key)
-    res = state.audio_engine.update_anchored_event(
-        state.project,
-        event_id=req.event_id,
-        gain_db=req.gain_db,
-        delta_gain_db=req.delta_gain_db,
-        pan=req.pan,
-        delta_pan=req.delta_pan,
-        pan_end=req.pan_end,
-        delta_pan_end=req.delta_pan_end,
-        offset_ms=req.offset_ms,
-        delta_offset_ms=req.delta_offset_ms,
-        entry_mode=req.entry_mode,
-        layer=req.layer,
-        spatial_preset=req.spatial_preset,
-        loop_scene=req.loop_scene,
-        fade_in_ms=req.fade_in_ms,
-        fade_out_ms=req.fade_out_ms,
-        muted=req.muted,
-        end_anchor_word_id=req.end_anchor_word_id,
-        clear_end_anchor=req.clear_end_anchor,
-        auto_preview=req.auto_preview,
-    )
+    try:
+        res = state.audio_engine.update_anchored_event(
+            state.project, event_id=req.event_id, gain_db=req.gain_db, delta_gain_db=req.delta_gain_db,
+            pan=req.pan, delta_pan=req.delta_pan, pan_end=req.pan_end, delta_pan_end=req.delta_pan_end,
+            offset_ms=req.offset_ms, delta_offset_ms=req.delta_offset_ms, entry_mode=req.entry_mode,
+            layer=req.layer, spatial_preset=req.spatial_preset, loop_scene=req.loop_scene,
+            fade_in_ms=req.fade_in_ms, fade_out_ms=req.fade_out_ms, muted=req.muted,
+            end_anchor_word_id=req.end_anchor_word_id, clear_end_anchor=req.clear_end_anchor, auto_preview=req.auto_preview,
+        )
+    except Exception:
+        abort_coalesced_undo(undo_tx)
+        raise
     no_op_limit = bool(res.get("hit_limit") and before_dump is not None and res.get("event") == before_dump)
     if not res.get("ok") or no_op_limit:
         abort_coalesced_undo(undo_tx)
@@ -122,18 +112,17 @@ def paste_sfx_at_cursor(req: SfxPasteRequest = SfxPasteRequest()) -> Dict[str, A
     files = list(req.file_paths or [])
     if req.file_path and req.file_path.strip():
         files.insert(0, req.file_path.strip())
-    saved_redo = state.push_undo("Colagem de efeito sonoro ou áudio na cena")
-    res = paste_from_clipboard_payload(
-        state.project,
-        state.audio_engine,
-        state.sfx_librarian,
-        state.base_dir,
-        word_id=req.word_id,
-        scene_id=req.scene_id,
-        file_paths=files,
-        raw_text=req.clipboard_text,
-        auto_preview=req.auto_preview,
-    )
+    undo_label = "Colagem de efeito sonoro ou áudio na cena"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = paste_from_clipboard_payload(
+            state.project, state.audio_engine, state.sfx_librarian, state.base_dir,
+            word_id=req.word_id, scene_id=req.scene_id, file_paths=files,
+            raw_text=req.clipboard_text, auto_preview=req.auto_preview,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if not res.get("ok"):
         state.rollback_last_undo(saved_redo)
         state.telemetry.record_event({"category": "ANOMALY", "source": "BACKEND", "active_panel": req.active_panel, "cursor_ms": state.project.cursor_ms, "summary": res.get("spoken", "Falha ao colar SFX")})
@@ -160,14 +149,19 @@ def generate_sfx_endpoint(req: SfxGenerateRequest) -> Dict[str, Any]:
     asset_meta = res.get("asset_meta")
     anchored_evt = None
     if req.anchor_at_cursor and asset_meta:
-        state.push_undo(f"Ancoragem de efeito gerado '{req.prompt}'")
-        anchored_evt = state.audio_engine.anchor_sfx_to_word(
-            state.project,
-            asset_meta,
-            word_id=state.project.selected_word_id,
-            layer=req.layer or StemLayer.SFX,
-            loop_scene=req.loop,
-        )
+        undo_label = f"Ancoragem de efeito gerado '{req.prompt}'"
+        saved_redo = state.push_undo(undo_label)
+        try:
+            anchored_evt = state.audio_engine.anchor_sfx_to_word(
+                state.project,
+                asset_meta,
+                word_id=state.project.selected_word_id,
+                layer=req.layer or StemLayer.SFX,
+                loop_scene=req.loop,
+            )
+        except Exception:
+            state.rollback_last_undo(saved_redo, expected_label=undo_label)
+            raise
         state.auto_save()
 
     state.telemetry.record_event(
@@ -197,13 +191,18 @@ def generate_sfx_endpoint(req: SfxGenerateRequest) -> Dict[str, Any]:
 @router.post("/api/sfx/automation")
 def api_upsert_automation_keyframe(req: AutomationKeyframeRequest) -> Dict[str, Any]:
     from backend.services.studio_pro_service import upsert_event_automation_keyframe
-    saved_redo = state.push_undo("Automação elástica em evento da cena")
-    res = upsert_event_automation_keyframe(
-        state.project, state.audio_engine, event_id=req.event_id, word_id=req.word_id, line_id=req.line_id,
-        keyframe_id=req.keyframe_id, offset_ms=req.offset_ms, ramp_ms=req.ramp_ms, curve=req.curve,
-        target_gain_db=req.target_gain_db, target_pan=req.target_pan, lowpass_hz=req.lowpass_hz,
-        highpass_hz=req.highpass_hz, auto_preview=req.auto_preview,
-    )
+    undo_label = "Automação elástica em evento da cena"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = upsert_event_automation_keyframe(
+            state.project, state.audio_engine, event_id=req.event_id, word_id=req.word_id, line_id=req.line_id,
+            keyframe_id=req.keyframe_id, offset_ms=req.offset_ms, ramp_ms=req.ramp_ms, curve=req.curve,
+            target_gain_db=req.target_gain_db, target_pan=req.target_pan, lowpass_hz=req.lowpass_hz,
+            highpass_hz=req.highpass_hz, auto_preview=req.auto_preview,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok"):
         state.auto_save()
         state.telemetry.record_event({
@@ -218,8 +217,13 @@ def api_upsert_automation_keyframe(req: AutomationKeyframeRequest) -> Dict[str, 
 @router.post("/api/sfx/automation/remove")
 def api_remove_automation_keyframe(event_id: str, keyframe_id: str) -> Dict[str, Any]:
     from backend.services.studio_pro_service import remove_event_automation_keyframe
-    saved_redo = state.push_undo("Remover ponto de automação")
-    res = remove_event_automation_keyframe(state.project, state.audio_engine, event_id, keyframe_id)
+    undo_label = "Remover ponto de automação"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = remove_event_automation_keyframe(state.project, state.audio_engine, event_id, keyframe_id)
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok"):
         state.auto_save()
     else:

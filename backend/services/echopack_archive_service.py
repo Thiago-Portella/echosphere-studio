@@ -4,30 +4,27 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import json
+import json, logging, re, shutil, zipfile
 from pathlib import Path
-import re
-import shutil
 from typing import Any, Dict, List, Optional
-import zipfile
 
 from backend.models.project import PluginInstance, ProjectModel, StemBusConfig, StemLayer
-from backend.storage.project_serializer import slugify_project_title
 
 
-def record_pro_mutation(project: ProjectModel, undo_label: Optional[str], action_name: str, summary: str, payload: Optional[Dict[str, Any]] = None, save: bool = True) -> None:
+def record_pro_mutation(project: ProjectModel, undo_label: Optional[str], action_name: str, summary: str, payload: Optional[Dict[str, Any]] = None, save: bool = True) -> Optional[List[Dict[str, Any]]]:
     """Registra histórico de desfazer, salva projeto ativo e emite telemetria na caixa-preta."""
+    saved_redo: Optional[List[Dict[str, Any]]] = None
     try:
         from backend.main import state as app_state
         if getattr(app_state, "project", None) is project:
-            if undo_label: app_state.push_undo(undo_label)
+            if undo_label: saved_redo = app_state.push_undo(undo_label)
             if save: app_state.auto_save()
         tel = getattr(app_state, "telemetry", None)
         if tel is not None:
             tel.record_event({"category": "STATE_MUTATION", "source": "BACKEND", "summary": f"[{action_name}] {summary}", "details": payload or {}})
     except Exception as exc:
-        import logging
         logging.getLogger(__name__).warning("Falha ao registrar mutação profissional (%s): %s", action_name, exc)
+    return saved_redo
 
 
 def toggle_ab_comparison_impl(project: ProjectModel, audio_engine: Any, scope_key: str, action: str = "TOGGLE", target_chain: Optional[List[PluginInstance]] = None) -> Dict[str, Any]:
@@ -55,15 +52,20 @@ def toggle_ab_comparison_impl(project: ProjectModel, audio_engine: Any, scope_ke
 
     cur_slot = "B" if entry.get("active") == "B" else "A"
     target_slot = "B" if action == "SAVE_B" else ("B" if cur_slot == "A" else "A")
-    # Captura snapshot de Undo ANTES da mutação para que Ctrl+Z restaure o estado anterior à alternância A/B.
-    record_pro_mutation(project, f"Comparação A/B ({scope_key}) → Slot {target_slot}", "AB_COMPARISON_PREPARE", f"Preparando A/B ({scope_key})", {"scope": scope_key}, save=False)
-    entry[cur_slot] = _capture()
-    if action == "SAVE_B":
-        entry["B"], entry["active"] = _capture(), "B"
-    else:
-        if entry.get(target_slot) is None: entry[target_slot] = deepcopy(entry[cur_slot])
-        _apply(entry[target_slot])
-        entry["active"] = target_slot
+    undo_lbl = f"Comparação A/B ({scope_key}) → Slot {target_slot}"
+    saved_redo = record_pro_mutation(project, undo_lbl, "AB_COMPARISON_PREPARE", f"Preparando A/B ({scope_key})", {"scope": scope_key}, save=False)
+    try:
+        entry[cur_slot] = _capture()
+        if action == "SAVE_B": entry["B"], entry["active"] = _capture(), "B"
+        else:
+            if entry.get(target_slot) is None: entry[target_slot] = deepcopy(entry[cur_slot])
+            _apply(entry[target_slot])
+            entry["active"] = target_slot
+    except Exception:
+        from backend.main import state as app_state
+        if getattr(app_state, "project", None) is project and hasattr(app_state, "rollback_last_undo"):
+            app_state.rollback_last_undo(saved_redo, expected_label=undo_lbl)
+        raise
     slots[scope_key] = entry
     project.settings.ab_slots = slots
     audio_engine.invalidate_mix_cache()

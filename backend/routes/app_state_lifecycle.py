@@ -14,10 +14,14 @@ class AppStateLifecycleMixin:
         self.audio_engine.invalidate_mix_cache()
         self.audio_engine._sync_line_durations_and_prevent_overlap(self.project)
 
+    def _flush_persistence_worker_unlocked(self) -> None:
+        worker = getattr(self, "_persistence_worker", None)
+        if worker is not None:
+            worker.flush()
+
     def create_new_project(self, title: str) -> Tuple[Any, Path, str]:
+        self._flush_persistence_worker_unlocked()
         with self._lock:
-            if hasattr(self, "_persistence_worker") and self._persistence_worker is not None:
-                self._persistence_worker.flush()
             self._last_undo_coalesce = (None, 0.0)
             new_proj, path, spoken = self.project_service.create_new_project(
                 title, current_settings=self.project.settings
@@ -28,22 +32,23 @@ class AppStateLifecycleMixin:
             self.redo_stack.clear()
             self._sync_undo_redo_to_sqlite()
             self._refresh_mix_on_project_load()
-            return new_proj, path, spoken
+        self._flush_persistence_worker_unlocked()
+        return new_proj, path, spoken
 
     def save_project(self, title: Optional[str] = None) -> Tuple[Path, str]:
+        self._flush_persistence_worker_unlocked()
         with self._lock:
-            if hasattr(self, "_persistence_worker") and self._persistence_worker is not None:
-                self._persistence_worker.flush()
             path, spoken = self.project_service.save_project(
                 self.project, target_title=title, is_auto_save=False
             )
             self.current_project_path = path
             self._sync_undo_redo_to_sqlite()
-            if hasattr(self, "_persistence_worker") and self._persistence_worker is not None:
-                self._persistence_worker.flush()
-            return path, spoken
+        self._flush_persistence_worker_unlocked()
+        return path, spoken
 
     def auto_save(self, force: bool = False, reason: str = "STATE_MUTATION") -> Optional[Path]:
+        if force:
+            self._flush_persistence_worker_unlocked()
         with self._lock:
             if not force and not getattr(self.project.settings, "auto_save_enabled", True):
                 return None
@@ -52,16 +57,28 @@ class AppStateLifecycleMixin:
             captured_path = self.current_project_path
             worker = getattr(self, "_persistence_worker", None)
             if force or worker is None or captured_path is None:
-                if worker is not None:
-                    worker.flush()
+                need_pre_flush = (not force) and (worker is not None)
+                if not need_pre_flush:
+                    return _lifecycle_auto_save(
+                        self.project_service,
+                        self.project,
+                        force=force,
+                        reason=reason,
+                        target_path=captured_path,
+                    )
+            else:
+                need_pre_flush = False
+                proj_copy = self.project.model_copy(deep=True)
+        if need_pre_flush:
+            self._flush_persistence_worker_unlocked()
+            with self._lock:
                 return _lifecycle_auto_save(
                     self.project_service,
                     self.project,
                     force=force,
                     reason=reason,
-                    target_path=captured_path,
+                    target_path=self.current_project_path,
                 )
-            proj_copy = self.project.model_copy(deep=True)
         # Dispara o agendamento fora do lock principal preservando o snapshot e o caminho alvo fixos.
         worker.schedule_autosave(
             lambda p_snap=proj_copy, r_str=reason, t_path=captured_path: _lifecycle_auto_save(
@@ -80,9 +97,8 @@ class AppStateLifecycleMixin:
         active_panel: str = "SETTINGS",
         push_undo: bool = True,
     ) -> Tuple[Any, Path, str]:
+        self._flush_persistence_worker_unlocked()
         with self._lock:
-            if hasattr(self, "_persistence_worker") and self._persistence_worker is not None:
-                self._persistence_worker.flush()
             self._last_undo_coalesce = (None, 0.0)
             saved_redo: Optional[List[Dict[str, Any]]] = None
             if push_undo:
@@ -103,15 +119,15 @@ class AppStateLifecycleMixin:
             self._sync_undo_redo_to_sqlite()
             self.elevenlabs.hydrate_project_from_cache(self.project)
             self._refresh_mix_on_project_load()
-            return restored, path, spoken
+        self._flush_persistence_worker_unlocked()
+        return restored, path, spoken
 
     def list_projects(self) -> List[Dict[str, Any]]:
         return self.project_service.list_projects(active_project_id=self.project.id)
 
     def open_project(self, target: str) -> Tuple[Any, Optional[Path], str]:
+        self._flush_persistence_worker_unlocked()
         with self._lock:
-            if hasattr(self, "_persistence_worker") and self._persistence_worker is not None:
-                self._persistence_worker.flush()
             self._last_undo_coalesce = (None, 0.0)
             proj, path, spoken = self.project_service.open_project(
                 target, current_settings=self.project.settings
@@ -134,9 +150,8 @@ class AppStateLifecycleMixin:
 
     def activate_imported_project(self, proj: Any) -> Any:
         """Substitui o projeto ativo após importação de pacote sincronizando caminho, pilhas de Undo/Redo e cache."""
+        self._flush_persistence_worker_unlocked()
         with self._lock:
-            if hasattr(self, "_persistence_worker") and self._persistence_worker is not None:
-                self._persistence_worker.flush()
             self._last_undo_coalesce = (None, 0.0)
             self.project = proj
             self.current_project_path = self.project_service.current_project_path

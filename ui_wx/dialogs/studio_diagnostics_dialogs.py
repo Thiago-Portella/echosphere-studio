@@ -82,8 +82,9 @@ class PreflightAndAnomalyDialog(wx.Dialog):
             self.ctrl.announce(f"{idx + 1} de {len(self.items)}: {self.items[idx].get('spoken', '')}")
 
     def _on_key(self, event: wx.KeyEvent) -> None:
-        if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not is_auto_repeat(event):
-            self._accept()
+        if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.AltDown() and not event.ControlDown():
+            if not is_auto_repeat(event):
+                self._accept()
             return
         event.Skip()
 

@@ -26,13 +26,13 @@ def add_plugin_to_layer_impl(req: AddPluginRequest) -> Dict[str, Any]:
     if target_t and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "TRACK", "EVENT"):
         raise HTTPException(status_code=400, detail=f"Invalid target_type: {req.target_type}")
 
-    saved_redo = state.push_undo("Adição de plugin na cadeia")
     inst = state.audio_engine.vst_host.create_plugin_instance(req.plugin_id)
 
     chain, desc = resolve_target_fx_chain(req.target_type, req.target_id, req.layer)
     if chain is None and target_t in ("CHARACTER", "LINE", "TRACK", "EVENT", "BUS", "STEM"):
-        state.rollback_last_undo(saved_redo)
         raise HTTPException(status_code=404, detail=desc)
+
+    state.push_undo("Adição de plugin na cadeia")
     if chain is not None:
         chain.append(inst)
         if target_t == "LINE" and req.plugin_id == ACOUSTIC_PAINTER_PLUGIN_ID:
@@ -161,7 +161,7 @@ def bypass_plugin_impl(req: VstBypassRequest) -> Dict[str, Any]:
     target_t = str(req.target_type or "").upper()
     if target_t == "LINE" and req.line_ids:
         sync_line_fx_chain_to_selected_lines(req.target_id, req.line_ids)
-    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "CHARACTER", "LINE", "TRACK", "EVENT"):
+    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "TRACK", "EVENT"):
         sync_voice_fx_chain_from_bus(chain, req.speaker)
     state.audio_engine.invalidate_mix_cache()
     auto_gain_db = target_inst.compensation_gain_db if target_inst.auto_gain_match else 0.0
@@ -191,7 +191,7 @@ def remove_plugin_from_layer_impl(req: VstRemovePluginRequest) -> Dict[str, Any]
     target_t = str(req.target_type or "").upper()
     if target_t == "LINE" and req.line_ids:
         sync_line_fx_chain_to_selected_lines(req.target_id, req.line_ids)
-    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "CHARACTER", "LINE", "TRACK", "EVENT"):
+    if eff_layer == StemLayer.VOICES and target_t not in ("MASTER", "BUS", "STEM", "CHARACTER", "LINE", "TRACK", "EVENT"):
         sync_voice_fx_chain_from_bus(chain, req.speaker)
     if removed_inst.plugin_id == ACOUSTIC_PAINTER_PLUGIN_ID and not any(p.plugin_id == ACOUSTIC_PAINTER_PLUGIN_ID for p in chain):
         _reset_spatial_when_painter_removed(target_t, req.target_id)
@@ -207,6 +207,8 @@ def remove_plugin_from_layer_impl(req: VstRemovePluginRequest) -> Dict[str, Any]
 
 
 def _reset_spatial_when_painter_removed(t_type: str, target_id: str | None) -> None:
+    if t_type in ("MASTER", "BUS", "STEM", "EVENT"):
+        return
     if t_type == "CHARACTER" and target_id:
         t_key = target_id.strip().upper()
         cast_m = state.project.voice_cast.get(t_key) or next((v for k, v in state.project.voice_cast.items() if k.upper() == t_key), None)
@@ -219,7 +221,7 @@ def _reset_spatial_when_painter_removed(t_type: str, target_id: str | None) -> N
             for trk in t_ln.voice_tracks:
                 if trk.id == t_tid:
                     trk.spatial_preset = SpatialPreset.CENTER_CLOSE.value
-    elif target_id or state.project.selected_line_id:
+    elif t_type in ("", "LINE") and (target_id or state.project.selected_line_id):
         target_lid = target_id if t_type == "LINE" and target_id else state.project.selected_line_id
         _, active_line = state.elevenlabs._find_line_and_scene(state.project, target_lid or "")
         if active_line is not None:

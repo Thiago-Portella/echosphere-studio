@@ -26,12 +26,23 @@ def get_audio_devices() -> Dict[str, Any]:
 
 @router.post("/api/audio/split-monitoring")
 def configure_split_monitoring(req: SplitMonitoringRequest) -> Dict[str, Any]:
+    prev_enabled = state.project.settings.split_monitoring_enabled
+    saved_redo = state.push_undo("Configuração de Split-Monitoring")
     state.project.settings.split_monitoring_enabled = req.enabled
-    res = state.audio_engine.set_split_monitoring(
-        enabled=req.enabled,
-        main_device_id=req.main_device_id,
-        monitor_device_id=req.monitor_device_id,
-    )
+    try:
+        res = state.audio_engine.set_split_monitoring(
+            enabled=req.enabled,
+            main_device_id=req.main_device_id,
+            monitor_device_id=req.monitor_device_id,
+        )
+    except Exception:
+        state.project.settings.split_monitoring_enabled = prev_enabled
+        state.rollback_last_undo(saved_redo)
+        raise
+    if isinstance(res, dict) and (res.get("ok") is False or res.get("status") == "error"):
+        state.project.settings.split_monitoring_enabled = prev_enabled
+        state.rollback_last_undo(saved_redo)
+        return {**res, "split_monitoring_enabled": prev_enabled, "project": state.project.model_dump()}
     spoken = f"Split-Monitoring {'ATIVADO' if req.enabled else 'DESATIVADO'}."
     state.telemetry.record_event(
         {
@@ -157,16 +168,18 @@ def api_autosave_state_sync(req: AutoSaveStateSyncRequest = AutoSaveStateSyncReq
 
 @router.post("/api/projects/autosave/config")
 def api_update_autosave_config(req: AutoSaveConfigRequest = AutoSaveConfigRequest()) -> Dict[str, Any]:
-    state.push_undo("Alteração de modo do salvamento automático")
-    res = state.project_service.update_autosave_config(
-        state.project,
-        enabled=req.enabled,
-        interval_sec=req.interval_sec,
-        mode=req.mode,
-        direction=req.direction,
-        max_backups=req.max_backups,
-        active_panel=req.active_panel,
-    )
+    undo_label = "Alteração de modo do salvamento automático"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = state.project_service.update_autosave_config(
+            state.project, enabled=req.enabled, interval_sec=req.interval_sec,
+            mode=req.mode, direction=req.direction, max_backups=req.max_backups, active_panel=req.active_panel,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
+    if not res.get("ok", True):
+        state.rollback_last_undo(saved_redo)
     return {**res, "project": state.project.model_dump()}
 
 

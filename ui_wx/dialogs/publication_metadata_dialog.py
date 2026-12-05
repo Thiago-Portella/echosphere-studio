@@ -194,7 +194,7 @@ class PublicationMetadataDialog(wx.Dialog):
             if not is_rep:
                 self._on_save()
             return
-        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not event.AltDown():
             focused = wx.Window.FindFocus()
             if isinstance(focused, (wx.Button, wx.Choice)):
                 event.Skip()

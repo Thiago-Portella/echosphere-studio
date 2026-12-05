@@ -47,6 +47,19 @@ class TelemetrySqliteRepository:
             self._store = TelemetrySqliteStore(self.db_path)
         return self._store
 
+    def close(self) -> None:
+        if self._store is not None:
+            try:
+                self._store.close()
+            finally:
+                self._store = None
+
+    def __enter__(self) -> "TelemetrySqliteRepository":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     @staticmethod
     def _build_readonly_uri(db_file: Path) -> str:
         resolved = db_file.resolve()
@@ -74,14 +87,10 @@ class TelemetrySqliteRepository:
 
     def list_sessions(self, limit: int = 20, only_bugs: bool = False) -> List[Dict[str, Any]]:
         query = "SELECT * FROM telemetry_sessions " + ("WHERE has_bug_marker = 1 " if only_bugs else "") + "ORDER BY started_at_ms DESC LIMIT ?;"
-        rows = self._query_rows(query, (limit,), "list_sessions")
-        return [sanitize_secrets_in_data(dict(r)) for r in rows]
+        return [sanitize_secrets_in_data(dict(r)) for r in self._query_rows(query, (limit,), "list_sessions")]
 
     def get_latest_session_id(self) -> str:
-        rows = self._query_rows(
-            "SELECT s.session_id FROM telemetry_sessions s WHERE EXISTS (SELECT 1 FROM telemetry_events e WHERE e.session_id = s.session_id) ORDER BY s.started_at_ms DESC LIMIT 1;",
-            label="get_latest_session_id",
-        )
+        rows = self._query_rows("SELECT s.session_id FROM telemetry_sessions s WHERE EXISTS (SELECT 1 FROM telemetry_events e WHERE e.session_id = s.session_id) ORDER BY s.started_at_ms DESC LIMIT 1;", label="get_latest_session_id")
         if not rows:
             rows = self._query_rows("SELECT session_id FROM telemetry_sessions ORDER BY started_at_ms DESC LIMIT 1;", label="get_latest_session_id_fallback")
         return str(rows[0]["session_id"]) if rows else ""
@@ -90,16 +99,13 @@ class TelemetrySqliteRepository:
         if not self.db_path.exists():
             return []
         sid = session_id or self.get_latest_session_id()
-        rows = self._query_rows("SELECT * FROM telemetry_bug_snapshots WHERE session_id = ? ORDER BY marker_id DESC LIMIT ?;", (sid, limit), "list_bug_snapshots")
-        if not rows:
-            rows = self._query_rows("SELECT * FROM telemetry_bug_snapshots ORDER BY marker_id DESC LIMIT ?;", (limit,), "list_bug_snapshots_global")
+        rows = self._query_rows("SELECT * FROM telemetry_bug_snapshots WHERE session_id = ? ORDER BY marker_id DESC LIMIT ?;", (sid, limit), "list_bug_snapshots") or self._query_rows("SELECT * FROM telemetry_bug_snapshots ORDER BY marker_id DESC LIMIT ?;", (limit,), "list_bug_snapshots_global")
         res: List[Dict[str, Any]] = []
         for r in rows:
             d = _decode_bug_row(r)
             marker_sid = str(d.get("session_id") or "")
             is_other = bool(sid and marker_sid and marker_sid != sid)
-            d["from_other_session"] = is_other
-            d["requested_session_id"] = sid
+            d["from_other_session"], d["requested_session_id"] = is_other, sid
             if is_other:
                 d["cross_session_warning"] = f"Marcador recuperado de outra sessão ('{marker_sid}'), pois a sessão '{sid}' não possui marcadores."
             res.append(d)
@@ -109,28 +115,19 @@ class TelemetrySqliteRepository:
         if not self.db_path.exists():
             return []
         sid = session_id or self.get_latest_session_id()
-        if trace_id:
-            rows = self._query_rows("SELECT * FROM telemetry_events WHERE session_id = ? AND trace_id = ? ORDER BY seq ASC LIMIT ?;", (sid, trace_id, limit), "get_trace_timeline")
-        else:
-            rows = list(reversed(self._query_rows("SELECT * FROM telemetry_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?;", (sid, limit), "get_trace_timeline")))
+        rows = self._query_rows("SELECT * FROM telemetry_events WHERE session_id = ? AND trace_id = ? ORDER BY seq ASC LIMIT ?;", (sid, trace_id, limit), "get_trace_timeline") if trace_id else list(reversed(self._query_rows("SELECT * FROM telemetry_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?;", (sid, limit), "get_trace_timeline")))
         return sanitize_secrets_in_data(_decode_event_rows(rows))
 
-    def query_events(
-        self, session_id: Optional[str] = None, category: Optional[str] = None,
-        source: Optional[str] = None, context: Optional[str] = None,
-        text_query: Optional[str] = None, limit: int = 100,
-    ) -> List[Dict[str, Any]]:
+    def query_events(self, session_id: Optional[str] = None, category: Optional[str] = None, source: Optional[str] = None, context: Optional[str] = None, text_query: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         if not self.db_path.exists():
             return []
         sid = session_id or self.get_latest_session_id()
-        clauses: List[str] = ["session_id = ?"]
-        params: List[Any] = [sid]
+        clauses, params = ["session_id = ?"], [sid]
         if category: clauses.append("category = ?"); params.append(category)
         if source: clauses.append("source = ?"); params.append(source)
         if context: clauses.append("context = ?"); params.append(context)
         if text_query: clauses.append("payload LIKE ?"); params.append(f"%{text_query}%")
-        query = f"SELECT * FROM telemetry_events WHERE {' AND '.join(clauses)} ORDER BY seq DESC LIMIT ?;"
-        rows = self._query_rows(query, tuple(params + [limit]), "query_events")
+        rows = self._query_rows(f"SELECT * FROM telemetry_events WHERE {' AND '.join(clauses)} ORDER BY seq DESC LIMIT ?;", tuple(params + [limit]), "query_events")
         return sanitize_secrets_in_data(_decode_event_rows(rows))
 
     def reconstruct_bug_marker(self, session_id: Optional[str] = None, marker_id: Optional[Any] = None) -> Dict[str, Any]:

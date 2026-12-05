@@ -125,12 +125,12 @@ def on_filter_text(dlg: Any, _event: wx.CommandEvent) -> None:
 
 
 def on_filter_key_down(dlg: Any, event: wx.KeyEvent) -> None:
-    code = event.GetKeyCode()
-    if code in (wx.WXK_DOWN, wx.WXK_UP):
+    code, alt = event.GetKeyCode(), event.AltDown()
+    if not alt and code in (wx.WXK_DOWN, wx.WXK_UP):
         _facade_attr("schedule_safe_focus", schedule_safe_focus)(dlg.list_ctrl, delay_ms=0)
         dlg._move_selection(1 if code == wx.WXK_DOWN else -1)
         return
-    if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+    if not alt and code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
         dlg._jump_to_selected_and_close(); return
     event.Skip()
 
@@ -180,25 +180,25 @@ def on_list_key_down(dlg: Any, event: wx.KeyEvent) -> None:
     ctrl, shift, alt = event.ControlDown(), event.ShiftDown(), event.AltDown()
     if code == wx.WXK_DOWN and not ctrl and not alt: dlg._move_selection(1); return
     if code == wx.WXK_UP and not ctrl and not alt: dlg._move_selection(-1); return
-    if code == wx.WXK_HOME:
+    if code == wx.WXK_HOME and not ctrl and not alt:
         if dlg.filtered_events: dlg.selected_index = 0; dlg._move_selection(0)
         return
-    if code == wx.WXK_END:
+    if code == wx.WXK_END and not ctrl and not alt:
         if dlg.filtered_events: dlg.selected_index = len(dlg.filtered_events) - 1; dlg._move_selection(0)
         return
-    if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER): dlg._jump_to_selected_and_close(); return
+    if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and not ctrl and not alt: dlg._jump_to_selected_and_close(); return
     if code == wx.WXK_SPACE and ctrl and not alt: dlg._toggle_context_playback_selected(); return
-    if code == wx.WXK_SPACE and not ctrl: dlg._toggle_mute_selected(); return
+    if code == wx.WXK_SPACE and not ctrl and not alt: dlg._toggle_mute_selected(); return
     if code in (wx.WXK_LEFT, ord("[")) and not ctrl and not alt: dlg._adjust_gain_selected(-3.0 if shift else -1.0); return
     if code in (wx.WXK_RIGHT, ord("]")) and not ctrl and not alt: dlg._adjust_gain_selected(3.0 if shift else 1.0); return
     if alt and not ctrl and code in (wx.WXK_LEFT, wx.WXK_RIGHT):
         dlg._nudge_offset_ms_selected((10 if shift else 50) * (1 if code == wx.WXK_RIGHT else -1)); return
     if (code == ord("E") or code == wx.WXK_F2) and not ctrl and not alt and not shift: dlg._open_surgical_editor_selected(); return
-    if code in (ord(","), ord("<")) and not ctrl: dlg._adjust_pan_selected(-0.1, is_end=shift); return
-    if code in (ord("."), ord(">")) and not ctrl: dlg._adjust_pan_selected(0.1, is_end=shift); return
-    if code == ord("O"): dlg._open_offset_dropdown() if ctrl else dlg._cycle_offset_selected(-1 if shift else 1); return
-    if code == ord("M"): dlg._open_entry_mode_dropdown() if ctrl else dlg._toggle_entry_mode_selected(); return
-    if code == ord("L"): dlg._open_layer_dropdown() if ctrl else dlg._cycle_layer_selected(-1 if shift else 1); return
+    if code in (ord(","), ord("<")) and not ctrl and not alt: dlg._adjust_pan_selected(-0.1, is_end=shift); return
+    if code in (ord("."), ord(">")) and not ctrl and not alt: dlg._adjust_pan_selected(0.1, is_end=shift); return
+    if code == ord("O") and not alt: dlg._open_offset_dropdown() if ctrl else dlg._cycle_offset_selected(-1 if shift else 1); return
+    if code == ord("M") and not alt: dlg._open_entry_mode_dropdown() if ctrl else dlg._toggle_entry_mode_selected(); return
+    if code == ord("L") and not alt: dlg._open_layer_dropdown() if ctrl else dlg._cycle_layer_selected(-1 if shift else 1); return
     if code == ord("I") and not alt: dlg._open_fade_in_dropdown() if ctrl else dlg._cycle_fade_in_selected(-1 if shift else 1); return
     if code == ord("F"):
         if ctrl and not shift:
@@ -213,10 +213,10 @@ def on_list_key_down(dlg: Any, event: wx.KeyEvent) -> None:
     if code in (ord("A"), wx.WXK_INSERT) and not ctrl and not alt: dlg._open_add_file_dialog(); return
     if code == ord("G") and not ctrl and not alt: dlg._open_generate_sfx_dialog(); return
     if code == ord("V") and not ctrl and not alt: dlg._open_vst_for_selected(); return
-    if code == ord("P") and not ctrl: dlg._preview_selected(); return
+    if code == ord("P") and not ctrl and not alt: dlg._preview_selected(); return
     if code == ord("H") and not ctrl and not alt:
         ev_det = dlg._current_event()
         if ev_det: dlg.ctrl.announce(dlg.format_event_details_speech(ev_det, dlg.selected_index), assertive=True)
         return
-    if code == wx.WXK_DELETE: dlg._delete_selected(); return
+    if code == wx.WXK_DELETE and not alt: dlg._delete_selected(); return
     event.Skip()

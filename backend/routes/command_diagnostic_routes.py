@@ -26,11 +26,16 @@ router = APIRouter()
 @router.post("/api/script/hygiene")
 def api_set_line_hygiene(req: LineHygieneRequest) -> Dict[str, Any]:
     from backend.services.studio_pro_service import cycle_or_set_line_hygiene
-    saved_redo = state.push_undo("Ajustar higiene acústica da fala")
-    res = cycle_or_set_line_hygiene(
-        state.project, state.audio_engine, line_id=req.line_id, mode=req.mode,
-        direction=req.direction, apply_to_cast=req.apply_to_cast,
-    )
+    undo_label = "Ajustar higiene acústica da fala"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = cycle_or_set_line_hygiene(
+            state.project, state.audio_engine, line_id=req.line_id, mode=req.mode,
+            direction=req.direction, apply_to_cast=req.apply_to_cast,
+        )
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok"):
         state.auto_save()
         state.telemetry.record_event({
@@ -45,8 +50,13 @@ def api_set_line_hygiene(req: LineHygieneRequest) -> Dict[str, Any]:
 @router.post("/api/project/metadata")
 def api_update_publication_metadata(req: PublicationMetadataRequest) -> Dict[str, Any]:
     from backend.services.studio_pro_service import update_publication_metadata
-    saved_redo = state.push_undo("Atualizar ficha técnica e metadados")
-    res = update_publication_metadata(state.project, req.model_dump(), audio_engine=state.audio_engine)
+    undo_label = "Atualizar ficha técnica e metadados"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = update_publication_metadata(state.project, req.model_dump(), audio_engine=state.audio_engine)
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok", True):
         state.auto_save()
         state.telemetry.record_event({
@@ -63,11 +73,17 @@ def run_natural_command(req: CommandRequest) -> Dict[str, Any]:
     cmd_norm = _normalize_command_for_undo(req.command)
     is_readonly, is_self_undo = _classify_natural_command(cmd_norm)
     pushed_undo = False
+    undo_label = f"Comando da paleta: {req.command}"
     saved_redo: Optional[List[Dict[str, Any]]] = None
     if cmd_norm and not is_readonly and not is_self_undo:
-        saved_redo = state.push_undo(f"Comando da paleta: {req.command}")
+        saved_redo = state.push_undo(undo_label)
         pushed_undo = True
-    res = state.cmd_parser.execute(req.command, state.project)
+    try:
+        res = state.cmd_parser.execute(req.command, state.project)
+    except Exception:
+        if pushed_undo:
+            state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     is_effective_readonly = is_readonly or (res.get("action") in _READONLY_CMD_ACTIONS)
     if (not res.get("ok", True) or is_effective_readonly) and pushed_undo:
         state.rollback_last_undo(saved_redo)
@@ -189,5 +205,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 state.project.cursor_ms = int(msg.get("cursor_ms", 0))
                 state.project.selected_word_id = msg.get("word_id", state.project.selected_word_id)
                 await ws.send_json({"type": "ACK", "cursor_ms": state.project.cursor_ms})
-    except WebSocketDisconnect as _exc:
-        _ = _exc
+    except WebSocketDisconnect as exc:
+        state.telemetry.record_event({
+            "category": "WS_DISCONNECT", "source": "BACKEND", "active_panel": "GLOBAL",
+            "cursor_ms": state.project.cursor_ms, "summary": f"Cliente WebSocket desconectado (code={exc.code})",
+        })

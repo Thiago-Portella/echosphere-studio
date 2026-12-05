@@ -209,6 +209,7 @@ class SqliteProjectRepository:
             return self._hydrate_project_row(conn, proj_row) if proj_row is not None else None
 
     def load_project(self, query: str) -> Optional[Tuple[ProjectModel, str]]:
+        """Carrega projeto por correspondência exata (`id`, `slug`, `title`) com fallback `LIKE` controlado."""
         target = (query or "").strip()
         if not target:
             return None

@@ -180,7 +180,11 @@ class Vst2NativeBridge:
                     self._blacklist.add(key)
                     return None
                 ae = aeffect_ptr.contents
-                if ae.magic != _VST_MAGIC or not ae.dispatcher or not ae.processReplacing:
+                if ae.magic != _VST_MAGIC or not ae.dispatcher:
+                    self._blacklist.add(key)
+                    return None
+                if not ae.processReplacing:
+                    _DispatcherProc(ae.dispatcher)(aeffect_ptr, _EFF_CLOSE, 0, 0, None, 0.0)
                     self._blacklist.add(key)
                     return None
                 rep_in, rep_out = int(ae.numInputs), int(ae.numOutputs)

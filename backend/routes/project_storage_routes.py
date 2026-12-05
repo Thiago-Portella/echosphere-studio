@@ -66,8 +66,13 @@ def api_restore_project_backup(req: BackupRestoreRequest = BackupRestoreRequest(
 def api_consolidate_project_media() -> Dict[str, Any]:
     from backend.services.media_consolidator import MediaConsolidator
 
-    saved_redo = state.push_undo("Consolidação de mídias do projeto")
-    res = MediaConsolidator(state.base_dir).consolidate_project_media(state.project)
+    undo_label = "Consolidação de mídias do projeto"
+    saved_redo = state.push_undo(undo_label)
+    try:
+        res = MediaConsolidator(state.base_dir).consolidate_project_media(state.project)
+    except Exception:
+        state.rollback_last_undo(saved_redo, expected_label=undo_label)
+        raise
     if res.get("ok", True):
         state.audio_engine.invalidate_mix_cache()
         clear_peaks_cache()

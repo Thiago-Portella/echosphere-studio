@@ -77,16 +77,11 @@ def _paste_resolved_sfx(word_id: Optional[str], scene_id: str, files: List[str],
     audio_paths = files if files else extract_audio_paths_from_text(raw_text)
     if not is_clone and not audio_paths:
         return {"ok": False, "empty": True}
-    return bm.paste_sfx_at_cursor(
-        bm.SfxPasteRequest(
-            word_id=word_id,
-            scene_id=scene_id,
-            file_paths=audio_paths,
-            clipboard_text=raw_text if is_clone else None,
-            auto_preview=True,
-            active_panel="SCRIPT",
-        )
+    req = bm.SfxPasteRequest(
+        word_id=word_id, scene_id=scene_id, file_paths=audio_paths,
+        clipboard_text=raw_text if is_clone else None, auto_preview=True, active_panel="SCRIPT",
     )
+    return bm.paste_sfx_at_cursor(req)
 
 
 def handle_script_copy_sfx(panel: Any) -> bool:
@@ -107,11 +102,25 @@ def handle_script_copy_text(panel: Any) -> bool:
     """Ctrl+Shift+C no Roteiro Vivo: copia texto limpo da fala ou seleção atual para o Windows."""
     resolved = panel.resolve_selection(panel.selection)
     text_out = ""
-    if resolved and resolved.get("kind") == "words" and resolved.get("words"):
-        text_out = " ".join(str(getattr(w, "text", "")) for w in resolved["words"]).strip()
-    elif resolved and resolved.get("kind") == "lines" and resolved.get("lines"):
-        chunks = [f"{ln.speaker}: {strip_audio_tags(ln.text or '')}".strip() for ln in resolved["lines"]]
-        text_out = "\n".join(c for c in chunks if c)
+    if resolved and resolved.get("kind") == "words":
+        words = resolved.get("words")
+        if words is not None:
+            text_out = " ".join(str(getattr(w, "text", "")) for w in words).strip()
+        elif resolved.get("text"):
+            text_out = str(resolved["text"]).strip()
+        elif resolved.get("line") is not None and "a" in resolved and "b" in resolved:
+            sw = resolved["line"].words[int(resolved["a"]) : int(resolved["b"]) + 1]
+            text_out = " ".join(str(getattr(w, "text", "")) for w in sw).strip()
+    elif resolved and resolved.get("kind") == "lines":
+        if resolved.get("lines") is not None:
+            lines = list(resolved["lines"])
+        else:
+            wanted = set(resolved.get("line_ids") or [])
+            flat = getattr(panel, "flat_lines", None) or []
+            lines = [r["line"] for r in flat if r["line"].id in wanted] if wanted else []
+            if wanted and not lines and callable(getattr(panel.controller, "get_all_scenes", None)):
+                lines = [ln for sc in panel.controller.get_all_scenes() for ln in sc.lines if ln.id in wanted]
+        text_out = "\n".join(c for c in (f"{ln.speaker}: {strip_audio_tags(ln.text or '')}".strip() for ln in lines) if c)
     elif panel.current_line:
         ln = panel.current_line
         text_out = f"{ln.speaker}: {strip_audio_tags(ln.text or '')}".strip()
@@ -126,10 +135,8 @@ def handle_script_copy_text(panel: Any) -> bool:
 
 
 def handle_script_paste(
-    panel: Any,
-    open_dialog: bool = False,
-    files_override: Optional[List[str]] = None,
-    text_override: Optional[str] = None,
+    panel: Any, open_dialog: bool = False,
+    files_override: Optional[List[str]] = None, text_override: Optional[str] = None,
 ) -> bool:
     """Ctrl+V (ou Ctrl+Shift+V) contextual no Roteiro Vivo."""
     cur_line, cur_scene = panel.current_line, panel.current_scene
@@ -148,8 +155,7 @@ def handle_script_paste(
         dlg = AddSfxFileDialog(
             parent=panel.GetTopLevelParent(), controller=panel.controller,
             word_id=cur_word.id if cur_word else None, origin_control=panel.list_ctrl,
-            initial_file_path=audio_paths[0] if audio_paths else None,
-            origin_element_id="script-timeline-focus-zone",
+            initial_file_path=audio_paths[0] if audio_paths else None, origin_element_id="script-timeline-focus-zone",
         )
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.anchored_event:

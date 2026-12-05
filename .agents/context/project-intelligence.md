@@ -1,9 +1,10 @@
-<!-- Context: project-intelligence | Priority: high | Version: 1.0 | Updated: 2026-12-04 -->
+<!-- Context: project-intelligence | Priority: high | Version: 1.0 | Updated: 2026-12-05 -->
 # Project Intelligence — Echosphere Studio
 
 ## 1. Domínio e Propósito
 - **Produto:** Estúdio nativo desktop de direção, edição, sonoplastia, voz neural (ElevenLabs) e mixagem de áudio-dramas e podcasts narrativos, desenhado *NVDA-first* para operação 100% por teclado com latência `< 5 ms`.
-- **Versão Atual:** `1.18.18` (`VERSION` / `backend/version.py`), empacotado em executável único `EchosphereStudio.exe` via PyInstaller (`build_exe.py`, `EchosphereStudio.spec`).
+- **Versão Atual:** `1.18.20` (`VERSION` / `backend/version.py`), empacotado em executável único `EchosphereStudio.exe` via PyInstaller (`build_exe.py`, `EchosphereStudio.spec`).
+- **Qualidade & Suíte:** `1421` testes automatizados em `147` arquivos (`tools/dev.py check`).
 - **Stack:** Python 100%, `wxPython` (controles Win32 nativos, zero navegador/buffer virtual), ponte direta `assets/bin/nvdaControllerClient64.dll` (`ui_wx/nvda_speaker.py`), motor DSP `float32` (`numpy`/`scipy`/`soundfile`/`sounddevice`), `FastAPI` em background (`127.0.0.1:8765`), Dual-SQLite `WAL` e servidor MCP de telemetria (`mcp/telemetry_server/`).
 
 ## 2. Arquitetura em 4 Camadas (`Role:`)
